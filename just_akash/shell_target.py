@@ -74,8 +74,8 @@ class ShellLease:
                 and parts.password is None
                 and parts.port != 0
                 and parts.path in ("", "/")
-                and not parts.query
-                and not parts.fragment
+                and "?" not in uri
+                and "#" not in uri
             ):
                 return uri.removesuffix("/")
         except ValueError:

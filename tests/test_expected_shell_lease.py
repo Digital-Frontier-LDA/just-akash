@@ -153,6 +153,8 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
         "wrong registry owner",
         "plain http",
         "uri credentials",
+        "empty query",
+        "empty fragment",
     ],
 )
 def test_mismatch_stops_before_shell(fault):
@@ -177,6 +179,10 @@ def test_mismatch_stops_before_shell(fault):
         origin = "http://winning.example"
     elif fault == "uri credentials":
         origin = "https://hidden@winning.example"
+    elif fault == "empty query":
+        origin = ORIGIN + "?"
+    elif fault == "empty fragment":
+        origin = ORIGIN + "#"
     client.get_deployment.return_value = {"leases": rows}
     client.get_provider.return_value = {
         "owner": OWNER if fault == "wrong registry owner" else PROVIDER,
