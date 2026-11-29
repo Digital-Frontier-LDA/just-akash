@@ -45,7 +45,9 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
     first = row()
     first["id"]["gseq"] = 1
     monkeypatch.setattr(client, "get_deployment", lambda dseq: {"leases": [first, row()]})
-    monkeypatch.setattr(client, "get_provider", lambda provider: {"hostUri": ORIGIN, "owner": provider})
+    monkeypatch.setattr(
+        client, "get_provider", lambda provider: {"hostUri": ORIGIN, "owner": provider}
+    )
     grants = []
 
     def respond(method, path, body):
@@ -54,9 +56,20 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
         grants.append(grant)
         now = int(time.time())
         assert body["data"]["ttl"] == 300
-        return {"data": {"token": encoded_token({
-            "version": "v1", "iss": OWNER, "iat": now, "nbf": now, "exp": now + 300, "leases": grant,
-        })}}
+        return {
+            "data": {
+                "token": encoded_token(
+                    {
+                        "version": "v1",
+                        "iss": OWNER,
+                        "iat": now,
+                        "nbf": now,
+                        "exp": now + 300,
+                        "leases": grant,
+                    }
+                )
+            }
+        }
 
     monkeypatch.setattr(client, "_request", respond)
     monkeypatch.setattr(cli, "_resolve_deployment_client", lambda d: (client, d))
@@ -67,9 +80,21 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
         assert transport._fetch_jwt()
         expected = {
             "access": "granular",
-            "permissions": [{"provider": PROVIDER, "access": "granular", "deployments": [{
-                "dseq": int(TARGET.dseq), "gseq": 3, "oseq": 2, "services": [SERVICE], "scope": ["shell"],
-            }]}],
+            "permissions": [
+                {
+                    "provider": PROVIDER,
+                    "access": "granular",
+                    "deployments": [
+                        {
+                            "dseq": int(TARGET.dseq),
+                            "gseq": 3,
+                            "oseq": 2,
+                            "services": [SERVICE],
+                            "scope": ["shell"],
+                        }
+                    ],
+                }
+            ],
         }
         assert grants == [expected]
         url = urlsplit(transport._build_provider_shell_url("hostname"))
@@ -92,9 +117,24 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
     assert len(grants) == 1
 
 
-@pytest.mark.parametrize("fault", ["closed", "other owner", "other provider", "other dseq",
-                                   "other group", "other order", "duplicate", "missing service",
-                                   "wrong console", "missing registry", "plain http", "uri credentials"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "closed",
+        "other owner",
+        "other provider",
+        "other dseq",
+        "other group",
+        "other order",
+        "duplicate",
+        "missing service",
+        "wrong console",
+        "missing registry",
+        "wrong registry owner",
+        "plain http",
+        "uri credentials",
+    ],
+)
 def test_mismatch_stops_before_shell(fault):
     live = row()
     rows = [live]
@@ -118,20 +158,58 @@ def test_mismatch_stops_before_shell(fault):
     elif fault == "uri credentials":
         origin = "https://hidden@winning.example"
     client.get_deployment.return_value = {"leases": rows}
-    client.get_provider.return_value = {"hostUri": origin}
+    client.get_provider.return_value = {
+        "owner": OWNER if fault == "wrong registry owner" else PROVIDER,
+        "hostUri": origin,
+    }
     with pytest.raises(RuntimeError):
         TARGET.provider_origin(client, SERVICE)
     client.create_jwt.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", ["different owner", "extra service", "wrong tuple", "bool sequence",
-                                   "wrong scope", "full", "expired", "overlong", "future start", "malformed"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "different owner",
+        "extra service",
+        "wrong tuple",
+        "bool sequence",
+        "wrong scope",
+        "full",
+        "expired",
+        "overlong",
+        "future start",
+        "malformed",
+    ],
+)
 def test_unexpected_returned_token_is_withheld(fault):
     now = int(time.time())
-    grant = {"access": "granular", "permissions": [{"provider": PROVIDER, "access": "granular",
-             "deployments": [{"dseq": int(TARGET.dseq), "gseq": 3, "oseq": 1,
-                              "scope": ["shell"], "services": [SERVICE]}]}]}
-    claims = {"version": "v1", "iss": OWNER, "iat": now, "nbf": now, "exp": now + 300, "leases": deepcopy(grant)}
+    grant = {
+        "access": "granular",
+        "permissions": [
+            {
+                "provider": PROVIDER,
+                "access": "granular",
+                "deployments": [
+                    {
+                        "dseq": int(TARGET.dseq),
+                        "gseq": 3,
+                        "oseq": 1,
+                        "scope": ["shell"],
+                        "services": [SERVICE],
+                    }
+                ],
+            }
+        ],
+    }
+    claims = {
+        "version": "v1",
+        "iss": OWNER,
+        "iat": now,
+        "nbf": now,
+        "exp": now + 300,
+        "leases": deepcopy(grant),
+    }
     deployment = claims["leases"]["permissions"][0]["deployments"][0]
     if fault == "different owner":
         claims["iss"] = PROVIDER
