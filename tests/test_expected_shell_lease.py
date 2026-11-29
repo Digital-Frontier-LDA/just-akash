@@ -79,8 +79,16 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
         }
 
     monkeypatch.setattr(client, "_request", respond)
-    monkeypatch.setattr("just_akash.wallet_pool.configured_api_keys", lambda: [client.api_key])
-    monkeypatch.setattr("just_akash.api.CIConsoleAPI", lambda key: client)
+    other = Mock(api_key=fake_api_key())
+    other.get_deployment.return_value = {
+        "deployment": {"id": {"dseq": TARGET.dseq, "owner": PROVIDER}}
+    }
+    monkeypatch.setattr(
+        "just_akash.wallet_pool.configured_api_keys", lambda: [other.api_key, client.api_key]
+    )
+    monkeypatch.setattr(
+        "just_akash.api.CIConsoleAPI", lambda key: other if key == other.api_key else client
+    )
     monkeypatch.delenv("AKASH_CONSOLE_URL", raising=False)
     monkeypatch.setattr("just_akash.transport.lease_shell.CIConsoleAPI", lambda key: client)
     monkeypatch.setattr(cli, "_require_ssh", lambda *args: pytest.fail("unexpected SSH"))
@@ -124,6 +132,7 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
     else:
         cli.main()
     assert len(grants) == 1
+    other.get_deployment.assert_called_once_with(TARGET.dseq)
 
 
 @pytest.mark.parametrize(
@@ -281,3 +290,30 @@ def test_qualified_shell_withholds_error_frame_and_debug_payloads(frame):
         transport._recv_proxy_message(ws)
     assert "private-fixture-marker" not in str(stopped.value)
     assert transport._ws_log_options()["logger"].disabled
+
+
+def test_duplicate_result_and_handshake_error_cannot_certify_exact_read(monkeypatch):
+    from websockets.exceptions import InvalidHandshake
+
+    from just_akash.transport import TransportConfig
+
+    transport = LeaseShellTransport(
+        TransportConfig(
+            dseq=TARGET.dseq,
+            api_key=fake_api_key(),
+            service_name=SERVICE,
+            expected_lease=TARGET,
+        )
+    )
+    ws = Mock()
+    ws.recv.side_effect = [bytes([102]) + json.dumps({"exit_code": n}).encode() for n in (1, 0)]
+    with pytest.raises(RuntimeError, match="multiple result"):
+        transport._pump_frames(ws)
+    monkeypatch.setattr(
+        "just_akash.transport.lease_shell.connect",
+        Mock(side_effect=InvalidHandshake("private-fixture-marker")),
+    )
+    with pytest.raises(RuntimeError, match="exact lease shell connection failed") as stopped:
+        with transport._connection("wss://fixture.invalid"):
+            pytest.fail("failed handshake was accepted")
+    assert "private-fixture-marker" not in str(stopped.value)

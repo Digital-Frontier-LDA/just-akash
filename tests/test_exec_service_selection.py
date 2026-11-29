@@ -146,7 +146,9 @@ class TestServiceFlagReachesTheTransport:
 
 @pytest.mark.parametrize("subcommand", ["exec", "connect"])
 @pytest.mark.parametrize("transport,code", [("ssh", 2), ("lease-shell", 1)])
-def test_named_service_requires_a_working_lease_shell(subcommand, transport, code, monkeypatch, capsys):
+def test_named_service_requires_a_working_lease_shell(
+    subcommand, transport, code, monkeypatch, capsys
+):
     import sys
     from unittest.mock import Mock
 
@@ -156,8 +158,19 @@ def test_named_service_requires_a_working_lease_shell(subcommand, transport, cod
     client.get_deployment.return_value = {"leases": []}
     resolve = Mock(return_value=(client, "123"))
     monkeypatch.setattr(cli, "_resolve_deployment_client", resolve)
-    monkeypatch.setattr(cli, "_require_ssh", lambda *args: pytest.fail("named service reached SSH"))
-    argv = ["just-akash", subcommand, "--dseq", "123", "--service", "worker", "--transport", transport]
+    monkeypatch.setattr(
+        cli, "_require_ssh", lambda *args: pytest.fail("named service reached SSH")
+    )
+    argv = [
+        "just-akash",
+        subcommand,
+        "--dseq",
+        "123",
+        "--service",
+        "worker",
+        "--transport",
+        transport,
+    ]
     if subcommand == "exec":
         argv.append("hostname")
     monkeypatch.setattr(sys, "argv", argv)

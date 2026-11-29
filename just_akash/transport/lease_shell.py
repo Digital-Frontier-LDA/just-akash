@@ -38,7 +38,7 @@ import tty
 import urllib.parse
 
 import akash_lease_core as _core
-from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, WebSocketException
 from websockets.sync.client import connect
 
 from just_akash._diagnostics import Code, emit
@@ -159,12 +159,22 @@ class LeaseShellTransport(Transport):
             services = self._known_services() or None
         target = self._config.expected_lease
         if target is not None:
-            if (self._provider_address != target.provider or self._config.dseq != target.dseq
-                    or services != [self._config.service_name] or not self._config.service_name):
-                raise RuntimeError("The shell target no longer matches the expected lease and service.")
+            if (
+                self._provider_address != target.provider
+                or self._config.dseq != target.dseq
+                or services != [self._config.service_name]
+                or not self._config.service_name
+            ):
+                raise RuntimeError(
+                    "The shell target no longer matches the expected lease and service."
+                )
             return self._get_api_client().create_jwt(
-                target.dseq, ttl=min(ttl, 300), scope=scope, provider=target.provider,
-                services=services, expected_lease=target,
+                target.dseq,
+                ttl=min(ttl, 300),
+                scope=scope,
+                provider=target.provider,
+                services=services,
+                expected_lease=target,
             )
         if self._provider_address:
             return self._get_api_client().create_jwt_with_provider(
@@ -188,9 +198,14 @@ class LeaseShellTransport(Transport):
         """
         target = self._config.expected_lease
         if target is not None:
-            if (not self._config.service_name or self._config.dseq != target.dseq
-                    or self._config.provider_proxy_url != TransportConfig.provider_proxy_url):
-                raise RuntimeError("Expected lease requires its deployment, named service and mainnet proxy.")
+            if (
+                not self._config.service_name
+                or self._config.dseq != target.dseq
+                or self._config.provider_proxy_url != TransportConfig.provider_proxy_url
+            ):
+                raise RuntimeError(
+                    "Expected lease requires its deployment, named service and mainnet proxy."
+                )
             origin = target.provider_origin(self._get_api_client(), self._config.service_name)
             self._provider_address = target.provider
             self._provider_host_uri = origin
@@ -413,6 +428,18 @@ class LeaseShellTransport(Transport):
             msg["data"] = base64.b64encode(stdin_data.encode("utf-8")).decode("ascii")
         return json.dumps(msg)
 
+    @contextlib.contextmanager
+    def _connection(self, *args, **kwargs):
+        try:
+            with connect(*args, **kwargs) as ws:
+                yield ws
+        except (WebSocketException, OSError) as error:
+            if not self._config.expected_lease:
+                raise
+            if isinstance(error, ConnectionClosedError) and _is_auth_expiry(error):
+                raise RuntimeError("The exact lease authorization expired.") from None
+            raise RuntimeError("The exact lease shell connection failed.") from None
+
     def _ws_log_options(self) -> dict:
         return {"logger": _quiet_ws_logger} if self._config.expected_lease else {}
 
@@ -618,7 +645,9 @@ class LeaseShellTransport(Transport):
         except (RuntimeError, _core.MalformedResultFrame) as error:
             if _is_auth_expiry_message(str(error)):
                 raise RuntimeError("The exact lease authorization expired.") from None
-            raise RuntimeError("The provider refused the exact lease request or its result was invalid.") from None
+            raise RuntimeError(
+                "The provider refused the exact lease request or its result was invalid."
+            ) from None
         return frame
 
     def _read_proxy_frame(self, ws, timeout: float, *, text_fallback: bool = False) -> bytes | None:
@@ -766,6 +795,8 @@ class LeaseShellTransport(Transport):
                 recovered += len(frame) - 1
             result = self._dispatch_frame(frame)
             if result is not None:
+                if self._config.expected_lease and pending_exit is not None:
+                    raise RuntimeError("The exact lease shell returned multiple result frames.")
                 # Exit code in hand -- but don't return yet. Keep draining any
                 # trailing stdout/stderr frame still in flight, bounded by the total
                 # ``result_grace_s`` budget (subsequent stdout frames dispatch as a
@@ -848,7 +879,7 @@ class LeaseShellTransport(Transport):
             ssl_ctx = ssl.create_default_context()
 
             try:
-                with connect(
+                with self._connection(
                     proxy_url,
                     ssl=ssl_ctx,
                     compression=None,
@@ -944,7 +975,7 @@ class LeaseShellTransport(Transport):
             ssl_ctx = ssl.create_default_context()
 
             try:
-                with connect(
+                with self._connection(
                     proxy_url,
                     ssl=ssl_ctx,
                     compression=None,
@@ -983,7 +1014,7 @@ class LeaseShellTransport(Transport):
             ssl_ctx = ssl.create_default_context()
 
             try:
-                with connect(
+                with self._connection(
                     proxy_url,
                     ssl=ssl_ctx,
                     compression=None,
@@ -1052,7 +1083,7 @@ class LeaseShellTransport(Transport):
         connect_msg = self._build_proxy_connect_msg(shell_path, jwt)
         ssl_ctx = ssl.create_default_context()
 
-        with connect(
+        with self._connection(
             proxy_url,
             ssl=ssl_ctx,
             compression=None,
@@ -1293,7 +1324,7 @@ class LeaseShellTransport(Transport):
             reconnect = False
 
             try:
-                with connect(
+                with self._connection(
                     proxy_url,
                     ssl=ssl_ctx,
                     compression=None,

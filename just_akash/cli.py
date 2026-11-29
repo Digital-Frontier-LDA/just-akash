@@ -488,7 +488,9 @@ def main():
 
     for shell_parser in (connect_p, exec_p):
         shell_parser.add_argument(
-            "--expected-lease", type=ShellLease.parse, metavar="OWNER/DSEQ/GSEQ/OSEQ/PROVIDER",
+            "--expected-lease",
+            type=ShellLease.parse,
+            metavar="OWNER/DSEQ/GSEQ/OSEQ/PROVIDER",
             help="Match this active winning lease and its reported --service before accessing pod zero.",
         )
     exec_p.add_argument("remote_cmd", help="Command to execute remotely")
@@ -1038,7 +1040,10 @@ def main():
                 from .api import CI_CONSOLE_ORIGIN, CIConsoleAPI
                 from .wallet_pool import select_client_for_dseq
 
-                if os.environ.get("AKASH_CONSOLE_URL", CI_CONSOLE_ORIGIN).rstrip("/") != CI_CONSOLE_ORIGIN:
+                if (
+                    os.environ.get("AKASH_CONSOLE_URL", CI_CONSOLE_ORIGIN).rstrip("/")
+                    != CI_CONSOLE_ORIGIN
+                ):
                     raise RuntimeError("The expected lease requires the mainnet Console origin.")
                 dseq = args.expected_lease.dseq
                 client = select_client_for_dseq(
@@ -1054,7 +1059,10 @@ def main():
                 if args.expected_lease:
                     # prepare() must match the lease using this Console before the provider is contacted.
                     deployment = {}
-                    options = {"expected_lease": args.expected_lease, "console_url": client.base_url}
+                    options = {
+                        "expected_lease": args.expected_lease,
+                        "console_url": client.base_url,
+                    }
                 else:
                     deployment = _enrich_deployment_with_provider(client, client.get_deployment(dseq))
                 transport = make_transport(

@@ -1079,9 +1079,16 @@ class AkashConsoleAPI:
             raise ValueError("services must be a list of service names, each a nonempty string")
         gseq = oseq = None
         if expected_lease is not None:
-            if (expected_lease.dseq != str(dseq_n) or provider != expected_lease.provider
-                    or not services or len(services) != 1 or scope != ["shell"]):
-                raise ValueError("the exact shell grant requires its lease, provider and one named service")
+            if (
+                expected_lease.dseq != str(dseq_n)
+                or provider != expected_lease.provider
+                or not services
+                or len(services) != 1
+                or scope != ["shell"]
+            ):
+                raise ValueError(
+                    "the exact shell grant requires its lease, provider and one named service"
+                )
             gseq, oseq = expected_lease.gseq, expected_lease.oseq
         elif provider is None or not services:
             provider, gseq, oseq, found = self._lease_target(
@@ -1094,9 +1101,13 @@ class AkashConsoleAPI:
         deployment.update(scope=scope, services=list(services))
         leases = {
             "access": "granular",
-            "permissions": [{"provider": provider, "access": "granular", "deployments": [deployment]}],
+            "permissions": [
+                {"provider": provider, "access": "granular", "deployments": [deployment]}
+            ],
         }
-        response = self._request("POST", "/v1/create-jwt-token", {"data": {"ttl": ttl, "leases": leases}})
+        response = self._request(
+            "POST", "/v1/create-jwt-token", {"data": {"ttl": ttl, "leases": leases}}
+        )
         if expected_lease is None:
             return self._jwt_from(response)
         try:

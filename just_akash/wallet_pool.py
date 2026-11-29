@@ -523,11 +523,6 @@ def select_client_for_dseq(
         def _read(client: AkashConsoleAPI = client) -> Any:
             nonlocal made
             made += 1
-            if expected_owner is not None:
-                record = deployment.get("deployment")
-                identity = record.get("id") if isinstance(record, dict) else None
-                if not isinstance(identity, dict) or identity.get("owner") != expected_owner:
-                    continue
             return client.get_deployment(str(dseq))
 
         # ⭐ PER-WALLET SHARE of the remaining budget (remaining / untried): a
@@ -542,6 +537,11 @@ def select_client_for_dseq(
             and isinstance(deployment, dict)
             and _extract_dseq(deployment) == str(dseq)
         ):
+            if expected_owner is not None:
+                record = deployment.get("deployment")
+                identity = record.get("id") if isinstance(record, dict) else None
+                if not isinstance(identity, dict) or identity.get("owner") != expected_owner:
+                    continue
             return client
     if unknown:
         raise OwnerLookupUnresolved(
