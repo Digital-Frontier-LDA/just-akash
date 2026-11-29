@@ -67,7 +67,7 @@ class ShellLease:
             if not isinstance(uri, str) or any(ord(c) <= 32 for c in uri) or "\\" in uri:
                 raise ValueError()
             parts = urlsplit(uri)
-            valid = (
+            if (
                 parts.scheme == "https"
                 and parts.hostname
                 and parts.username is None
@@ -76,12 +76,11 @@ class ShellLease:
                 and parts.path in ("", "/")
                 and not parts.query
                 and not parts.fragment
-            )
+            ):
+                return uri.removesuffix("/")
         except ValueError:
-            valid = False
-        if not valid:
-            raise RuntimeError("The matched provider has no verified HTTPS origin.")
-        return uri.removesuffix("/")
+            pass
+        raise RuntimeError("The matched provider has no verified HTTPS origin.")
 
     def check_grant(self, token: str, requested: dict, ttl: int) -> None:
         """Check the Console grant before forwarding it. The provider verifies its signature."""
