@@ -84,7 +84,7 @@ class ShellLease:
         return uri.removesuffix("/")
 
     def check_grant(self, token: str, requested: dict, ttl: int) -> None:
-        """Check Console response scope before forwarding. The provider verifies the JWT signature."""
+        """Check the Console grant before forwarding it. The provider verifies its signature."""
         try:
             header, payload, signature = token.split(".")
             if not header or not signature:

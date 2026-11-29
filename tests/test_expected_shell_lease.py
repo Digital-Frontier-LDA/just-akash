@@ -274,6 +274,8 @@ def test_console_override_stops_before_any_credential_lookup(monkeypatch, capsys
     [
         bytes([103]) + b"private-fixture-marker",
         bytes([102]) + b'{"private-fixture-marker":true}',
+        bytes([102]) + b'{"exit_code":256}',
+        bytes([102]) + b'{"exit_code":-256}',
         json.dumps({"type": "error", "message": "private-fixture-marker"}),
     ],
 )

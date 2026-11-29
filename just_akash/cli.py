@@ -491,7 +491,7 @@ def main():
             "--expected-lease",
             type=ShellLease.parse,
             metavar="OWNER/DSEQ/GSEQ/OSEQ/PROVIDER",
-            help="Match this active winning lease and its reported --service before accessing pod zero.",
+            help="Match the active winning lease and its reported --service before accessing pod zero.",
         )
     exec_p.add_argument("remote_cmd", help="Command to execute remotely")
 
@@ -1057,14 +1057,16 @@ def main():
 
                 options = {}
                 if args.expected_lease:
-                    # prepare() must match the lease using this Console before the provider is contacted.
+                    # prepare() verifies the winning lease before contacting its provider.
                     deployment = {}
                     options = {
                         "expected_lease": args.expected_lease,
                         "console_url": client.base_url,
                     }
                 else:
-                    deployment = _enrich_deployment_with_provider(client, client.get_deployment(dseq))
+                    deployment = _enrich_deployment_with_provider(
+                        client, client.get_deployment(dseq)
+                    )
                 transport = make_transport(
                     "lease-shell",
                     dseq=dseq,

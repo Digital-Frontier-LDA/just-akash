@@ -641,7 +641,9 @@ class LeaseShellTransport(Transport):
             if frame and frame[0] == _FRAME_FAILURE:
                 raise RuntimeError(frame[1:].decode(errors="replace"))
             if frame and frame[0] == _FRAME_RESULT:
-                _core.parse_result_exit_code(frame[1:])
+                code = _core.parse_result_exit_code(frame[1:])
+                if type(code) is not int or not 0 <= code <= 255:
+                    raise RuntimeError("The remote exit code is outside the CLI exit range.")
         except (RuntimeError, _core.MalformedResultFrame) as error:
             if _is_auth_expiry_message(str(error)):
                 raise RuntimeError("The exact lease authorization expired.") from None
@@ -650,7 +652,9 @@ class LeaseShellTransport(Transport):
             ) from None
         return frame
 
-    def _read_proxy_frame(self, ws, timeout: float, *, text_fallback: bool = False) -> bytes | None:
+    def _read_proxy_frame(
+        self, ws, timeout: float, *, text_fallback: bool = False
+    ) -> bytes | None:
         raw = ws.recv(timeout=timeout)
         if isinstance(raw, bytes):
             return raw
