@@ -87,6 +87,9 @@ def _is_auth_expiry(exc: ConnectionClosedError) -> bool:
 
 
 _logger = logging.getLogger(__name__)
+# websockets debug frame logs include the JWT-bearing provider-proxy connect envelope.
+_quiet_ws_logger = logging.Logger("just_akash.qualified_shell")
+_quiet_ws_logger.disabled = True
 
 
 def _null_or_missing_exit_code(payload: bytes) -> str | None:
@@ -410,6 +413,9 @@ class LeaseShellTransport(Transport):
             msg["data"] = base64.b64encode(stdin_data.encode("utf-8")).decode("ascii")
         return json.dumps(msg)
 
+    def _ws_log_options(self) -> dict:
+        return {"logger": _quiet_ws_logger} if self._config.expected_lease else {}
+
     def _get_proxy_ws_url(self) -> str:
         proxy = self._config.provider_proxy_url
         parsed = urllib.parse.urlparse(proxy)
@@ -601,6 +607,21 @@ class LeaseShellTransport(Transport):
     def _recv_proxy_message(
         self, ws, timeout: float = PROXY_RECV_TIMEOUT, *, text_fallback: bool = False
     ) -> bytes | None:
+        if not self._config.expected_lease:
+            return self._read_proxy_frame(ws, timeout, text_fallback=text_fallback)
+        try:
+            frame = self._read_proxy_frame(ws, timeout, text_fallback=text_fallback)
+            if frame and frame[0] == _FRAME_FAILURE:
+                raise RuntimeError(frame[1:].decode(errors="replace"))
+            if frame and frame[0] == _FRAME_RESULT:
+                _core.parse_result_exit_code(frame[1:])
+        except (RuntimeError, _core.MalformedResultFrame) as error:
+            if _is_auth_expiry_message(str(error)):
+                raise RuntimeError("The exact lease authorization expired.") from None
+            raise RuntimeError("The provider refused the exact lease request or its result was invalid.") from None
+        return frame
+
+    def _read_proxy_frame(self, ws, timeout: float, *, text_fallback: bool = False) -> bytes | None:
         raw = ws.recv(timeout=timeout)
         if isinstance(raw, bytes):
             return raw
@@ -834,6 +855,7 @@ class LeaseShellTransport(Transport):
                     open_timeout=30,
                     ping_interval=30,
                     ping_timeout=20,
+                    **self._ws_log_options(),
                 ) as ws:
                     ws.send(connect_msg)
                     result = self._pump_frames(ws)
@@ -929,6 +951,7 @@ class LeaseShellTransport(Transport):
                     open_timeout=30,
                     ping_interval=30,
                     ping_timeout=20,
+                    **self._ws_log_options(),
                 ) as ws:
                     connect_msg = self._build_proxy_connect_msg(shell_url, jwt)
                     ws.send(connect_msg)
@@ -967,6 +990,7 @@ class LeaseShellTransport(Transport):
                     open_timeout=30,
                     ping_interval=30,
                     ping_timeout=20,
+                    **self._ws_log_options(),
                 ) as ws:
                     connect_msg = self._build_proxy_connect_msg(shell_url, jwt)
                     ws.send(connect_msg)
@@ -1035,6 +1059,7 @@ class LeaseShellTransport(Transport):
             open_timeout=30,
             ping_interval=30,
             ping_timeout=20,
+            **self._ws_log_options(),
         ) as ws:
             ws.send(connect_msg)
             self._ws = ws
@@ -1275,6 +1300,7 @@ class LeaseShellTransport(Transport):
                     open_timeout=30,
                     ping_interval=30,
                     ping_timeout=20,
+                    **self._ws_log_options(),
                 ) as ws:
                     ws.send(connect_msg)
                     while True:

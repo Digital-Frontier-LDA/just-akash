@@ -44,7 +44,14 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
     client = CIConsoleAPI(fake_api_key())
     first = row()
     first["id"]["gseq"] = 1
-    monkeypatch.setattr(client, "get_deployment", lambda dseq: {"leases": [first, row()]})
+    monkeypatch.setattr(
+        client,
+        "get_deployment",
+        lambda dseq: {
+            "deployment": {"id": {"owner": OWNER, "dseq": dseq}},
+            "leases": [first, row()],
+        },
+    )
     monkeypatch.setattr(
         client, "get_provider", lambda provider: {"hostUri": ORIGIN, "owner": provider}
     )
@@ -72,7 +79,9 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
         }
 
     monkeypatch.setattr(client, "_request", respond)
-    monkeypatch.setattr(cli, "_resolve_deployment_client", lambda d: (client, d))
+    monkeypatch.setattr("just_akash.wallet_pool.configured_api_keys", lambda: [client.api_key])
+    monkeypatch.setattr("just_akash.api.CIConsoleAPI", lambda key: client)
+    monkeypatch.delenv("AKASH_CONSOLE_URL", raising=False)
     monkeypatch.setattr("just_akash.transport.lease_shell.CIConsoleAPI", lambda key: client)
     monkeypatch.setattr(cli, "_require_ssh", lambda *args: pytest.fail("unexpected SSH"))
 
@@ -233,3 +242,42 @@ def test_unexpected_returned_token_is_withheld(fault):
     with pytest.raises(RuntimeError, match="outside the expected lease grant") as stopped:
         TARGET.check_grant(token, grant, 300)
     assert token not in str(stopped.value)
+
+
+def test_console_override_stops_before_any_credential_lookup(monkeypatch, capsys):
+    monkeypatch.setenv("AKASH_CONSOLE_URL", "http://127.0.0.1:9090")
+    monkeypatch.setattr(
+        "just_akash.wallet_pool.configured_api_keys", lambda: pytest.fail("looked up keys")
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["just-akash", "exec", "--expected-lease", LEASE, "--service", SERVICE, "hostname"],
+    )
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 1
+    assert "mainnet Console" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        bytes([103]) + b"private-fixture-marker",
+        bytes([102]) + b'{"private-fixture-marker":true}',
+        json.dumps({"type": "error", "message": "private-fixture-marker"}),
+    ],
+)
+def test_qualified_shell_withholds_error_frame_and_debug_payloads(frame):
+    from just_akash.transport import TransportConfig
+
+    config = TransportConfig(
+        dseq=TARGET.dseq, api_key=fake_api_key(), service_name=SERVICE, expected_lease=TARGET
+    )
+    transport = LeaseShellTransport(config)
+    ws = Mock()
+    ws.recv.return_value = frame
+    with pytest.raises(RuntimeError) as stopped:
+        transport._recv_proxy_message(ws)
+    assert "private-fixture-marker" not in str(stopped.value)
+    assert transport._ws_log_options()["logger"].disabled

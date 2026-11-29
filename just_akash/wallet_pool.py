@@ -480,6 +480,7 @@ def confirm_quiet_or_reselect(
 def select_client_for_dseq(
     dseq: str,
     *,
+    expected_owner: str | None = None,
     client_factory: Callable[[str], AkashConsoleAPI] = AkashConsoleAPI,
 ) -> AkashConsoleAPI:
     """Find the configured wallet that positively owns ``dseq`` by read-back.
@@ -522,6 +523,11 @@ def select_client_for_dseq(
         def _read(client: AkashConsoleAPI = client) -> Any:
             nonlocal made
             made += 1
+            if expected_owner is not None:
+                record = deployment.get("deployment")
+                identity = record.get("id") if isinstance(record, dict) else None
+                if not isinstance(identity, dict) or identity.get("owner") != expected_owner:
+                    continue
             return client.get_deployment(str(dseq))
 
         # ⭐ PER-WALLET SHARE of the remaining budget (remaining / untried): a

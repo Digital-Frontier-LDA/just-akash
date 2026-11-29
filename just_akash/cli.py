@@ -1034,7 +1034,18 @@ def main():
         if args.service and args.transport == "ssh":
             parser.error("--service requires the lease-shell transport")
         try:
-            client, dseq = _resolve_deployment_client(args.dseq)
+            if args.expected_lease:
+                from .api import CI_CONSOLE_ORIGIN, CIConsoleAPI
+                from .wallet_pool import select_client_for_dseq
+
+                if os.environ.get("AKASH_CONSOLE_URL", CI_CONSOLE_ORIGIN).rstrip("/") != CI_CONSOLE_ORIGIN:
+                    raise RuntimeError("The expected lease requires the mainnet Console origin.")
+                dseq = args.expected_lease.dseq
+                client = select_client_for_dseq(
+                    dseq, expected_owner=args.expected_lease.owner, client_factory=CIConsoleAPI
+                )
+            else:
+                client, dseq = _resolve_deployment_client(args.dseq)
             transport = None
             if args.transport == "lease-shell":
                 from .transport import make_transport
