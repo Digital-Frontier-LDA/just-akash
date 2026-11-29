@@ -13,25 +13,22 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from just_akash.transport.base import TransportConfig
 from just_akash.transport.lease_shell import LeaseShellTransport
 from tests._creds import fake_api_key
 
 
 def _make_transport():
-    t = LeaseShellTransport.__new__(LeaseShellTransport)
+    config = TransportConfig(
+        dseq="1", api_key=fake_api_key(), provider_proxy_url="https://provider-proxy.akash.network"
+    )
+    t = LeaseShellTransport(config)
     t._provider_host_uri = "https://provider.us-east.akash.pub:8443"
     t._service = "web"
-    t._provider_address = None
-    t._ws = None
     mock_api = MagicMock()
     mock_api.create_jwt.return_value = "test-jwt-token"
     mock_api.create_jwt_with_provider.return_value = "test-jwt-token"
     t._api_client = mock_api
-    mock_config = MagicMock()
-    mock_config.dseq = "1"
-    mock_config.api_key = fake_api_key()
-    mock_config.provider_proxy_url = "https://provider-proxy.akash.network"
-    t._config = mock_config
     return t
 
 
