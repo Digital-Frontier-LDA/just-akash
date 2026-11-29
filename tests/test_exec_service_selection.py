@@ -142,3 +142,28 @@ class TestServiceFlagReachesTheTransport:
         assert captured.get("service_name") == "runner", (
             f"--service never reached make_transport for `{subcommand}`; got {captured!r}"
         )
+
+
+@pytest.mark.parametrize("subcommand", ["exec", "connect"])
+@pytest.mark.parametrize("transport,code", [("ssh", 2), ("lease-shell", 1)])
+def test_named_service_requires_a_working_lease_shell(subcommand, transport, code, monkeypatch, capsys):
+    import sys
+    from unittest.mock import Mock
+
+    import just_akash.cli as cli
+
+    client = Mock()
+    client.get_deployment.return_value = {"leases": []}
+    resolve = Mock(return_value=(client, "123"))
+    monkeypatch.setattr(cli, "_resolve_deployment_client", resolve)
+    monkeypatch.setattr(cli, "_require_ssh", lambda *args: pytest.fail("named service reached SSH"))
+    argv = ["just-akash", subcommand, "--dseq", "123", "--service", "worker", "--transport", transport]
+    if subcommand == "exec":
+        argv.append("hostname")
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == code
+    assert "service" in capsys.readouterr().err
+    if transport == "ssh":
+        resolve.assert_not_called()

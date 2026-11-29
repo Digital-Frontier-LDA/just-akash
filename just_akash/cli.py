@@ -218,7 +218,7 @@ _SERVICE_HELP = (
     "Service (container) to target. Needed when the deployment has several "
     "services, or when the lease has not reported its service status yet "
     "(the Console API populates it lazily, so it can be empty even after a "
-    "container is up). Skips inference entirely."
+    "container is up). A named service requires lease-shell."
 )
 
 
@@ -1018,12 +1018,14 @@ def main():
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
-    # ── connect ────────────────────────────────────────
-    elif args.command == "connect":
+    # ── connect / exec ───────────────────────────────────
+    elif args.command in ("connect", "exec"):
+        if args.service and args.transport == "ssh":
+            parser.error("--service requires the lease-shell transport")
         try:
             client, dseq = _resolve_deployment_client(args.dseq)
-            use_lease_shell = args.transport == "lease-shell"
-            if use_lease_shell:
+            transport = None
+            if args.transport == "lease-shell":
                 from .transport import make_transport
 
                 deployment = _enrich_deployment_with_provider(client, client.get_deployment(dseq))
@@ -1035,58 +1037,27 @@ def main():
                     service_name=args.service or None,
                 )
                 if not transport.validate():
+                    if args.service:
+                        raise RuntimeError("Lease-shell is unavailable for the requested service.")
                     print(
                         "Notice: lease-shell transport is not available for this deployment "
                         "(no active lease or provider hostUri missing). Falling back to SSH.",
                         file=sys.stderr,
                     )
-                    use_lease_shell = False
-            if use_lease_shell:
+                    transport = None
+            if transport is not None:
                 transport.prepare()
+                if args.command == "exec":
+                    sys.exit(transport.exec(args.remote_cmd))
                 transport.connect()
             else:
                 ssh, ssh_cmd = _require_ssh(client, dseq, args.key)
+                if args.command == "exec":
+                    ssh_cmd.append(args.remote_cmd)
+                    print(f"Executing on {ssh['host']}:{ssh['port']}...")
+                    sys.exit(subprocess.run(ssh_cmd, text=True).returncode)
                 print(f"Connecting to {ssh['host']}:{ssh['port']}...")
                 os.execvp("ssh", ssh_cmd)
-        except RuntimeError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            sys.exit(1)
-
-    # ── exec ───────────────────────────────────────────
-    elif args.command == "exec":
-        try:
-            client, dseq = _resolve_deployment_client(args.dseq)
-            use_lease_shell = args.transport == "lease-shell"
-            if use_lease_shell:
-                from .transport import make_transport
-
-                deployment = _enrich_deployment_with_provider(client, client.get_deployment(dseq))
-                transport = make_transport(
-                    "lease-shell",
-                    dseq=dseq,
-                    api_key=client.api_key,
-                    deployment=deployment,
-                    service_name=args.service or None,
-                )
-                if not transport.validate():
-                    print(
-                        "Notice: lease-shell transport is not available for this deployment "
-                        "(no active lease or provider hostUri missing). Falling back to SSH.",
-                        file=sys.stderr,
-                    )
-                    use_lease_shell = False
-            if use_lease_shell:
-                transport.prepare()
-                rc = transport.exec(args.remote_cmd)
-                sys.exit(rc)
-            else:
-                ssh, ssh_cmd = _require_ssh(client, dseq, args.key)
-                ssh_cmd.append(args.remote_cmd)
-                print(f"Executing on {ssh['host']}:{ssh['port']}...")
-                # `exec` runs a user-supplied command on the user's own deployment
-                # by design (this is `ssh host <cmd>`); the command is the feature.
-                result = subprocess.run(ssh_cmd, text=True)
-                sys.exit(result.returncode)
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)

@@ -89,7 +89,9 @@ make_transport(name, **kw)   __init__.py — factory → TransportConfig
 ```
 
 `connect`, `exec`, `inject` default to **lease-shell** (no SSH required) and fall
-back to SSH when the deployment has no active lease / provider hostUri. `logs` and
+back to SSH when the deployment has no active lease / provider hostUri. For
+`connect` and `exec`, an explicit `--service` requires a working lease-shell. SSH
+addresses a deployment endpoint and cannot select its container. `logs` and
 `events` are lease-shell only (no SSH equivalent).
 
 ### Lease-shell data flow (exec)
