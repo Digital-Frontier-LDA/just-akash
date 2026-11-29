@@ -42,7 +42,7 @@ from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.sync.client import connect
 
 from just_akash._diagnostics import Code, emit
-from just_akash.api import AkashConsoleAPI
+from just_akash.api import CI_CONSOLE_ORIGIN, AkashConsoleAPI, CIConsoleAPI
 
 from .base import Transport, TransportConfig
 
@@ -126,6 +126,10 @@ class LeaseShellTransport(Transport):
         self._ws = None
 
     def _get_api_client(self) -> AkashConsoleAPI:
+        if self._config.expected_lease and self._config.console_url != CI_CONSOLE_ORIGIN:
+            raise RuntimeError("The expected lease requires the mainnet Console origin.")
+        if self._api_client is None and self._config.expected_lease:
+            self._api_client = CIConsoleAPI(self._config.api_key)
         if self._api_client is None:
             self._api_client = AkashConsoleAPI(
                 api_key=self._config.api_key,
@@ -150,6 +154,15 @@ class LeaseShellTransport(Transport):
             services = [self._service]
         if services is None:
             services = self._known_services() or None
+        target = self._config.expected_lease
+        if target is not None:
+            if (self._provider_address != target.provider or self._config.dseq != target.dseq
+                    or services != [self._config.service_name] or not self._config.service_name):
+                raise RuntimeError("The shell target no longer matches the expected lease and service.")
+            return self._get_api_client().create_jwt(
+                target.dseq, ttl=min(ttl, 300), scope=scope, provider=target.provider,
+                services=services, expected_lease=target,
+            )
         if self._provider_address:
             return self._get_api_client().create_jwt_with_provider(
                 self._config.dseq,
@@ -170,6 +183,15 @@ class LeaseShellTransport(Transport):
         require a service name — used by streaming endpoints (logs, events)
         that operate at the lease level.
         """
+        target = self._config.expected_lease
+        if target is not None:
+            if (not self._config.service_name or self._config.dseq != target.dseq
+                    or self._config.provider_proxy_url != TransportConfig.provider_proxy_url):
+                raise RuntimeError("Expected lease requires its deployment, named service and mainnet proxy.")
+            origin = target.provider_origin(self._get_api_client(), self._config.service_name)
+            self._provider_address = target.provider
+            self._provider_host_uri = origin
+            return origin
         leases = self._config.deployment.get("leases", [])
         if not leases or not isinstance(leases, list):
             raise RuntimeError(
@@ -289,11 +311,15 @@ class LeaseShellTransport(Transport):
             return next(iter(services))
         return None
 
+    def _shell_path(self) -> str:
+        target = self._config.expected_lease
+        gseq, oseq = (target.gseq, target.oseq) if target else (1, 1)
+        return f"{self._provider_host_uri}/lease/{self._config.dseq}/{gseq}/{oseq}/shell"
+
     def _build_provider_shell_url(
         self, command: str | None = None, tty: bool = False, stdin: bool = False
     ) -> str:
         assert self._provider_host_uri is not None  # noqa: S101 type-narrowing
-        dseq = self._config.dseq
         qs_parts = [
             "podIndex=0",
             f"service={urllib.parse.quote(self._service or '', safe='')}",
@@ -332,13 +358,12 @@ class LeaseShellTransport(Transport):
             for i, part in enumerate(parts):
                 qs_parts.append(f"cmd{i}={urllib.parse.quote(part, safe='')}")
         qs = "&".join(qs_parts)
-        return f"{self._provider_host_uri}/lease/{dseq}/1/1/shell?{qs}"
+        return f"{self._shell_path()}?{qs}"
 
     def _build_shell_url_sh_c(
         self, shell_command: str, tty: bool = False, stdin: bool = False
     ) -> str:
         assert self._provider_host_uri is not None  # noqa: S101 type-narrowing
-        dseq = self._config.dseq
         qs_parts = [
             "podIndex=0",
             f"service={urllib.parse.quote(self._service or '', safe='')}",
@@ -350,7 +375,7 @@ class LeaseShellTransport(Transport):
             f"cmd2={urllib.parse.quote(shell_command, safe='')}",
         ]
         qs = "&".join(qs_parts)
-        return f"{self._provider_host_uri}/lease/{dseq}/1/1/shell?{qs}"
+        return f"{self._shell_path()}?{qs}"
 
     def _build_logs_url(
         self, follow: bool = False, tail: int = 100, service: str | None = None
@@ -1352,6 +1377,9 @@ class LeaseShellTransport(Transport):
         )
 
     def validate(self) -> bool:
+        if self._config.expected_lease:
+            self._resolve_provider()
+            return True
         leases = self._config.deployment.get("leases", [])
         if not leases or not isinstance(leases, list):
             return False

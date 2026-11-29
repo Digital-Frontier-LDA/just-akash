@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ._confidential import request_is_confidential, sanitize_exception, withheld_error
+from .shell_target import ShellLease
 
 logger = logging.getLogger("akash.api")
 
@@ -1041,6 +1042,7 @@ class AkashConsoleAPI:
         *,
         provider: str | None = None,
         services: list[str] | None = None,
+        expected_lease: ShellLease | None = None,
     ) -> str:
         """Request a short-lived JWT for provider access (shell, logs, events…) to ONE lease.
 
@@ -1076,7 +1078,12 @@ class AkashConsoleAPI:
         ):
             raise ValueError("services must be a list of service names, each a nonempty string")
         gseq = oseq = None
-        if provider is None or not services:
+        if expected_lease is not None:
+            if (expected_lease.dseq != str(dseq_n) or provider != expected_lease.provider
+                    or not services or len(services) != 1 or scope != ["shell"]):
+                raise ValueError("the exact shell grant requires its lease, provider and one named service")
+            gseq, oseq = expected_lease.gseq, expected_lease.oseq
+        elif provider is None or not services:
             provider, gseq, oseq, found = self._lease_target(
                 dseq_n, provider, need_services=not services
             )
@@ -1085,26 +1092,19 @@ class AkashConsoleAPI:
         if gseq is not None and oseq is not None:
             deployment.update(gseq=gseq, oseq=oseq)
         deployment.update(scope=scope, services=list(services))
-        response = self._request(
-            "POST",
-            "/v1/create-jwt-token",
-            {
-                "data": {
-                    "ttl": ttl,
-                    "leases": {
-                        "access": "granular",
-                        "permissions": [
-                            {
-                                "provider": provider,
-                                "access": "granular",
-                                "deployments": [deployment],
-                            }
-                        ],
-                    },
-                }
-            },
-        )
-        return self._jwt_from(response)
+        leases = {
+            "access": "granular",
+            "permissions": [{"provider": provider, "access": "granular", "deployments": [deployment]}],
+        }
+        response = self._request("POST", "/v1/create-jwt-token", {"data": {"ttl": ttl, "leases": leases}})
+        if expected_lease is None:
+            return self._jwt_from(response)
+        try:
+            token = self._jwt_from(response)
+        except RuntimeError:
+            raise RuntimeError("Console returned no usable exact lease token.") from None
+        expected_lease.check_grant(token, leases, ttl)
+        return token
 
     def _lease_target(
         self, dseq: int, provider: str | None, *, need_services: bool = True

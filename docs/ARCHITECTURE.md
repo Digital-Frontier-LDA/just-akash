@@ -94,6 +94,8 @@ back to SSH when the deployment has no active lease / provider hostUri. For
 addresses a deployment endpoint and cannot select its container. `logs` and
 `events` are lease-shell only (no SSH equivalent).
 
+For a worker identity check, take the winning lease ID from the approved provisioning receipt. Pass `--expected-lease OWNER/DSEQ/GSEQ/OSEQ/PROVIDER --service SERVICE` to `exec` or `connect`. The CLI matches the active Console lease, the reported service and the provider's registered HTTPS origin. It checks the owner and exact permissions of the short-lived shell token before presenting it through the mainnet provider proxy. The shell path uses the matched group and order and addresses pod zero. Operators can use this path to read a **public** certificate request from a single-pod island. The signer still has to authorize that request for the current registry generation. Keep one-time activation tokens and private keys out of shell commands and lease-shell `inject` payloads.
+
 ### Lease-shell data flow (exec)
 
 ```text

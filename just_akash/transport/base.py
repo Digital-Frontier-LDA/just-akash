@@ -10,6 +10,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..shell_target import ShellLease
+
 
 @dataclass
 class TransportConfig:
@@ -34,6 +36,7 @@ class TransportConfig:
     # command is never delayed. The drain returns on close, so this only bounds the
     # pathological slow/no-close case; raise it only if telemetry shows late frames.
     result_grace_s: float = 0.25
+    expected_lease: ShellLease | None = None
 
 
 class Transport(ABC):

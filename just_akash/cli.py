@@ -484,6 +484,13 @@ def main():
         default="",
         help=_SERVICE_HELP,
     )
+    from .shell_target import ShellLease
+
+    for shell_parser in (connect_p, exec_p):
+        shell_parser.add_argument(
+            "--expected-lease", type=ShellLease.parse, metavar="OWNER/DSEQ/GSEQ/OSEQ/PROVIDER",
+            help="Match this active winning lease and its reported --service before accessing pod zero.",
+        )
     exec_p.add_argument("remote_cmd", help="Command to execute remotely")
 
     # ── benchmark ──────────────────────────────────────
@@ -1020,6 +1027,10 @@ def main():
 
     # ── connect / exec ───────────────────────────────────
     elif args.command in ("connect", "exec"):
+        if args.expected_lease is not None:
+            if not args.service or (args.dseq and args.dseq != args.expected_lease.dseq):
+                parser.error("--expected-lease requires --service and a matching deployment")
+            args.dseq = args.expected_lease.dseq
         if args.service and args.transport == "ssh":
             parser.error("--service requires the lease-shell transport")
         try:
@@ -1028,15 +1039,22 @@ def main():
             if args.transport == "lease-shell":
                 from .transport import make_transport
 
-                deployment = _enrich_deployment_with_provider(client, client.get_deployment(dseq))
+                options = {}
+                if args.expected_lease:
+                    # prepare() must match the lease using this Console before the provider is contacted.
+                    deployment = {}
+                    options = {"expected_lease": args.expected_lease, "console_url": client.base_url}
+                else:
+                    deployment = _enrich_deployment_with_provider(client, client.get_deployment(dseq))
                 transport = make_transport(
                     "lease-shell",
                     dseq=dseq,
                     api_key=client.api_key,
                     deployment=deployment,
                     service_name=args.service or None,
+                    **options,
                 )
-                if not transport.validate():
+                if not args.expected_lease and not transport.validate():
                     if args.service:
                         raise RuntimeError("Lease-shell is unavailable for the requested service.")
                     print(
