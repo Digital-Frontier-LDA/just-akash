@@ -491,8 +491,13 @@ def main():
             "--expected-lease",
             type=ShellLease.parse,
             metavar="OWNER/DSEQ/GSEQ/OSEQ/PROVIDER",
-            help="Match the active winning lease and its reported --service before accessing pod zero.",
+            help="Match the active winning lease and its --service before accessing pod zero.",
         )
+    exec_p.add_argument(
+        "--single-attempt",
+        action="store_true",
+        help="Dispatch once over lease-shell. Reconcile an uncertain outcome before retrying.",
+    )
     exec_p.add_argument("remote_cmd", help="Command to execute remotely")
 
     # ── benchmark ──────────────────────────────────────
@@ -1029,6 +1034,9 @@ def main():
 
     # ── connect / exec ───────────────────────────────────
     elif args.command in ("connect", "exec"):
+        single_attempt = args.command == "exec" and args.single_attempt
+        if single_attempt and args.transport != "lease-shell":
+            parser.error("--single-attempt requires the lease-shell transport")
         if args.expected_lease is not None:
             if not args.service or (args.dseq and args.dseq != args.expected_lease.dseq):
                 parser.error("--expected-lease requires --service and a matching deployment")
@@ -1067,6 +1075,8 @@ def main():
                     deployment = _enrich_deployment_with_provider(
                         client, client.get_deployment(dseq)
                     )
+                if single_attempt:
+                    options["single_attempt"] = True
                 transport = make_transport(
                     "lease-shell",
                     dseq=dseq,
@@ -1076,7 +1086,7 @@ def main():
                     **options,
                 )
                 if not args.expected_lease and not transport.validate():
-                    if args.service:
+                    if args.service or single_attempt:
                         raise RuntimeError("Lease-shell is unavailable for the requested service.")
                     print(
                         "Notice: lease-shell transport is not available for this deployment "

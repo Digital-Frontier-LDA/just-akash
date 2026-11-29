@@ -1,10 +1,10 @@
 """The Console grant and provider route must identify the same active lease."""
 
 import base64
-from copy import deepcopy
 import json
 import sys
 import time
+from copy import deepcopy
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,7 +15,6 @@ from just_akash.api import CIConsoleAPI
 from just_akash.shell_target import ShellLease
 from just_akash.transport import LeaseShellTransport
 from tests._creds import fake_api_key
-
 
 OWNER = "akash1" + "q" * 38
 PROVIDER = "akash1" + "f" * 38
@@ -94,6 +93,7 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
     monkeypatch.setattr(cli, "_require_ssh", lambda *args: pytest.fail("unexpected SSH"))
 
     def observe(transport, *args):
+        assert transport._config.single_attempt is (command == "exec")
         assert transport._fetch_jwt()
         expected = {
             "access": "granular",
@@ -124,7 +124,9 @@ def test_cli_uses_the_same_winning_tuple_for_the_grant_and_provider(command, mon
 
     monkeypatch.setattr(LeaseShellTransport, command, observe)
     argv = ["just-akash", command, "--expected-lease", LEASE, "--service", SERVICE]
-    monkeypatch.setattr(sys, "argv", argv + (["hostname"] if command == "exec" else []))
+    if command == "exec":
+        argv.extend(["--single-attempt", "hostname"])
+    monkeypatch.setattr(sys, "argv", argv)
     if command == "exec":
         with pytest.raises(SystemExit) as result:
             cli.main()
@@ -315,7 +317,9 @@ def test_duplicate_result_and_handshake_error_cannot_certify_exact_read(monkeypa
         "just_akash.transport.lease_shell.connect",
         Mock(side_effect=InvalidHandshake("private-fixture-marker")),
     )
-    with pytest.raises(RuntimeError, match="exact lease shell connection failed") as stopped:
-        with transport._connection("wss://fixture.invalid"):
-            pytest.fail("failed handshake was accepted")
+    with (
+        pytest.raises(RuntimeError, match="exact lease shell connection failed") as stopped,
+        transport._connection("wss://fixture.invalid"),
+    ):
+        pytest.fail("failed handshake was accepted")
     assert "private-fixture-marker" not in str(stopped.value)

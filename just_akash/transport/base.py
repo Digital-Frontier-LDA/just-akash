@@ -37,6 +37,7 @@ class TransportConfig:
     # pathological slow/no-close case; raise it only if telemetry shows late frames.
     result_grace_s: float = 0.25
     expected_lease: ShellLease | None = None
+    single_attempt: bool = False
 
 
 class Transport(ABC):

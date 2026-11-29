@@ -761,8 +761,8 @@ class LeaseShellTransport(Transport):
                 # success. Surface it as an error instead.
                 raise RuntimeError(
                     "provider-proxy closed the connection without sending a result "
-                    "(exit-code) frame; the command's exit code is unknown. Re-run; "
-                    "if this persists the provider may be closing the session early."
+                    "(exit-code) frame; the command's outcome is unknown. "
+                    "Reconcile the remote state before retrying."
                 ) from None
             except ConnectionClosedError as exc:
                 if _is_auth_expiry(exc):
@@ -901,6 +901,10 @@ class LeaseShellTransport(Transport):
                     pass
                 else:
                     raise
+            if self._config.single_attempt:
+                raise RuntimeError(
+                    "Lease-shell command outcome is unknown. Reconcile before retrying."
+                )
             attempts += 1
 
         raise RuntimeError(

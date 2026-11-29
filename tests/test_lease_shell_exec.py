@@ -1140,6 +1140,26 @@ class TestTokenRefresh:
         assert mock_fetch_jwt.call_count == 2
         assert mock_connect.call_count == 2
 
+    @pytest.mark.parametrize("failure", [make_close_error(4001), RuntimeError("token expired")])
+    def test_single_attempt_does_not_resend_after_dispatch(self, failure):
+        transport = LeaseShellTransport(
+            TransportConfig(
+                dseq="123", api_key=_KEY, deployment=DEPLOYMENT_FIXTURE, single_attempt=True
+            )
+        )
+        transport.prepare()
+        ws = FakeWebSocket([])
+        with (
+            patch.object(transport, "_fetch_jwt", return_value="jwt") as jwt,
+            patch("just_akash.transport.lease_shell.connect", return_value=ws) as connect,
+            patch.object(ws, "recv", side_effect=failure),
+            pytest.raises(RuntimeError, match="Reconcile before retrying"),
+        ):
+            transport.exec("install")
+        jwt.assert_called_once()
+        connect.assert_called_once()
+        assert len(ws.sent_messages) == 1
+
     def test_exec_reconnects_on_expired_message(self):
         config = TransportConfig(
             dseq="123",
