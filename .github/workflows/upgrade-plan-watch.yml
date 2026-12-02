@@ -1,0 +1,89 @@
+name: Upgrade plan watch
+
+# The ANNOUNCED side of the archive upgrade alert.
+#
+# Both archives halted on the 2026-11-06 (v2.2.0) and 2026-11-30 (v2.3.0) mainnet upgrades
+# because the staged-binary ladder had no entry for the plan, and BOTH halts went unnoticed
+# for hours. The trigger — "a plan is pending on-chain" — is not publicly knowable (a halted
+# node's own RPC is dead; the public akashnet-2 RPCs 404 the plan endpoint). So the trigger is
+# reconstructed from the one place the plan IS published early: the upstream akash-network/net
+# repo, where the core team lands mainnet/upgrades/<version>/info.json hours-to-days before the
+# height. This workflow reads that repo and publishes the newest announced plan as a .prom that
+# df-grafana's Prometheus scrapes (the sanctioned pattern — the smoke and canary jobs do the
+# same). The OTHER half is on the nodes: ceph_metrics.py publishes akash_upgrade_staged{tier,plan};
+# df-grafana's rule fires when the announced plan has no staged series for a tier.
+#
+# The pure logic (which plan is newest, what to render) lives in planwatch/planwatch.py and is
+# unit-tested. This workflow is only the I/O boundary: fetch the net repo, render, publish.
+
+on:
+  schedule:
+    # Every 30 minutes, offset from the canary (:05/:35) and smoke (:17). A plan is announced
+    # rarely, but the announcement can land at any hour and the node may have only days of lead,
+    # so we want to catch it promptly. The df-grafana staleness backstop is 3h, so a 30m cadence
+    # keeps the feed comfortably fresh.
+    - cron: "20,50 * * * *"
+  workflow_dispatch:
+
+# The whole job only READS the public akash-network/net repo and renders a file; it never signs
+# or spends anything. The write token is isolated to the publish job (contents: write) so it
+# never runs alongside the fetch code — the same split as provider-smoke.yml.
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    name: Read the announced plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # planwatch/ and the fetch script are pure stdlib — no dependency install, so the runner's
+      # python3 is enough (faster than a uv sync of the whole package for two files).
+      - name: Read the akash-network/net repo
+        run: |
+          set -euo pipefail
+          # GITHUB_TOKEN (auto-provided) authenticates the API calls for rate headroom; the
+          # runner's shared IP would otherwise share the 60/h anonymous limit.
+          python3 .github/scripts/fetch-upgrade-plans.py > plans.json
+          echo "announced plans: $(cat plans.json)"
+
+      - name: Render the feed
+        run: |
+          set -euo pipefail
+          python3 -m planwatch.planwatch --plans plans.json --out upgrade-plan-metrics.prom
+          echo "--- feed ---"
+          cat upgrade-plan-metrics.prom
+
+      - name: Upload feed
+        uses: actions/upload-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: upgrade-plan-feed-${{ github.run_id }}
+          path: upgrade-plan-metrics.prom
+
+  publish:
+    name: Publish to the telemetry branch
+    needs: fetch
+    # Runs even when fetch failed — not to publish a bad feed, but so the empty-file refusal
+    # below is the LOUD outcome (the run is red, the last good file stays, and the df-grafana
+    # staleness backstop pages if it stays stale) rather than a silently skipped step.
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        continue-on-error: true # a crashed fetch produces no artifact; the script refuses the empty file
+        with:
+          name: upgrade-plan-feed-${{ github.run_id }}
+          path: dl
+      - name: Publish to the telemetry branch
+        env:
+          SRC_PROM: dl/upgrade-plan-metrics.prom
+          RUN_ID: ${{ github.run_id }}
+        run: bash .github/scripts/publish-upgrade-plan.sh
