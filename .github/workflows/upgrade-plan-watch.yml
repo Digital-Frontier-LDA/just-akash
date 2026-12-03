@@ -58,8 +58,11 @@ jobs:
           echo "--- feed ---"
           cat upgrade-plan-metrics.prom
 
+      # actions/upload-artifact has no v8.x series (latest v7.0.2) — the pin below was
+      # download-artifact's v8.0.1 SHA copy-pasted onto it, so the fetch job died in
+      # "Set up job" (run 47109572240). This is the same upload pin provider-smoke.yml uses.
       - name: Upload feed
-        uses: actions/upload-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upgrade-plan-feed-${{ github.run_id }}
           path: upgrade-plan-metrics.prom
