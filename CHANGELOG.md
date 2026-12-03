@@ -8,8 +8,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Security (bulk close)
+
+- **Behaviour change: an actual bulk close needs the caller's Console project (just-akash-73o follow-up).** `destroy-all --yes` / `close-all --yes` / `close_all_deployments(execute=True)` refuse to run without `--project-id` (or `JUST_AKASH_CONSOLE_PROJECT_ID`), and refuse any dseq whose listed `projectId` is another project or missing, even when allowlisted or own-run. No flag overrides it. A key not bound to a project reaches every project of its team; Flynn's prod dseqs now live in `flynn-production`, and this keeps a bulk close out of it in code. A dry run without a project still prints the plan. `just destroy-all` takes `project_id=`.
+
+### Fixed
+
+- Dependabot no longer proposes bumps of the self-referenced `runner-teardown.yml` pin in `runner-pool.yml` (kept at `f69f612d` on purpose by the #483 rollback repin). Each such PR (#501, #531) failed Unit tests on the pin guard. A test checks the ignore entry (just-akash-iuc).
+- `list_deployments` waits 2 s, then 12 s, between inconsistent passes instead of a flat 2 s, and still raises after 3 (#281). Bid probe's reaper failed 3 of 4 runs on 2026-11-19 on a single page reporting `total = rows + 1` (13/14, 8/9, 19/20) for ~6 s right after its own create/close cycle. Each retry now logs `pass k/3: rows=R total=T`, and a listing that settles after a retry logs `consistent on pass k/3 … rows=R total=T`. A later run therefore shows whether the Console count settled or stays genuinely off by one.
+
+### Security
+
+- Six workflow_dispatch workflows (close-orphans, cleanup-stale, bid-probe, lease-intent-backfill, provider-canary, provider-smoke: seven jobs, with provider-smoke's `report`) loaded `./.github/actions/sops-env`, which holds the shared Console wallet key, with no ref check. Any repo writer could dispatch a branch whose code closes or spends on that wallet. Each of those jobs now runs auto-topup-audit.yml's "Refuse to run from a non-default ref" step before checkout. The step compares the full `github.ref` with `refs/heads/<default_branch>`, so a tag named `main` fails. A schedule event passes on `github.event_name`, because GitHub runs it only from the default branch and its payload has no `default_branch`. `check_repo_invariants.py` gains `check_dispatch_ref_guard`: every dispatchable job that loads sops-env must run that guard FIRST, before its first checkout and sops-env step, with no step ahead of the guard, no `if:`, `continue-on-error` or early pass on the guard, and no `always()`/`failure()` step between the guard and sops-env (openmix-17uy round 4: bid-probe's "Record run start" moved after the guard, and the checker now names a job whose guard is not its first step; round 5: a guard whose binding uses a GitHub reserved variable name — whose `env:` assignment is ignored at runtime — no longer counts, and the schedule early-pass test requires each of the five schedule-triggered jobs by name instead of counting which guards happen to bind the event; round 6: the reserved name is rejected on either side of the comparison — a guard whose `DEFAULT` binding is a reserved name is unguarded too — so the regression covers a reserved name bound to `github.event.repository.default_branch`, not only to `github.ref`). No environment counts as protected until one with required reviewers exists (openmix-17uy). The guard binds only revisions that carry it: a branch that rewrites its own workflow file can drop it. The real boundary still needs an owner-configured protected environment.
+- **Behaviour change: `destroy-all` / `close-all` / `AkashConsoleAPI.close_all_deployments()` are never unscoped (just-akash-73o).** On 2026-11-19 an unscoped bulk close on the shared console-2 account closed 14 deployments, including four Flynn prod leases. A bulk close now closes only dseqs whose group name carries `--run-tag` (this run's id) and/or an explicit `--allow-dseq` list. Flynn prod placements (`flynn-*`, `fleet-*`, `dcloud`, `akash`) and `JUST_AKASH_PROTECTED_DSEQS` are refused even when allowlisted, as is an allowlisted dseq whose group names cannot be read. Without a scope it closes nothing (exit 2); without `--yes` it is a dry run that prints the CLOSE/SKIP/REFUSE plan. The interactive "Destroy all? (y/N)" prompt is gone. `--override-protected` is human-only: refused under `CI`, `GITHUB_ACTIONS`, an agent environment, or without a TTY. Tags are dropped only for dseqs actually closed. `just destroy-all` takes `run_tag=`, `allow_dseq=` and `yes=yes`. Fleet rule: no agent or agent-launched job runs a bulk close against a shared account; see [Scoped bulk close](README.md#scoped-bulk-close).
+
+- The owner-corroboration source-registry digest (`OWNER_CORROBORATION_REGISTRY_SHA256`) is a literal (`ce772637…`), not computed at import from `OWNER_CORROBORATION_SOURCES_V2`. A digest derived from the registry it guards matched any edit to that registry, so the runtime digest check could never refuse. A changed voter now makes every destructive identity read refuse until the literal digest is replaced (bumping the registry version with it is a maintainer rule the code does not check); a test pins each voter's `source_id`, URL and chain id (just-akash-uwr).
+- Gitleaks: `.gitleaksignore` allowlists one verified false positive by fingerprint. A generated SHA-256 digest manifest (`python-source.cjs` on the unmerged `codex/keydb-qualification-unused-recover-428cc-20261025` branch) matched `generic-api-key`, and because the scan covers every branch it failed Secret Scan on every PR.
+- Secret Scan's Gitleaks job scans only what each event adds: a pull request its base..head, a merge group its base..head, a push to main its before..sha. Previously `gitleaks detect` without `--log-opts` ran `git log --all` on every PR, so one abandoned branch turned every PR red (openmix-g442m). Merge commits are scanned with `--diff-merges=remerge`, so a secret written into a conflict resolution is now caught. On PRs and merge groups, `.gitleaks.toml` and `.gitleaksignore` come from the base, and the range fails if it adds a gitleaks or TruffleHog inline escape, changes `.gitleaks.toml` or `.gitleaksignore` together with other files, or adds a `.secrets.baseline` entry not audited as `"is_secret": false` (the baseline itself still lands with its code, which detect-secrets needs; its comparison now ignores the audit fields). A daily all-branch scan (every branch, tag and closed-PR head) files ONE `secret-scan-all-branches` issue instead of reddening PRs, and fails closed on a failed scan, a missing or unparseable report, or a scan job whose checkout held fewer branches or tags than the API listed. The daily run has its own concurrency group, so a push to main no longer cancels it. Plant tests P1-P8 run against the pinned gitleaks in the new `Secret Scan plant tests` job.
+- Runner pool, provider probe and native reader move to `df-akash-runner@sha256:e71bf4be…`, rebuilt for the eMudhra/emSign intermediate-CA compromise (CVE-2026-111943; df-cicd-rpi.1). Pool and probe move together, so providers stay qualified against the image the pool runs. The native reader moves with them, because the public BB template requires the pool image to carry its digest. The separate BB ce1 profile is unchanged.
+
 ### Added
 
+- `just_akash_smoke_latest_latency_timestamp{provider,feature}`: the Unix time of the smoke run whose PASS produced `just_akash_smoke_latest_latency_ms` for that pair (#507). The latency gauge holds the last good value across failing and never-reached runs, and the only freshness was the one run-wide `just_akash_smoke_last_run_timestamp`, so a leg that aborted part-way left its unreached features serving an earlier run's timings while the run read fresh. Consumers can now exclude a carried-forward timing by its own age. Same labels and series set as `latest_latency_ms`; existing families unchanged.
+
+- `credentials-sops` for `runner-pool.yml` (df-grafana-2tr; teardown got it in #472): with it
+  set and `CREDENTIALS_AGE_KEY` passed, the pool reads `AKASH_API_KEY`, `AKASH_API_KEYS` and
+  `GH_RUNNER_PAT` from the caller's `secrets/akash-runner.sops.env` in one step with the
+  checksum-pinned SOPS (JSON output, so a newline-separated `AKASH_API_KEYS` keeps its real
+  newlines; each wallet key is masked on its own), exporting only those three names, so a
+  caller under a SOPS-only secrets
+  rule passes only its age key. A directly passed secret still wins. The pool forwards the input
+  and key to its rollback teardown (already pinned to #472's merge commit by #474). Default
+  false: existing callers are unchanged.
 - Lease charters for placements Flynn counts as ours (`flynn-*`, `fleet-*`, exactly
   `dcloud`/`akash`; openmix-pvr6.1). `deploy --charter FILE.json` (or
   `JUST_AKASH_CHARTER_JSON`) POSTs the charter to Flynn before the credit probe and refuses
@@ -54,6 +84,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   settlement remains separate; runner migration and durable broker wiring remain gated.
 
 ### Fixed
+
+- `runner-pool.yml` declares `GH_RUNNER_PAT` optional (df-grafana-2tr). #481's `credentials-sops`
+  supplies it from the caller's SOPS file, but the secret was still `required: true`, so a
+  SOPS-only caller (which may not reference it) could only call the pool by omitting a required
+  secret: a startup failure with zero jobs. The PAT preflight already refuses an empty token from
+  either source (`RUNNER_PAT_MISSING`) before any lease; a test now executes that refusal.
+- The pool's rollback teardown pin and its native-reader `just-akash-ref` literal move from
+  `4318e32d` to `f69f612d` (#482's merge commit; `runner-teardown.yml` is byte-identical), so a
+  native-reader rollback loads the JSON-decrypting `sops-env` action and a newline-separated
+  `AKASH_API_KEYS` reaches the teardown as separate keys (df-grafana-3nk).
+
+- `.github/actions/sops-env` decrypts to JSON instead of dotenv (df-grafana-3nk). sops' dotenv
+  output escapes a newline as a literal `\n`, so a newline-separated `AKASH_API_KEYS` reached
+  `runner-teardown.yml`'s `credentials-sops` (and any other reader) as one broken key. Every
+  line of a value is now masked on its own (a single `::add-mask::` printed a multi-line
+  value's second line), wallet keys are masked one by one, the heredoc delimiter is random (a
+  value line equal to the old fixed `__SOPS_EOF__` could inject variables), and a jq failure
+  fails the step. Its sops is now always the checksum-pinned 3.13.1 (`620a9d7e…`, as in
+  `runner-pool.yml`), never whatever `sops` is already on PATH. Teardown callers get it
+  through `just-akash-ref`; the pool's native-reader literal moves in a follow-up repin.
 
 - `cleanup_stale` judged the three live persistent canaries `STALE-owned`, and the
   scheduled sweep has failed every run since 2026-09-09. `--reap-owned`'s age rule (#241)

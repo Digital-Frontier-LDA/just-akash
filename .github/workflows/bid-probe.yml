@@ -80,14 +80,44 @@ jobs:
     # tests/test_bid_probe_budget.py recomputes this from the step timeouts.
     timeout-minutes: 63
     steps:
-      # FIRST step, before anything slow, so this is as close to "when the run
-      # actually began" as the runner can report. It exists because
+      # FIRST step, before anything else: workflow_dispatch lets any repo writer
+      # pick a branch or tag, so nothing from the dispatched ref runs before
+      # this refuses a non-default ref. (openmix-17uy; AC1 requires the guard
+      # to run first, as in the other six guarded jobs.)
+      # TRUSTED REF ONLY, and before checkout on purpose, for the reason auto-topup-audit.yml
+      # gives: workflow_dispatch lets any repo writer pick a branch or tag, and checkout then
+      # runs its code -- ./.github/actions/sops-env and just_akash included -- with
+      # SOPS_AGE_KEY and AKASH_API_KEY (the shared Console wallet) in scope (openmix-17uy).
+      # github.ref, NOT github.ref_name, so a TAG named after the default branch fails.
+      # A schedule event carries no repository payload (default_branch is empty there), and
+      # GitHub only ever runs a schedule from the default branch, so it passes on event_name.
+      # tests/test_repo_invariants.py fails if a dispatchable sops-env job loses this step.
+      - name: Refuse to run from a non-default ref
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "schedule" ]; then
+            echo "schedule event: GitHub runs it only from the default branch (ref=$REF)"
+            exit 0
+          fi
+          if [ "$REF" != "refs/heads/$DEFAULT" ]; then
+            echo "::error::This workflow loads wallet secrets and may only run from refs/heads/$DEFAULT (got '$REF')."
+            exit 1
+          fi
+          echo "ref=$REF is the default branch"
+
+      # Near-first step, just after the guard, so this is as close to "when the
+      # run actually began" as the runner can report. It exists because
       # `github.run_started_at` is NOT a real property of the github context —
       # referencing it yields an empty string, which would have silently written
       # no run lines at all and left Stage 4 measuring nothing while looking
-      # like it worked.
-      # Written to RUNNER_TEMP, not the workspace: actions/checkout cleans the
-      # workspace, which would delete this before it could be uploaded.
+      # like it worked. Written to RUNNER_TEMP, not the workspace:
+      # actions/checkout cleans the workspace, which would delete it before it
+      # could be uploaded. It must follow the guard, not precede it: a step
+      # ahead of the guard would run on a refused ref (openmix-17uy AC1).
       - name: Record run start
         run: date -u +%Y-%m-%dT%H:%M:%SZ > "$RUNNER_TEMP/bidprobe-run-started"
 
@@ -119,7 +149,7 @@ jobs:
           enable-cache: true
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
@@ -180,7 +210,7 @@ jobs:
 
       - name: Upload bid-probe telemetry
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bidprobe-${{ github.run_id }}
           path: |
@@ -221,7 +251,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true # a crashed probe job may have produced no artifact
         with:
           name: bidprobe-${{ github.run_id }}

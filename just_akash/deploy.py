@@ -42,6 +42,7 @@ from ._confidential import (
 )
 from ._diagnostics import Code, enabled
 from ._diagnostics import emit as _raw_emit
+from .address import is_canonical_akash_address
 from .api import (
     AkashAPIError,
     AkashConsoleAPI,
@@ -859,6 +860,82 @@ def _inject_env_into_sdl(sdl_content: str, env_vars: list[str]) -> str:
     return sdl_content
 
 
+#: Flynn's Console wallets (OpenMix app/settings/config.py lease_owner_wallets). A deploy from one
+#: of them NEVER runs without a provider allowlist (openmix-zgt4r PR-B, TEAMLEAD-flynn
+#: 2026-10-22): with none, deploy takes ANY bid, which is how Flynn fleet leases landed on
+#: third-party providers (9 leases, 2026-10-05..08).
+FLYNN_WALLETS = frozenset(
+    {
+        "akash1cklqag0e0v794msgqkr6uwf7sr6zyy42gm78f0",  # console-1
+        "akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee",  # console-2
+        "akash14n4rkmz64rn0tey0r5g07l8q5x0fh2h4hu44kt",  # console-3
+    }
+)
+#: Flynn's own providers, named in the refusal. GPU lanes: h4i, h6i; 0-GPU lanes may add
+#: hetzner_hel (ours per akash-providers-IaC clusters/hetzner_hel/vat-provider-sts-patch.yaml:98).
+#: hetzner_hel: a public on-chain provider address, not a key (detect-secrets reads entropy)
+_HETZNER_HEL = "akash1z9nr23cgweu45g2jktfx95v7g2xp8qlsa3ys2x"  # pragma: allowlist secret
+FLYNN_OWN_PROVIDERS = {
+    "h4i": "akash1hgulk6aekakqzc0v6wukrd3dy9n90f5gkl4ezk",
+    "h6i": "akash1aaul837r7en7hpk9wv2svg8u78fdq0t2j2e82z",
+    "hetzner_hel (CPU lanes only)": _HETZNER_HEL,
+}
+
+
+def _is_account(value) -> bool:
+    """A canonical (checksummed bech32) akash1 address; anything else -- an empty string, a
+    non-str, a prefix-only "akash1invalid" -- is no account at all, so it can never pass as
+    "someone else's" wallet and open the auction (CodeRabbit, #477)."""
+    return is_canonical_akash_address(value)
+
+
+def _wallet_account(wallet, client) -> str | None:
+    """The account a create will spend from: the pool's choice, else the API key's own (its
+    JWT). None when it cannot be determined."""
+    pooled = getattr(wallet, "account", None)
+    if _is_account(pooled):
+        return pooled
+    try:
+        account = client.account_address()
+    except Exception as exc:
+        # Not swallowed: an unknown account is treated as Flynn's (the caller fails closed),
+        # and the reason is said out loud.
+        _log(
+            logging.WARNING,
+            f"wallet account could not be resolved ({type(exc).__name__}); "
+            "treated as a Flynn wallet: a provider allowlist is required",
+        )
+        return None
+    if not _is_account(account):
+        # Fail closed out loud (CodeRabbit, #477), naming the shape, never the raw value.
+        size = len(account) if isinstance(account, str) else "-"
+        _log(
+            logging.WARNING,
+            f"wallet account from the API key is not a canonical akash address "
+            f"({type(account).__name__}, length {size}); "
+            "treated as a Flynn wallet: a provider allowlist is required",
+        )
+        return None
+    return account
+
+
+def _refuse_open_auction(wallet, client) -> None:
+    """With no provider allowlist, refuse a Flynn wallet -- or one we cannot identify (fail
+    closed) -- BEFORE anything is created: it never deploys into an open auction."""
+    account = _wallet_account(wallet, client)
+    if account is not None and account not in FLYNN_WALLETS:
+        return
+    allowed = ", ".join(f"{name} {addr}" for name, addr in FLYNN_OWN_PROVIDERS.items())
+    who = "could not be determined" if account is None else account
+    raise RuntimeError(
+        "No provider allowlist: AKASH_PROVIDERS (or --provider) is not set, and the "
+        f"wallet ({who}) is Flynn's or unknown. Set AKASH_PROVIDERS to Flynn's "
+        f"providers: {allowed}. A third-party provider needs a reviewed exception "
+        "(inference-benchmark ops/leases/provider_policy.py PROVIDER_EXCEPTIONS) and "
+        "is then named explicitly."
+    )
+
+
 def _resolve_tier(arg_value: list[str] | None, env_name: str) -> list[str]:
     """CLI args (when not None) override env var; trim & drop empties."""
     if arg_value is not None:
@@ -890,11 +967,17 @@ def _prepare_sdl_content(
     sdl_path: str,
     image: str | None = None,
     env_vars: list[str] | None = None,
+    run_id: str | None = _RUN_ID,
 ) -> str:
     """Read, validate, and apply image/SSH-key/env overrides to an SDL file.
 
     Shared by deploy() and update() so both paths transform the SDL identically.
     Returns the final SDL string ready to send to the Console API.
+
+    ``run_id`` stamps the ``just-akash-*`` placement keys (this process's run by default).
+    update() passes None: the run that matters is the one already on chain, which
+    ``_restamp_run_for_update`` reads back. Stamping THIS process's fresh id there named a
+    group the chain never had (openmix-me5w).
     """
     _log(logging.INFO, f"Reading SDL from {sdl_path}")
     sdl_path_obj = Path(sdl_path)
@@ -915,7 +998,7 @@ def _prepare_sdl_content(
     #
     # Stamped BEFORE validation so a bad rewrite fails here, against our own validator,
     # rather than as an opaque rejection from the Console API.
-    sdl_content, _run_keys = stamp_run(sdl_content, _RUN_ID)
+    sdl_content, _run_keys = stamp_run(sdl_content, run_id or "")
     if _run_keys:
         _log(logging.DEBUG, f"provenance keys for this run: {_run_keys}")
 
@@ -1333,8 +1416,30 @@ def deploy(
         )
 
     preferred = _resolve_tier(preferred_providers, "AKASH_PROVIDERS")
-    backup = _resolve_tier(backup_providers, "AKASH_PROVIDERS_BACKUP")
+    # The backup tier is EXPLICIT ONLY: a provider the caller names with --backup-provider.
+    # AKASH_PROVIDERS_BACKUP in the environment is never consulted -- an inherited backup tier
+    # (.env.example once shipped 10 third-party providers there) is how deploys that never asked
+    # for one landed on providers nobody chose (Flynn fleet leases, 2026-10-05..08).
+    backup = [p.strip() for p in (backup_providers or []) if p and p.strip()]
+    env_backup = [a for a in os.environ.get("AKASH_PROVIDERS_BACKUP", "").split(",") if a.strip()]
+    if env_backup and backup_providers is None:
+        if not preferred:
+            # A legacy backup-only environment: ignoring it would leave BOTH tiers empty, an
+            # open auction -- the opposite of the restriction it used to mean. Refuse before
+            # anything is created; the caller names the tier it wants.
+            raise RuntimeError(
+                "AKASH_PROVIDERS_BACKUP is set but no longer read, and no preferred provider is "
+                "set: refusing to deploy with no allowlist. Name the providers with --provider "
+                "(or AKASH_PROVIDERS) and/or --backup-provider."
+            )
+        _log(
+            logging.WARNING,
+            "AKASH_PROVIDERS_BACKUP is set in the environment and ignored: the backup tier is "
+            "only what --backup-provider names",
+        )
     has_allowlist = bool(preferred or backup)
+    if not has_allowlist:
+        _refuse_open_auction(wallet, client)
 
     _log(
         logging.INFO,
@@ -1394,6 +1499,10 @@ def deploy(
             )
             wallet = rechecked
             client = wallet.client
+            # The guard holds for the wallet that CREATES: a swap onto a Flynn wallet with no
+            # allowlist is refused here, before the receipt (CodeRabbit, #477).
+            if not has_allowlist:
+                _refuse_open_auction(wallet, client)
             _check_wallet_credit(client, budget)  # the probe described the OLD wallet
             if charter is not None:
                 charter_wallet_label = _charter_wallet_label(charter, wallet, client)
@@ -2778,6 +2887,64 @@ def _restamp_charter_for_update(
     return sdl_content
 
 
+def _run_ids_in(names: list[str], keys: set[str]) -> set[str]:
+    """Run ids carried by group names ``<key>.<run>``, for ``key`` in ``keys``."""
+    found: set[str] = set()
+    for name in names:
+        run_id = run_id_of(name)
+        if run_id and name[: -len(run_id) - 1] in keys:
+            found.add(run_id)
+    return found
+
+
+def _restamp_run_for_update(client, dseq: str, sdl_content: str) -> str:
+    """Re-apply the run stamp deploy() put on every ``just-akash-*`` placement key
+    (``stamp_run``), so the PUT manifest names the SAME groups as the chain.
+
+    The group names are read from CHAIN (``chain.deployment_group_names``), the
+    authoritative source: the Console deployment document need not carry them. An empty
+    read means UNKNOWN, so the update is refused rather than sent unstamped. Names
+    without a run id (a lease minted before run-scoping) leave the SDL alone. No
+    unstamped ``just-akash-`` key: nothing to read.
+
+    openmix-me5w: update() used to stamp THIS process's fresh run id, so once #493 moved
+    the smoke probe from ``akash`` (never stamped) to ``just-akash-smoke``, every smoke
+    ``update`` PUT a group the chain did not have."""
+    keys = {
+        k
+        for k in placement_keys(sdl_content)
+        if k.startswith(PLACEMENT_PREFIX) and not run_id_of(k)
+    }
+    if not keys:
+        return sdl_content
+    where = f"deployment {display(dseq, 'dseq')}"
+    try:
+        names = chain.deployment_group_names(client.account_address(), dseq)
+    except Exception as e:  # noqa: BLE001 — any read failure refuses the update
+        raise RuntimeError(
+            f"cannot read {where}'s group names to recover its run id ({error_text(e)})"
+        ) from e
+    if not names:
+        raise RuntimeError(
+            f"cannot read {where}'s group names from chain to recover its run id; "
+            "no update submitted"
+        )
+    ids = _run_ids_in(names, keys)
+    if len(ids) > 1:
+        raise RuntimeError(
+            f"{where} carries several run ids ({', '.join(sorted(ids))}) "
+            f"for {', '.join(sorted(keys))}"
+        )
+    if not ids:
+        return sdl_content
+    run_id = ids.pop()
+    sdl_content, stamped = stamp_run(sdl_content, run_id)
+    validate_sdl(sdl_content)
+    if stamped:
+        _log(logging.INFO, f"RUN {run_id} re-stamped: {', '.join(stamped)}")
+    return sdl_content
+
+
 @sdl_operation
 def update(
     dseq: str,
@@ -2795,7 +2962,8 @@ def update(
 
     A chartered lease's placement group is named ``<key>.ch-<id>`` on chain, so its own
     SDL file no longer matches it: the charter id (``charter_id``, else read back from the
-    deployment's group names) is stamped again before the PUT.
+    deployment's group names) is stamped again before the PUT. A ``just-akash-*`` group is
+    ``<key>.<run>`` on chain, and its run id is read back and stamped again the same way.
     """
     api_key = api_key or os.environ.get("AKASH_API_KEY")
     if not api_key:
@@ -2814,8 +2982,9 @@ def update(
 
     # Step 1: Read + validate + transform SDL (identical to deploy).
     _log(logging.INFO, "STEP 1: Preparing SDL")
-    sdl_content = _prepare_sdl_content(sdl_path, image=image, env_vars=env_vars)
+    sdl_content = _prepare_sdl_content(sdl_path, image=image, env_vars=env_vars, run_id=None)
     sdl_content = _restamp_charter_for_update(client, str(dseq), sdl_content, charter_id)
+    sdl_content = _restamp_run_for_update(client, str(dseq), sdl_content)
     protect_content(sdl_content)
 
     # Step 2: Submit the in-place update.
