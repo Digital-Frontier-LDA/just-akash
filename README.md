@@ -255,6 +255,10 @@ when it sees that line. So a receipt still reading `submitting` because the
 is closed. When the outcome is unavailable (the caller was interrupted, or the deploy was
 killed on timeout and its output lost), the callers pass `output=None` and the receipt
 stays pending: an interrupted paid create is reconciled by exact DSEQ, by a person.
+Census reconciliation runs only when the output positively reports a finished deploy: in
+receipt mode the deploy CLI prints `DEPLOY OUTCOME COMPLETE operation=<receipt operation
+ID> exit=<code>` as its last act. A child killed by a signal never prints it, including
+when a wrapper reports the signal as an ordinary nonzero exit, so its receipt stays pending.
 
 ## Scoped bulk close
 

@@ -13,7 +13,15 @@ from pathlib import Path
 
 from . import chain
 from ._e2e import robust_destroy
-from .deployment_receipt import DeploymentReceipt, create_conflict_reported, decode_receipt
+from .deployment_receipt import (
+    DeploymentReceipt,
+    create_conflict_reported,
+    decode_receipt,
+    outcome_complete_reported,
+)
+from .deployment_receipt import (  # re-exported for callers and tests
+    outcome_complete_line as outcome_complete_line,
+)
 from .provenance import run_id_of
 
 
@@ -133,6 +141,11 @@ def reconcile_receipt(
     "submitting" receipt pending, as does output that reports an "already exists" conflict:
     the receipt may read "submitting" only because deploy could not record the conflict
     before it died (#545). Required, so no caller can reconcile by census by omission.
+
+    Census reconciliation runs only when the output POSITIVELY reports a completed
+    outcome: this operation's completion line, printed by the deploy CLI as its last act.
+    A child killed by a signal (raised or not, or reported by a wrapper as an ordinary
+    nonzero exit) never prints it, so its receipt stays pending (ROOT3 item 96).
     """
     try:
         receipt, dseq = receipt_identity(path, operation_id)
@@ -149,7 +162,11 @@ def reconcile_receipt(
     )
     if dseq is not None:
         return dseq
-    if receipt["state"] != "submitting" or output is None or create_conflict_reported(output):
+    if (
+        receipt["state"] != "submitting"
+        or not outcome_complete_reported(output, operation_id)
+        or create_conflict_reported(output)
+    ):
         return None
     active = chain.list_active_deployments(receipt["expected_owner"])
     if active is None:

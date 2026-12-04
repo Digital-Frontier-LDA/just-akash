@@ -338,6 +338,10 @@ def test_smoke_caller_holds_when_the_unresolved_receipt_write_fails(env, tmp_pat
             except RuntimeError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 code = 1
+            # As the CLI does: the deploy ran to its end and says so.
+            report = getattr(dp, "report_outcome_complete", None)
+            if report is not None:
+                report(value["--receipt-operation-id"], code)
         return subprocess.CompletedProcess(command, code, out.getvalue(), err.getvalue())
 
     monkeypatch.setattr(sp, "_run", fake_run)
@@ -589,3 +593,134 @@ def test_interrupt_after_the_marker_before_the_durable_write_holds(
     assert _counts(env.client) == (1, 0), "exactly one POST and zero closes"
     assert destroy.call_count == 0, "zero DELETEs: an unavailable outcome stays pending"
     assert decode_receipt(receipt_path.read_bytes())["state"] == "submitting"
+
+
+# ── ROOT3 item 96: hold unless the deploy positively reported a completed outcome ──
+
+
+def _submitting_receipt(path: str, operation_id: str) -> None:
+    stamped = SDL.replace("receipt-primary", f"{dp.PLACEMENT_PREFIX}probe.{RUN_ID}")
+    mark_submitting(
+        *prepare_receipt(path, operation_id=operation_id, owner=OWNER, sdl_content=stamped)
+    )
+
+
+def _matching_census(monkeypatch) -> Mock:
+    from just_akash import paid_create
+
+    fresh = str(int(time.time() * 1000) + 60_000)
+    monkeypatch.setattr(
+        paid_create.chain,
+        "list_active_deployments",
+        Mock(return_value=[{"id": {"owner": OWNER, "dseq": fresh}}]),
+    )
+    monkeypatch.setattr(
+        paid_create.chain,
+        "corroborated_deployment_group_population",
+        Mock(side_effect=lambda _owner, _dseq, population: population),
+    )
+    destroy = Mock(return_value=True)
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+    return destroy
+
+
+# -9: the child itself was SIGKILLed. 137: a wrapper (just, a shell) reports that signal
+# as an ordinary nonzero exit. Neither raises in the parent, and neither leaves output.
+@pytest.mark.parametrize("returncode", [-9, 137])
+def test_smoke_killed_child_with_empty_output_holds(tmp_path, monkeypatch, returncode):
+    import subprocess
+
+    from just_akash import smoke_providers as sp
+
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    destroy = _matching_census(monkeypatch)
+
+    def killed(command, env=None, timeout=None):
+        value = dict(zip(command, command[1:], strict=False))
+        _submitting_receipt(value["--receipt-path"], value["--receipt-operation-id"])
+        return subprocess.CompletedProcess(command, returncode, "", "")
+
+    monkeypatch.setattr(sp, "_run", killed)
+    dseq_ref: dict = {}
+    dseq, _note = sp._deploy(_caller_sdl(tmp_path), "akash1prov", dseq_ref)
+
+    assert dseq is None
+    assert destroy.call_count == 0, "zero DELETEs: a killed child reported no outcome"
+    assert decode_receipt(dseq_ref["receipt_path"].read_bytes())["state"] == "submitting"
+
+
+@pytest.mark.parametrize("caller", ["shell", "secrets", "lifecycle"])
+@pytest.mark.parametrize("returncode", [-9, 137])
+def test_e2e_killed_child_with_empty_output_holds(tmp_path, monkeypatch, caller, returncode):
+    import subprocess
+
+    from just_akash import test_lifecycle as lifecycle_e2e
+    from just_akash import test_secrets_e2e as secrets_e2e
+    from just_akash import test_shell_e2e as shell_e2e
+
+    module = {"shell": shell_e2e, "secrets": secrets_e2e, "lifecycle": lifecycle_e2e}[caller]
+    for name in ("AKASH_API_KEY", "AKASH_PROVIDERS", "SSH_PUBKEY"):
+        monkeypatch.setenv(name, "configured")
+    monkeypatch.setenv("SSH_KEY_PATH", str(tmp_path / "id_test"))
+    monkeypatch.setattr(module, "resolve_tiers", lambda: ([], [], []))
+    monkeypatch.setattr(module, "install_signal_cleanup", lambda _ref: None)
+    if hasattr(module, "_summary"):
+        monkeypatch.setattr(module, "_summary", lambda _failures: None)
+    receipt_dir = tmp_path / "caller-private"
+    receipt_dir.mkdir(mode=0o700)
+    os.chmod(receipt_dir, 0o700)
+    receipt_path = receipt_dir / "receipt.json"
+    operation_id = "e2e-op-545"
+    receipt_env = {
+        "JUST_AKASH_RECEIPT_PATH": str(receipt_path),
+        "JUST_AKASH_RECEIPT_OPERATION_ID": operation_id,
+    }
+    triple = (receipt_path, operation_id, receipt_env)
+    if caller == "secrets":
+        monkeypatch.setattr(module, "_receipt_environment", lambda: triple)
+    else:
+        monkeypatch.setattr(module, "receipt_environment", lambda _label: triple)
+    if caller == "lifecycle":
+        monkeypatch.setattr(module.os.path, "exists", lambda _path: True)
+        monkeypatch.setattr(
+            module, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "", "")
+        )
+    destroy = _matching_census(monkeypatch)
+
+    def killed(*_a, **_k):
+        _submitting_receipt(str(receipt_path), operation_id)
+        return subprocess.CompletedProcess(["just", "up"], returncode, "", ""), False
+
+    monkeypatch.setattr(
+        module, "_run_just_up" if caller == "secrets" else "run_process_group", killed
+    )
+    with pytest.raises(SystemExit):
+        module.main()
+
+    assert destroy.call_count == 0, "zero DELETEs: a killed child reported no outcome"
+    assert decode_receipt(receipt_path.read_bytes())["state"] == "submitting"
+
+
+def test_a_completed_outcome_without_a_conflict_still_reconciles(tmp_path, monkeypatch):
+    """The census path stays for a create that ran to its end with an ambiguous result
+    (e.g. a proxy timeout that committed): one exact match is closed. The completion line
+    must name THIS operation."""
+    from just_akash import paid_create
+
+    parent = tmp_path / "private"
+    parent.mkdir(mode=0o700)
+    os.chmod(parent, 0o700)
+    path = parent / "receipt.json"
+    _submitting_receipt(str(path), "op-545")
+    destroy = _matching_census(monkeypatch)
+    complete = paid_create.outcome_complete_line
+
+    other = f"Error: proxy timeout\n{complete('another-op', 1)}\n"
+    assert paid_create.reconcile_receipt(path, "op-545", 0.0, {}, output=other) is None
+    assert destroy.call_count == 0, "a completion line for another operation is no outcome"
+
+    mine = f"Error: proxy timeout\n{complete('op-545', 1)}\n"
+    assert paid_create.reconcile_receipt(path, "op-545", 0.0, {}, output=mine) is None
+    assert destroy.call_count == 1

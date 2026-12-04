@@ -119,6 +119,29 @@ CREATE_CONFLICT_MARKER = (
 )
 
 
+# The deploy CLI prints this as its LAST act, on success and on a handled failure, when it
+# runs with a receipt (ROOT3 item 96 on #546). A child killed by a signal never prints it,
+# and neither does a wrapper that reports the signal as an ordinary nonzero exit, so a
+# caller can tell "the deploy finished and said how" from "the deploy died". It names the
+# receipt's operation ID, which Console never sees, so upstream text cannot forge it.
+OUTCOME_COMPLETE_PREFIX = "DEPLOY OUTCOME COMPLETE"
+
+
+def outcome_complete_line(operation_id: str, exit_code: int) -> str:
+    return f"{OUTCOME_COMPLETE_PREFIX} operation={operation_id} exit={int(exit_code)}"
+
+
+def outcome_complete_reported(output: str | None, operation_id: str) -> bool:
+    """True only when the output carries THIS operation's completion line, on a line of
+    its own. Missing output, partial output and another operation's line are all False."""
+    if not isinstance(output, str) or not operation_id:
+        return False
+    pattern = re.compile(
+        rf"{re.escape(OUTCOME_COMPLETE_PREFIX)} operation={re.escape(operation_id)} exit=-?[0-9]+"
+    )
+    return any(pattern.fullmatch(line.strip()) for line in output.splitlines())
+
+
 def create_conflict_reported(output: str | None) -> bool:
     """True when a deploy's captured output carries the conflict marker."""
     return isinstance(output, str) and CREATE_CONFLICT_MARKER in output

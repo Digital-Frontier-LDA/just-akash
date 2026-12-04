@@ -1008,9 +1008,17 @@ def main():
                 charter=load_charter(args.charter),
                 recover_stale_on_conflict=args.recover_stale_on_conflict,
             )
+            # #545: the last act in receipt mode, so a caller can tell a finished deploy
+            # from one killed by a signal (which never gets here).
+            from .deploy import report_outcome_complete
+
+            report_outcome_complete(args.receipt_operation_id, 0)
             sys.exit(0)
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
+            from .deploy import report_outcome_complete
+
+            report_outcome_complete(args.receipt_operation_id, 1)
             sys.exit(1)
 
     # ── update ─────────────────────────────────────────

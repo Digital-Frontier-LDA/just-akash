@@ -60,6 +60,7 @@ from .deployment_receipt import (
     mark_create_response_received,
     mark_create_unresolved,
     mark_submitting,
+    outcome_complete_line,
     prepare_receipt,
 )
 from .provenance import (
@@ -240,6 +241,16 @@ def _close_proven_orphan(client, dseq: str, key: str) -> bool:
 # (just-akash#267): a wider mutex would serialise the fleet's CI and still leave
 # a cross-ACCOUNT close reachable.
 STALE_RETRY_MIN_AGE_SECONDS = 15 * 60
+
+
+def report_outcome_complete(operation_id: str | None, exit_code: int) -> None:
+    """The deploy CLI's last act in receipt mode: say it finished, and how (#545).
+
+    Callers reconcile a "submitting" receipt by census only after seeing this line, so a
+    child killed by a signal -- which never reaches it -- leaves its receipt pending.
+    """
+    if operation_id:
+        print(outcome_complete_line(operation_id, exit_code), flush=True)
 
 
 def _stale_recovery_refusal(*, quiet_wallet: bool | None) -> str | None:
@@ -3232,7 +3243,9 @@ def deploy_main():
             charter=charter_mod.load_charter(args.charter),
             recover_stale_on_conflict=args.recover_stale_on_conflict,
         )
+        report_outcome_complete(args.receipt_operation_id, 0)
         sys.exit(0)
     except RuntimeError as e:
         print(f"Error: {error_text(e)}", file=sys.stderr)
+        report_outcome_complete(args.receipt_operation_id, 1)
         sys.exit(1)

@@ -17,13 +17,14 @@ from just_akash import test_secrets_e2e as target
 from just_akash.deployment_receipt import (
     mark_create_response_received,
     mark_submitting,
+    outcome_complete_line,
     prepare_receipt,
 )
 
 OWNER = "akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"
-# The deploy returned and its output reports no "already exists" conflict (#545).
-RETURNED = ""
 OPERATION_ID = "e2e-secrets-test"
+# The deploy ran to its end, said so, and reported no "already exists" conflict (#545).
+RETURNED = f"Error: create failed\n{outcome_complete_line(OPERATION_ID, 1)}\n"
 RUN_ID = "abc123def456"
 GROUP = f"just-akash-secrets.{RUN_ID}"
 SDL = """---

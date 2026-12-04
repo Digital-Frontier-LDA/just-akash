@@ -35,6 +35,7 @@ from just_akash.deployment_receipt import (
     CredentialBinding,
     mark_create_response_received,
     mark_submitting,
+    outcome_complete_line,
     prepare_receipt,
 )
 
@@ -127,8 +128,10 @@ def _just_up(monkeypatch, state: dict, *, dseq: str | None, outcome):
         if isinstance(outcome, BaseException):
             raise outcome
         returncode, timed_out = outcome
+        # The deploy CLI's last act in receipt mode (#545); a killed child never prints it.
+        done = outcome_complete_line(env["JUST_AKASH_RECEIPT_OPERATION_ID"], returncode)
         return (
-            subprocess.CompletedProcess(["just", "up"], returncode, f"DSEQ: {dseq}", ""),
+            subprocess.CompletedProcess(["just", "up"], returncode, f"DSEQ: {dseq}\n{done}\n", ""),
             timed_out,
         )
 
