@@ -124,13 +124,15 @@ def reconcile_receipt(
     started_at: float,
     ref: dict,
     *,
-    output: str | None = None,
+    output: str | None,
 ) -> str | None:
     """Recover a response DSEQ or safely close one uniquely corroborated submit.
 
-    ``output`` is the deploy's captured output. When it reports an "already exists"
-    conflict the create is unresolved: hold, even if the receipt still reads
-    "submitting" because deploy could not record the conflict (#545).
+    ``output`` is the deploy's captured output, or None when the outcome is unavailable
+    (the deploy was interrupted or killed on timeout, and its output with it). Both hold a
+    "submitting" receipt pending, as does output that reports an "already exists" conflict:
+    the receipt may read "submitting" only because deploy could not record the conflict
+    before it died (#545). Required, so no caller can reconcile by census by omission.
     """
     try:
         receipt, dseq = receipt_identity(path, operation_id)
@@ -147,7 +149,7 @@ def reconcile_receipt(
     )
     if dseq is not None:
         return dseq
-    if receipt["state"] != "submitting" or create_conflict_reported(output):
+    if receipt["state"] != "submitting" or output is None or create_conflict_reported(output):
         return None
     active = chain.list_active_deployments(receipt["expected_owner"])
     if active is None:

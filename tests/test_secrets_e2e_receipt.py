@@ -21,6 +21,8 @@ from just_akash.deployment_receipt import (
 )
 
 OWNER = "akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"
+# The deploy returned and its output reports no "already exists" conflict (#545).
+RETURNED = ""
 OPERATION_ID = "e2e-secrets-test"
 RUN_ID = "abc123def456"
 GROUP = f"just-akash-secrets.{RUN_ID}"
@@ -70,7 +72,9 @@ def test_a_response_receipt_recovers_exact_dseq_without_population_probe(
         "list_active_deployments",
         lambda *_: (_ for _ in ()).throw(AssertionError("response receipt must not probe")),
     )
-    assert paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, {}) == "1002"
+    assert (
+        paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, {}, output=RETURNED) == "1002"
+    )
 
 
 def test_submitting_receipt_requires_exact_two_source_population_and_verified_close(
@@ -91,7 +95,7 @@ def test_submitting_receipt_requires_exact_two_source_population_and_verified_cl
         paid, "robust_destroy", lambda dseq, **kw: calls.append((dseq, kw)) or True
     )
     ref = {}
-    assert paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, ref) is None
+    assert paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, ref, output=RETURNED) is None
     assert calls[0] == (OWNER, dseq, [{"gseq": 1, "name": GROUP}])
     # No credential binding in this receipt (written without one), so none is forwarded.
     assert calls[1] == (
@@ -131,7 +135,7 @@ def test_disagreeing_or_partial_population_and_unverified_close_retain_receipt(
     monkeypatch.setattr(
         paid, "robust_destroy", lambda *args, **kw: closes.append((args, kw)) or False
     )
-    assert paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, {}) is None
+    assert paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, {}, output=RETURNED) is None
     assert closes == [] and submitting[0].exists()
 
 
@@ -145,7 +149,7 @@ def test_returned_close_without_two_source_terminal_verdict_retains_receipt(
         paid.chain, "corroborated_deployment_group_population", lambda *args: population
     )
     monkeypatch.setattr(paid, "robust_destroy", lambda *args, **kwargs: False)
-    assert paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, {}) is None
+    assert paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, {}, output=RETURNED) is None
     assert submitting[0].exists()
 
 
@@ -166,7 +170,7 @@ def test_later_multiple_exact_candidates_are_ambiguous_and_remain_held(
     monkeypatch.setattr(
         paid, "robust_destroy", lambda *args, **kwargs: closes.append((args, kwargs)) or True
     )
-    assert paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, {}) is None
+    assert paid.reconcile_receipt(submitting[0], OPERATION_ID, 123.0, {}, output=RETURNED) is None
     assert closes == []
     assert submitting[0].exists()
 
@@ -180,7 +184,10 @@ def test_receipt_operation_id_disagreement_is_held_independently_of_provenance(
         "list_active_deployments",
         lambda *_: (_ for _ in ()).throw(AssertionError("operation mismatch must hold first")),
     )
-    assert paid.reconcile_receipt(submitting[0], "another-operation", 123.0, {}) is None
+    assert (
+        paid.reconcile_receipt(submitting[0], "another-operation", 123.0, {}, output=RETURNED)
+        is None
+    )
 
 
 def test_operation_id_must_be_distinct_from_the_group_provenance_stamp(
@@ -192,7 +199,7 @@ def test_operation_id_must_be_distinct_from_the_group_provenance_stamp(
         "list_active_deployments",
         lambda *_: (_ for _ in ()).throw(AssertionError("non-distinct identity must hold")),
     )
-    assert paid.reconcile_receipt(submitting[0], RUN_ID, 123.0, {}) is None
+    assert paid.reconcile_receipt(submitting[0], RUN_ID, 123.0, {}, output=RETURNED) is None
     assert submitting[0].exists()
 
 
@@ -299,7 +306,9 @@ def test_secrets_reconciliation_retains_dseq_in_the_persistent_carrier(
         return None
 
     monkeypatch.setattr(target, "reconcile_paid_receipt", failed_cleanup)
-    target._reconcile_receipt(submitting[0], OPERATION_ID, 123.0, "unused", carrier)
+    target._reconcile_receipt(
+        submitting[0], OPERATION_ID, 123.0, "unused", carrier, output=RETURNED
+    )
     assert carrier["dseq"] == "123000"
 
 

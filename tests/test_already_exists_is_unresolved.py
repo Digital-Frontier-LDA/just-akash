@@ -74,7 +74,7 @@ def _bid(provider: str, amount: int) -> dict:
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A deploy whose create answers "already exists", next to one sweepable leftover."""
     monkeypatch.setenv("AKASH_API_KEY", "test-key")
-    for name in ("AKASH_API_KEY_POOL", "AKASH_PROVIDERS", "AKASH_PROVIDERS_BACKUP"):
+    for name in ("AKASH_API_KEYS", "AKASH_PROVIDERS", "AKASH_PROVIDERS_BACKUP"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(dp, "_RUN_ID", RUN_ID)
     monkeypatch.setattr(dp, "_check_wallet_credit", lambda *_a, **_k: None)
@@ -389,7 +389,8 @@ def test_reconcile_holds_when_the_deploy_output_reports_a_conflict(tmp_path, mon
 def test_every_normal_path_reconcile_passes_the_deploy_output():
     """A caller that has the deploy output must let reconcile see the conflict marker.
 
-    Calls inside an `except` handler (an interrupted deploy) have no output to pass.
+    Calls inside an `except` handler (an interrupted deploy) have no output to pass;
+    they must say so with `output=None`, which holds (checked separately below).
     """
     import ast
 
@@ -439,8 +440,10 @@ def test_the_opt_in_is_refused_on_a_shared_wallet(env, monkeypatch, shared):
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
     kwargs: dict = {}
     monkeypatch.delenv("AKASH_QUIET_WALLET", raising=False)
+    monkeypatch.delenv("AKASH_API_KEYS", raising=False)
     if shared == "pool":
-        monkeypatch.setenv("AKASH_API_KEY_POOL", "key-a,key-b")
+        # The variable wallet selection reads (wallet_pool.configured_api_keys).
+        monkeypatch.setenv("AKASH_API_KEYS", "key-a,key-b")
     elif shared == "quiet-env":
         monkeypatch.setenv("AKASH_QUIET_WALLET", "1")
     else:
@@ -466,3 +469,123 @@ def test_no_ci_flow_passes_the_opt_in():
         )
     ]
     assert offenders == []
+
+
+def test_every_interrupted_reconcile_declares_the_outcome_unavailable():
+    import ast
+
+    root = Path(dp.__file__).parent
+    names = {"reconcile_receipt", "_reconcile_receipt"}
+    wrong = []
+    for module in ("smoke_providers", "test_lifecycle", "test_shell_e2e", "test_secrets_e2e"):
+        tree = ast.parse((root / f"{module}.py").read_text())
+        for handler in (n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)):
+            for node in ast.walk(handler):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+                if name not in names:
+                    continue
+                output = [k.value for k in node.keywords if k.arg == "output"]
+                if not (
+                    output and isinstance(output[0], ast.Constant) and output[0].value is None
+                ):
+                    wrong.append(f"{module}:{node.lineno}")
+    assert wrong == []
+
+
+def test_reconcile_holds_when_the_outcome_is_unavailable(tmp_path, monkeypatch):
+    """No output (interrupted, killed on timeout) is no outcome: leave the receipt pending."""
+    from just_akash import paid_create
+
+    parent = tmp_path / "private"
+    parent.mkdir(mode=0o700)
+    os.chmod(parent, 0o700)
+    path = parent / "receipt.json"
+    stamped = SDL.replace("receipt-primary", f"{dp.PLACEMENT_PREFIX}probe.{RUN_ID}")
+    prepared = prepare_receipt(str(path), operation_id="op-545", owner=OWNER, sdl_content=stamped)
+    mark_submitting(*prepared)
+    listing = Mock(return_value=[{"id": {"dseq": str(int(time.time() * 1000) + 60_000)}}])
+    monkeypatch.setattr(paid_create.chain, "list_active_deployments", listing)
+    destroy = Mock(return_value=True)
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+
+    assert paid_create.reconcile_receipt(path, "op-545", 0.0, {}, output=None) is None
+    listing.assert_not_called()
+    destroy.assert_not_called()
+    assert decode_receipt(path.read_bytes())["state"] == "submitting"
+
+
+@pytest.mark.parametrize("caller", ["shell", "secrets"])
+def test_interrupt_after_the_marker_before_the_durable_write_holds(
+    env, tmp_path, monkeypatch, caller
+):
+    """ROOT3 item 90: the E2E is interrupted after deploy printed the conflict marker and
+    before `create_unresolved` is durable. The receipt reads "submitting" and the output
+    is lost with the interrupted child. One matching deployment exists. Expect one POST,
+    zero closes, zero DELETEs, and the receipt left pending."""
+    from just_akash import paid_create
+    from just_akash import test_secrets_e2e as secrets_e2e
+    from just_akash import test_shell_e2e as shell_e2e
+
+    module = shell_e2e if caller == "shell" else secrets_e2e
+    for name in ("AKASH_PROVIDERS", "SSH_PUBKEY"):
+        monkeypatch.setenv(name, "configured")
+    monkeypatch.setenv("SSH_KEY_PATH", str(tmp_path / "id_test"))
+    monkeypatch.setattr(module, "resolve_tiers", lambda: ([], [], []))
+    monkeypatch.setattr(module, "install_signal_cleanup", lambda _ref: None)
+    receipt_dir = tmp_path / "caller-private"
+    receipt_dir.mkdir(mode=0o700)
+    os.chmod(receipt_dir, 0o700)
+    receipt_path = receipt_dir / "receipt.json"
+    receipt_env = {
+        "JUST_AKASH_RECEIPT_PATH": str(receipt_path),
+        "JUST_AKASH_RECEIPT_OPERATION_ID": "e2e-op-545",
+    }
+    triple = (receipt_path, "e2e-op-545", receipt_env)
+    if caller == "shell":
+        monkeypatch.setattr(module, "receipt_environment", lambda _label: triple)
+    else:
+        monkeypatch.setattr(module, "_receipt_environment", lambda: triple)
+
+    def interrupted(*_a, **_k):
+        raise KeyboardInterrupt  # after the marker, before the durable write
+
+    monkeypatch.setattr(dp, "mark_create_unresolved", interrupted)
+    sdl = _caller_sdl(tmp_path)
+
+    def paid_child(*_a, **_k):
+        with monkeypatch.context() as child:
+            child.delenv("AKASH_PROVIDERS", raising=False)
+            dp.deploy(
+                sdl,
+                receipt_path=receipt_env["JUST_AKASH_RECEIPT_PATH"],
+                receipt_operation_id=receipt_env["JUST_AKASH_RECEIPT_OPERATION_ID"],
+            )
+        raise AssertionError("the interrupted child cannot return")
+
+    monkeypatch.setattr(
+        module, "run_process_group" if caller == "shell" else "_run_just_up", paid_child
+    )
+    fresh = str(int(time.time() * 1000) + 60_000)
+    monkeypatch.setattr(
+        paid_create.chain,
+        "list_active_deployments",
+        Mock(return_value=[{"id": {"owner": OWNER, "dseq": fresh}}]),
+    )
+    monkeypatch.setattr(
+        paid_create.chain,
+        "corroborated_deployment_group_population",
+        Mock(side_effect=lambda _owner, _dseq, population: population),
+    )
+    destroy = Mock(return_value=True)
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+    monkeypatch.setattr(module, "robust_destroy", destroy, raising=False)
+
+    with pytest.raises(KeyboardInterrupt):
+        module.main()
+
+    assert _counts(env.client) == (1, 0), "exactly one POST and zero closes"
+    assert destroy.call_count == 0, "zero DELETEs: an unavailable outcome stays pending"
+    assert decode_receipt(receipt_path.read_bytes())["state"] == "submitting"

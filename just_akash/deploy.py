@@ -257,7 +257,10 @@ def _stale_recovery_refusal(*, quiet_wallet: bool | None) -> str | None:
     quiet_requested = quiet_wallet or (
         quiet_wallet is None and quiet_env not in {"", "0", "false", "no", "off"}
     )
-    if os.environ.get("AKASH_API_KEY_POOL", "").strip() or quiet_requested:
+    # The same key configuration wallet selection reads (AKASH_API_KEYS + AKASH_API_KEY).
+    from .wallet_pool import configured_api_keys
+
+    if len(configured_api_keys()) > 1 or quiet_requested:
         return (
             "a wallet pool is configured: the prefix-based recovery never runs on a shared wallet"
         )

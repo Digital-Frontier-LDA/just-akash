@@ -581,7 +581,10 @@ def main():
             if receipt_dseq:
                 verified_cleanup(dseq_ref)
             elif receipt["state"] == "submitting":
-                reconcile_receipt(receipt_path, receipt_operation_id, deploy_started_at, dseq_ref)
+                # Interrupted: the outcome is unavailable, so the receipt stays pending.
+                reconcile_receipt(
+                    receipt_path, receipt_operation_id, deploy_started_at, dseq_ref, output=None
+                )
         except Exception as exc:  # noqa: BLE001 - interruption stays held
             log_fail(f"HELD: interrupted create receipt could not be reconciled ({exc})")
         raise
@@ -599,8 +602,13 @@ def main():
         )
         dseq_ref["dseq"] = receipt_dseq
         if receipt_dseq is None:
+            # Killed on timeout: partial output is no outcome; leave the receipt pending.
             reconcile_receipt(
-                receipt_path, receipt_operation_id, deploy_started_at, dseq_ref, output=output
+                receipt_path,
+                receipt_operation_id,
+                deploy_started_at,
+                dseq_ref,
+                output=None if timed_out else output,
             )
     except Exception as exc:  # noqa: BLE001 - unverified output has no close authority
         receipt, receipt_dseq = None, None

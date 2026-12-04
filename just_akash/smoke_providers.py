@@ -1123,7 +1123,8 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
             if receipt_dseq:
                 verified_cleanup(dseq_ref)
             elif receipt["state"] == "submitting":
-                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref)
+                # Interrupted: the outcome is unavailable, so the receipt stays pending.
+                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=None)
         except Exception:
             pass
         raise

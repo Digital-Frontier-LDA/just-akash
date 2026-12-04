@@ -244,7 +244,7 @@ off by default because a prefix is not exact authority: on a shared wallet it ca
 deployment another project or run still needs. It is human-only and refused before any
 POST together with `--receipt-path`, when `CI`, `GITHUB_ACTIONS` or an agent variable
 (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CODEX_SANDBOX`) is set, when stdin is not a
-terminal, and on a shared wallet (`AKASH_API_KEY_POOL`, `--quiet-wallet` or `AKASH_QUIET_WALLET`). No workflow,
+terminal, and on a shared wallet (more than one key configured through `AKASH_API_KEYS`/`AKASH_API_KEY`, the configuration wallet selection reads, or `--quiet-wallet`/`AKASH_QUIET_WALLET`). No workflow,
 recipe or script passes it; a test pins that.
 
 Before it writes any receipt, `deploy` prints the fixed line `CREATE OUTCOME UNRESOLVED:
@@ -252,7 +252,9 @@ Console answered 'already exists'. HOLD: ...`. The lifecycle callers (provider s
 lifecycle and shell/secrets E2Es) pass the deploy output to `reconcile_receipt`, which holds
 when it sees that line. So a receipt still reading `submitting` because the
 `create_unresolved` write failed is not reconciled by owner/time/group census, and nothing
-is closed.
+is closed. When the outcome is unavailable (the caller was interrupted, or the deploy was
+killed on timeout and its output lost), the callers pass `output=None` and the receipt
+stays pending: an interrupted paid create is reconciled by exact DSEQ, by a person.
 
 ## Scoped bulk close
 
