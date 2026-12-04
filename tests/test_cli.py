@@ -348,6 +348,8 @@ class TestCliDeployPassesArgs:
             # openmix-wxs8: None = no flag, defer to AKASH_QUIET_WALLET (off unless set).
             quiet_wallet=None,
             charter=None,
+            # #545: the prefix-based stale recovery is opt-in, so it is off unless asked.
+            recover_stale_on_conflict=False,
         )
 
     @patch("just_akash.deploy.deploy")

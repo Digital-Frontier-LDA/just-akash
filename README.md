@@ -221,10 +221,28 @@ may remove it only after an exact owner-bound close is positively verified. The 
 digest covers the bytes after `just-akash` applies `--image`, `--env`, and automatic
 `just-akash-*` run stamping, so those transforms remain supported in receipt mode and are
 part of the recorded identity.
-Only an explicit Console `already exists` response enters the legacy stale-cleanup-and-one-
-retry path. Timeouts and all other unknown create outcomes are never retried. Once a
+In receipt mode an explicit Console `already exists` response leaves the create unresolved:
+`deploy` writes `state: "create_unresolved"` (`unresolved_reason: "already_exists"`, no
+DSEQ) to the receipt, exits 1 with the fixed message `Receipt-bound create already exists;
+reconcile the recorded operation before retrying`, and sends no close and no second create
+(#545). Timeouts and all other unknown create outcomes are never retried either. Once a
 receipt exists, re-invocation with the same path is refused, including when the
 Console returned a DSEQ but the response-state fsync failed.
+
+### `already exists` on create (#545)
+
+An `already exists` reply to the create POST does not say whether this create committed or
+which deployment blocked it. By default `deploy` treats it as an unresolved outcome: it
+exits 1 with a fixed message, closes nothing and sends no second create. Reconcile by exact
+DSEQ (for example `just destroy <dseq>` on a deployment you have confirmed is yours).
+
+`--recover-stale-on-conflict` (on both `just-akash deploy` and `python -m just_akash.deploy`,
+`recover_stale_on_conflict=True` from Python) opts back in to the old recovery: close up to
+five of this repo's lease-less deployments older than 15 minutes, chosen by the
+`just-akash-` group prefix on the owner's chain listing, then send ONE more create. It is
+off by default because a prefix is not exact authority: on a shared wallet it can match a
+deployment another project or run still needs. It is refused together with
+`--receipt-path`.
 
 ## Scoped bulk close
 

@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Security (create recovery)
+
+- **Behaviour change: an `already exists` create reply is unresolved, and the prefix-based stale recovery is opt-in (#545).** `deploy` used to answer `already exists` by closing older lease-less deployments chosen by the `just-akash-` group prefix and sending a second create. A prefix is not exact authority, and a second create after an ambiguous outcome can double-spend escrow. Now: in receipt mode (`--receipt-path`) the receipt moves to `state: "create_unresolved"` (`unresolved_reason: "already_exists"`, no DSEQ) and `deploy` exits 1 with `Receipt-bound create already exists; reconcile the recorded operation before retrying`. Outside receipt mode it exits 1 with a fixed message. Neither sends a close or a second create. `--recover-stale-on-conflict` (both entry points; `recover_stale_on_conflict=True` from Python) restores the old recovery, and is refused with `--receipt-path`. Receipt readers that only reconcile `submitting` receipts leave a `create_unresolved` one held.
+
 ### Security (bulk close)
 
 - **Behaviour change: an actual bulk close needs the caller's Console project (just-akash-73o follow-up).** `destroy-all --yes` / `close-all --yes` / `close_all_deployments(execute=True)` refuse to run without `--project-id` (or `JUST_AKASH_CONSOLE_PROJECT_ID`), and refuse any dseq whose listed `projectId` is another project or missing, even when allowlisted or own-run. No flag overrides it. A key not bound to a project reaches every project of its team; Flynn's prod dseqs now live in `flynn-production`, and this keeps a bulk close out of it in code. A dry run without a project still prints the plan. `just destroy-all` takes `project_id=`.

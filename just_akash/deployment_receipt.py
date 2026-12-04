@@ -87,9 +87,27 @@ class CreateResponseDeploymentReceipt(SubmittingDeploymentReceipt):
     response_received_at: str
 
 
+class CreateUnresolvedDeploymentReceipt(SubmittingDeploymentReceipt):
+    """The create was sent and Console answered without an identity (#545).
+
+    "already exists" proves neither that this create committed nor which deployment
+    blocked it, so the outcome stays unresolved. The record carries no DSEQ and is never
+    close authority: reconciliation needs an exact DSEQ proven by other means.
+    """
+
+    state: Literal["create_unresolved"]
+    unresolved_reason: Literal["already_exists"]
+    unresolved_at: str
+
+
 DeploymentReceipt = (
-    PreparedDeploymentReceipt | SubmittingDeploymentReceipt | CreateResponseDeploymentReceipt
+    PreparedDeploymentReceipt
+    | SubmittingDeploymentReceipt
+    | CreateResponseDeploymentReceipt
+    | CreateUnresolvedDeploymentReceipt
 )
+
+UNRESOLVED_REASONS = frozenset({"already_exists"})
 
 CREDENTIAL_BINDING_KEY = "credential_binding"
 
@@ -378,6 +396,27 @@ def mark_create_response_received(
     return response_receipt
 
 
+def mark_create_unresolved(
+    path: Path,
+    submitting: SubmittingDeploymentReceipt,
+    submitting_bytes: bytes,
+    *,
+    reason: Literal["already_exists"],
+) -> CreateUnresolvedDeploymentReceipt:
+    """Durably record that the create was answered without an identity (#545)."""
+
+    if reason not in UNRESOLVED_REASONS:
+        raise RuntimeError("unknown unresolved-create reason; submitting receipt retained")
+    unresolved: CreateUnresolvedDeploymentReceipt = {
+        **submitting,
+        "state": "create_unresolved",
+        "unresolved_reason": reason,
+        "unresolved_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _replace_prepared(path, submitting_bytes, _canonical_bytes(unresolved))
+    return unresolved
+
+
 def mark_submitting(
     path: Path,
     prepared: PreparedDeploymentReceipt,
@@ -405,7 +444,7 @@ def decode_receipt(payload: bytes) -> DeploymentReceipt:
     if not isinstance(document, dict) or document.get("receipt_type") != RECEIPT_TYPE:
         raise RuntimeError("deployment receipt has an unknown type")
     state = document.get("state")
-    if state not in {"prepared", "submitting", "create_response_received"}:
+    if state not in {"prepared", "submitting", "create_response_received", "create_unresolved"}:
         raise RuntimeError(f"deployment receipt has unsupported authority state {state!r}")
     base_keys = {
         "receipt_type",
@@ -430,6 +469,7 @@ def decode_receipt(payload: bytes) -> DeploymentReceipt:
             "create_transaction_identifiers",
             "response_received_at",
         },
+        "create_unresolved": {"submitting_at", "unresolved_reason", "unresolved_at"},
     }
     # The credential binding is optional: receipts written before #363 have none.
     if set(document) - {CREDENTIAL_BINDING_KEY} != base_keys | state_keys[state]:
@@ -474,7 +514,7 @@ def decode_receipt(payload: bytes) -> DeploymentReceipt:
         raise RuntimeError("deployment receipt prepared timestamp is invalid") from exc
     if prepared_at.tzinfo is None:
         raise RuntimeError("deployment receipt prepared timestamp has no timezone")
-    if state in {"submitting", "create_response_received"}:
+    if state in {"submitting", "create_response_received", "create_unresolved"}:
         submitting_at_raw = document.get("submitting_at")
         if not isinstance(submitting_at_raw, str):
             raise RuntimeError("submitting receipt has no timestamp")
@@ -486,6 +526,20 @@ def decode_receipt(payload: bytes) -> DeploymentReceipt:
             raise RuntimeError("submitting receipt timestamp has no timezone")
         if prepared_at > submitting_at:
             raise RuntimeError("submitting receipt predates preparation")
+    if state == "create_unresolved":
+        if document.get("unresolved_reason") not in UNRESOLVED_REASONS:
+            raise RuntimeError("unresolved create receipt has an unknown reason")
+        unresolved_raw = document.get("unresolved_at")
+        if not isinstance(unresolved_raw, str):
+            raise RuntimeError("unresolved create receipt timestamp is invalid")
+        try:
+            unresolved_at = datetime.fromisoformat(unresolved_raw)
+        except ValueError as exc:
+            raise RuntimeError("unresolved create receipt timestamp is invalid") from exc
+        if unresolved_at.tzinfo is None:
+            raise RuntimeError("unresolved create receipt timestamp has no timezone")
+        if submitting_at > unresolved_at:
+            raise RuntimeError("unresolved create receipt predates submission")
     if state == "create_response_received" and document.get("authority") != "candidate":
         raise RuntimeError("create response receipt must remain candidate evidence")
     if state == "create_response_received":

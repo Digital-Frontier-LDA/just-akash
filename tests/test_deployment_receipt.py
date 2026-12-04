@@ -366,7 +366,8 @@ def test_receipt_create_conflict_never_sweeps_shared_wallet_or_reposts(
     client.close_deployment.assert_not_called()
     client.create_lease.assert_not_called()
     durable = decode_receipt(receipt.read_bytes())
-    assert durable["state"] == "submitting"
+    assert durable["state"] == "create_unresolved"  # #545: recorded, not left as submitting
+    assert durable["unresolved_reason"] == "already_exists"
     assert durable["operation_id"] == "github-run-123-attempt-2"
     assert "dseq" not in durable
 
