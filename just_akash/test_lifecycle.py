@@ -169,7 +169,7 @@ def main():
         )
         dseq_ref["dseq"] = receipt_dseq
         if receipt_dseq is None:
-            reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref)
+            reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=output)
     except Exception as exc:  # noqa: BLE001 - output alone has no close authority
         receipt, receipt_dseq = None, None
         log_fail(f"HELD: create receipt unreadable ({exc})")

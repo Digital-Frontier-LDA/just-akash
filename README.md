@@ -241,8 +241,18 @@ DSEQ (for example `just destroy <dseq>` on a deployment you have confirmed is yo
 five of this repo's lease-less deployments older than 15 minutes, chosen by the
 `just-akash-` group prefix on the owner's chain listing, then send ONE more create. It is
 off by default because a prefix is not exact authority: on a shared wallet it can match a
-deployment another project or run still needs. It is refused together with
-`--receipt-path`.
+deployment another project or run still needs. It is human-only and refused before any
+POST together with `--receipt-path`, when `CI`, `GITHUB_ACTIONS` or an agent variable
+(`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CODEX_SANDBOX`) is set, when stdin is not a
+terminal, and on a shared wallet (`AKASH_API_KEY_POOL`, `--quiet-wallet` or `AKASH_QUIET_WALLET`). No workflow,
+recipe or script passes it; a test pins that.
+
+Before it writes any receipt, `deploy` prints the fixed line `CREATE OUTCOME UNRESOLVED:
+Console answered 'already exists'. HOLD: ...`. The lifecycle callers (provider smoke, the
+lifecycle and shell/secrets E2Es) pass the deploy output to `reconcile_receipt`, which holds
+when it sees that line. So a receipt still reading `submitting` because the
+`create_unresolved` write failed is not reconciled by owner/time/group census, and nothing
+is closed.
 
 ## Scoped bulk close
 

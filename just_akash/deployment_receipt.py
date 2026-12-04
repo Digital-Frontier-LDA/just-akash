@@ -109,6 +109,21 @@ DeploymentReceipt = (
 
 UNRESOLVED_REASONS = frozenset({"already_exists"})
 
+# Printed by deploy (flushed) BEFORE it tries to write `create_unresolved`, so a caller
+# still learns of the conflict when that write fails and the receipt reads "submitting"
+# (ROOT3 review of #546). A caller that sees it must hold: no census reconciliation, no
+# close, no retry. A false positive only holds, which is the safe direction.
+CREATE_CONFLICT_MARKER = (
+    "CREATE OUTCOME UNRESOLVED: Console answered 'already exists'. HOLD: no reconciliation "
+    "by owner/time/group census, no close, no retry."
+)
+
+
+def create_conflict_reported(output: str | None) -> bool:
+    """True when a deploy's captured output carries the conflict marker."""
+    return isinstance(output, str) and CREATE_CONFLICT_MARKER in output
+
+
 CREDENTIAL_BINDING_KEY = "credential_binding"
 
 

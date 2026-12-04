@@ -205,6 +205,8 @@ def _reconcile_receipt(
     started_at: float,
     _api_key: str,
     dseq_ref: dict,
+    *,
+    output: str | None = None,
 ) -> None:
     """Recover a returned DSEQ or reconcile a submitted create before reporting HELD."""
     try:
@@ -221,7 +223,9 @@ def _reconcile_receipt(
             "owner-scoped/provenance reconciliation before exit"
         )
     try:
-        recovered = reconcile_paid_receipt(receipt_path, operation_id, started_at, dseq_ref)
+        recovered = reconcile_paid_receipt(
+            receipt_path, operation_id, started_at, dseq_ref, output=output
+        )
     except Exception as exc:  # noqa: BLE001 - reconciliation failure remains HELD
         log_fail(f"HELD: reconciliation could not complete ({exc})")
         return
@@ -370,6 +374,7 @@ def main():
             deploy_started_at,
             api_key,
             dseq_ref,
+            output=output,
         )
 
     if timed_out or r.returncode != 0:

@@ -211,7 +211,9 @@ def test_the_opt_in_is_off_by_default():
     assert default is False
 
 
-def test_with_opt_in_the_legacy_recovery_still_runs(env):
+def test_with_opt_in_the_legacy_recovery_still_runs(env, monkeypatch):
+    # A human at a terminal on a wallet of their own: the only place the opt-in runs.
+    monkeypatch.setattr(dp, "_stale_recovery_refusal", lambda **_k: None, raising=False)
     result = dp.deploy(env.sdl, bid_wait=2, bid_wait_retry=2, recover_stale_on_conflict=True)
 
     assert result["dseq"] == "999"
@@ -285,3 +287,182 @@ def test_unresolved_receipt_refuses_an_unknown_reason(tmp_path: Path):
     with pytest.raises(RuntimeError, match="unknown unresolved-create reason"):
         mark_create_unresolved(*submitting, reason="timeout")  # type: ignore[arg-type]
     assert decode_receipt(path.read_bytes())["state"] == "submitting"
+
+
+# ── ROOT3 review of #546: the CALLER must hold, even when the receipt write fails ──
+
+
+def _caller_sdl(tmp_path: Path) -> str:
+    """A run-stamped placement, so the caller's generic recovery has a run to match."""
+    path = tmp_path / "caller-sdl.yaml"
+    path.write_text(SDL.replace("receipt-primary", f"{dp.PLACEMENT_PREFIX}probe"))
+    return str(path)
+
+
+def test_smoke_caller_holds_when_the_unresolved_receipt_write_fails(env, tmp_path, monkeypatch):
+    """One POST, zero DELETEs, no retry -- with ONE deployment the recovery would match.
+
+    The receipt write fails, so the receipt still reads "submitting". Before the fix the
+    provider-smoke caller then ran its generic owner/time/group-census recovery and
+    destroyed the matching deployment, although the create had reported a conflict.
+    """
+    import contextlib
+    import io
+    import subprocess
+
+    from just_akash import paid_create
+    from just_akash import smoke_providers as sp
+
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+
+    def disk_full(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dp, "mark_create_unresolved", disk_full)
+
+    def fake_run(command, env=None, timeout=None):
+        value = dict(zip(command, command[1:], strict=False))
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                dp.deploy(
+                    value["--sdl"],
+                    bid_wait=60,
+                    bid_wait_retry=180,
+                    receipt_path=value["--receipt-path"],
+                    receipt_operation_id=value["--receipt-operation-id"],
+                )
+            except RuntimeError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                code = 1
+        return subprocess.CompletedProcess(command, code, out.getvalue(), err.getvalue())
+
+    monkeypatch.setattr(sp, "_run", fake_run)
+    fresh = str(int(time.time() * 1000) + 60_000)
+    listing = Mock(return_value=[{"id": {"owner": OWNER, "dseq": fresh}}])
+    monkeypatch.setattr(paid_create.chain, "list_active_deployments", listing)
+    monkeypatch.setattr(
+        paid_create.chain,
+        "corroborated_deployment_group_population",
+        Mock(side_effect=lambda _owner, _dseq, population: population),
+    )
+    destroy = Mock(return_value=True)
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+
+    dseq_ref: dict = {}
+    dseq, _note = sp._deploy(_caller_sdl(tmp_path), "akash1prov", dseq_ref)
+
+    assert dseq is None
+    assert _counts(env.client) == (1, 0), "exactly one POST and zero closes"
+    assert destroy.call_count == 0, "zero DELETEs: the conflict is held, not reconciled"
+    receipt_path = dseq_ref["receipt_path"]
+    assert decode_receipt(receipt_path.read_bytes())["state"] == "submitting"  # held
+
+
+def test_reconcile_holds_when_the_deploy_output_reports_a_conflict(tmp_path, monkeypatch):
+    from just_akash import paid_create
+    from just_akash.deployment_receipt import CREATE_CONFLICT_MARKER
+
+    parent = tmp_path / "private"
+    parent.mkdir(mode=0o700)
+    os.chmod(parent, 0o700)
+    path = parent / "receipt.json"
+    stamped = SDL.replace("receipt-primary", f"{dp.PLACEMENT_PREFIX}probe.{RUN_ID}")
+    prepared = prepare_receipt(str(path), operation_id="op-545", owner=OWNER, sdl_content=stamped)
+    mark_submitting(*prepared)
+    listing = Mock(return_value=[{"id": {"dseq": str(int(time.time() * 1000) + 60_000)}}])
+    monkeypatch.setattr(paid_create.chain, "list_active_deployments", listing)
+    destroy = Mock(return_value=True)
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+
+    ref: dict = {}
+    output = f"...\n[ts] {CREATE_CONFLICT_MARKER}\nError: ...\n"
+    assert paid_create.reconcile_receipt(path, "op-545", 0.0, ref, output=output) is None
+    listing.assert_not_called()
+    destroy.assert_not_called()
+    assert path.exists()
+
+
+def test_every_normal_path_reconcile_passes_the_deploy_output():
+    """A caller that has the deploy output must let reconcile see the conflict marker.
+
+    Calls inside an `except` handler (an interrupted deploy) have no output to pass.
+    """
+    import ast
+
+    root = Path(dp.__file__).parent
+    names = {"reconcile_receipt", "reconcile_paid_receipt", "_reconcile_receipt"}
+    missing = []
+    for module in ("smoke_providers", "test_lifecycle", "test_shell_e2e", "test_secrets_e2e"):
+        tree = ast.parse((root / f"{module}.py").read_text())
+        handlers = [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)]
+        in_handler = {id(c) for h in handlers for c in ast.walk(h)}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or id(node) in in_handler:
+                continue
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+            if name in names and not any(k.arg == "output" for k in node.keywords):
+                missing.append(f"{module}:{node.lineno}")
+    assert missing == []
+
+
+@pytest.mark.parametrize("variable", ["CI", "GITHUB_ACTIONS", "CLAUDECODE", "CODEX_SANDBOX"])
+def test_the_opt_in_is_refused_in_ci_and_agent_flows(env, monkeypatch, variable):
+    monkeypatch.setenv(variable, "true")
+    with pytest.raises(RuntimeError, match="recover_stale_on_conflict"):
+        dp.deploy(env.sdl, bid_wait=2, bid_wait_retry=2, recover_stale_on_conflict=True)
+    assert _counts(env.client) == (0, 0)
+
+
+def test_the_opt_in_is_refused_without_a_terminal(env, monkeypatch):
+    from just_akash import bulk_close
+
+    for name in bulk_close.NON_HUMAN_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "stdin", io_closed := __import__("io").StringIO())
+    assert not io_closed.isatty()
+    with pytest.raises(RuntimeError, match="recover_stale_on_conflict"):
+        dp.deploy(env.sdl, bid_wait=2, bid_wait_retry=2, recover_stale_on_conflict=True)
+    assert _counts(env.client) == (0, 0)
+
+
+@pytest.mark.parametrize("shared", ["pool", "quiet", "quiet-env"])
+def test_the_opt_in_is_refused_on_a_shared_wallet(env, monkeypatch, shared):
+    from just_akash import bulk_close
+
+    for name in bulk_close.NON_HUMAN_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    kwargs: dict = {}
+    monkeypatch.delenv("AKASH_QUIET_WALLET", raising=False)
+    if shared == "pool":
+        monkeypatch.setenv("AKASH_API_KEY_POOL", "key-a,key-b")
+    elif shared == "quiet-env":
+        monkeypatch.setenv("AKASH_QUIET_WALLET", "1")
+    else:
+        kwargs["quiet_wallet"] = True
+    with pytest.raises(RuntimeError, match="recover_stale_on_conflict"):
+        dp.deploy(env.sdl, bid_wait=2, bid_wait_retry=2, recover_stale_on_conflict=True, **kwargs)
+    assert _counts(env.client) == (0, 0)
+
+
+def test_no_ci_flow_passes_the_opt_in():
+    root = Path(dp.__file__).parent.parent
+    paths = [root / "Justfile", *root.glob(".github/**/*.y*ml"), *root.glob("scripts/**/*")]
+    # cli.py and deploy.py define the flag; _confidential.py names it in a fixed message.
+    defining = {"cli.py", "deploy.py", "_confidential.py"}
+    paths += [p for p in (root / "just_akash").glob("*.py") if p.name not in defining]
+    offenders = [
+        str(p.relative_to(root))
+        for p in paths
+        if p.is_file()
+        and any(
+            flag in p.read_text(errors="ignore")
+            for flag in ("recover-stale-on-conflict", "recover_stale_on_conflict")
+        )
+    ]
+    assert offenders == []

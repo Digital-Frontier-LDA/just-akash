@@ -293,7 +293,7 @@ def test_secrets_reconciliation_retains_dseq_in_the_persistent_carrier(
     submitting = mark_submitting(*_prepared(tmp_path))
     carrier = {"dseq": None, "receipt_path": submitting[0]}
 
-    def failed_cleanup(_path, _operation_id, _started_at, ref):
+    def failed_cleanup(_path, _operation_id, _started_at, ref, **_kwargs):
         assert ref is carrier
         ref["dseq"] = "123000"
         return None

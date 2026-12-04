@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import chain
 from ._e2e import robust_destroy
-from .deployment_receipt import DeploymentReceipt, decode_receipt
+from .deployment_receipt import DeploymentReceipt, create_conflict_reported, decode_receipt
 from .provenance import run_id_of
 
 
@@ -118,8 +118,20 @@ def _receipt_run_id(receipt: DeploymentReceipt) -> str:
     return next(iter(run_ids))
 
 
-def reconcile_receipt(path: Path, operation_id: str, started_at: float, ref: dict) -> str | None:
-    """Recover a response DSEQ or safely close one uniquely corroborated submit."""
+def reconcile_receipt(
+    path: Path,
+    operation_id: str,
+    started_at: float,
+    ref: dict,
+    *,
+    output: str | None = None,
+) -> str | None:
+    """Recover a response DSEQ or safely close one uniquely corroborated submit.
+
+    ``output`` is the deploy's captured output. When it reports an "already exists"
+    conflict the create is unresolved: hold, even if the receipt still reads
+    "submitting" because deploy could not record the conflict (#545).
+    """
     try:
         receipt, dseq = receipt_identity(path, operation_id)
     except ReceiptOperationMismatch:
@@ -135,7 +147,7 @@ def reconcile_receipt(path: Path, operation_id: str, started_at: float, ref: dic
     )
     if dseq is not None:
         return dseq
-    if receipt["state"] != "submitting":
+    if receipt["state"] != "submitting" or create_conflict_reported(output):
         return None
     active = chain.list_active_deployments(receipt["expected_owner"])
     if active is None:

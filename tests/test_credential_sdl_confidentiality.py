@@ -295,6 +295,7 @@ def test_existing_already_exists_retry_is_preserved(private_deploy, monkeypatch,
     cleanup = Mock()
     monkeypatch.setattr(dp, "_close_stale_for_retry", cleanup)
     # #545: the recovery is opt-in now; when asked for, it still keeps upstream prose private.
+    monkeypatch.setattr(dp, "_stale_recovery_refusal", lambda **_k: None)  # a human's terminal
     result = dp.deploy(path, bid_wait=2, bid_wait_retry=2, recover_stale_on_conflict=True)
     assert result["dseq"] == "42"
     assert client.create_deployment.call_count == 2 and cleanup.call_count == 1

@@ -1137,7 +1137,7 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         )
         dseq_ref["dseq"] = receipt_dseq
         if receipt_dseq is None:
-            reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref)
+            reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
     except Exception:
         receipt, receipt_dseq = None, None
     # findall + [-1], never search: on the stale-bid path (issue #19) deploy closes

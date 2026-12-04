@@ -55,6 +55,7 @@ from .api import (
 )
 from .charter import Charter
 from .deployment_receipt import (
+    CREATE_CONFLICT_MARKER,
     credential_binding_for,
     mark_create_response_received,
     mark_create_unresolved,
@@ -239,6 +240,36 @@ def _close_proven_orphan(client, dseq: str, key: str) -> bool:
 # (just-akash#267): a wider mutex would serialise the fleet's CI and still leave
 # a cross-ACCOUNT close reachable.
 STALE_RETRY_MIN_AGE_SECONDS = 15 * 60
+
+
+def _stale_recovery_refusal(*, quiet_wallet: bool | None) -> str | None:
+    """Why the prefix-based recovery may not run here, or None (ROOT3 review of #546).
+
+    The recovery selects by group prefix, which is not exact authority. It is kept for a
+    human at a terminal on a wallet of their own: never CI, an agent, or a shared wallet.
+    """
+    from .bulk_close import NON_HUMAN_ENV
+
+    for name in NON_HUMAN_ENV:
+        if os.environ.get(name, "").strip():
+            return f"{name} is set: the prefix-based recovery never runs in CI or from an agent"
+    quiet_env = os.environ.get("AKASH_QUIET_WALLET", "").strip().lower()
+    quiet_requested = quiet_wallet or (
+        quiet_wallet is None and quiet_env not in {"", "0", "false", "no", "off"}
+    )
+    if os.environ.get("AKASH_API_KEY_POOL", "").strip() or quiet_requested:
+        return (
+            "a wallet pool is configured: the prefix-based recovery never runs on a shared wallet"
+        )
+    try:
+        interactive = sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        interactive = False
+    if not interactive:
+        return "stdin is not a terminal: the prefix-based recovery is human-only"
+    return None
+
+
 STALE_RETRY_MAX_CLOSE = 5
 
 
@@ -1330,6 +1361,10 @@ def deploy(
             "recover_stale_on_conflict cannot be combined with a deployment receipt: "
             "receipt mode never closes by prefix or re-sends a create"
         )
+    if recover_stale_on_conflict:
+        refusal = _stale_recovery_refusal(quiet_wallet=quiet_wallet)
+        if refusal is not None:
+            raise RuntimeError(f"recover_stale_on_conflict refused: {refusal}")
     fallback_wait = bid_wait_retry - bid_wait
     # ⛔ VALIDATE BEFORE YOU SPEND. This raises on a bad --select, and it must raise HERE:
     #   resolving it next to its use (just before the auction) put it AFTER
@@ -1553,6 +1588,10 @@ def deploy(
             # ⛔ #545: "already exists" proves neither that this create committed nor
             # which older deployment blocked it. The outcome is UNRESOLVED: record it,
             # alert, and send nothing else -- no close chosen by prefix, no second create.
+            if prepared_receipt is not None or not recover_stale_on_conflict:
+                # FIRST, and flushed: the caller's signal must not depend on the receipt
+                # write below succeeding (ROOT3 review of #546).
+                _log(logging.ERROR, CREATE_CONFLICT_MARKER)
             if prepared_receipt is not None:
                 try:
                     mark_create_unresolved(*prepared_receipt, reason="already_exists")
@@ -3124,7 +3163,8 @@ def deploy_main():
         dest="recover_stale_on_conflict",
         help="Opt in: on an 'already exists' create reply, close this repo's aged lease-less "
         "deployments (selected by group prefix) and send ONE more create. Off by default; "
-        "refused with --receipt-path.",
+        "refused with --receipt-path, in CI or an agent, without a terminal, and on a "
+        "shared wallet.",
     )
     # Mirrors `just-akash deploy --charter` (cli.py): without it, enforce would refuse every
     # flynn-*/fleet-* deploy here with advice this entry point could not follow.

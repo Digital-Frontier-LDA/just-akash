@@ -437,7 +437,8 @@ def main():
         dest="recover_stale_on_conflict",
         help="Opt in: on an 'already exists' create reply, close this repo's aged lease-less "
         "deployments (selected by group prefix) and send ONE more create. Off by default; "
-        "refused with --receipt-path.",
+        "refused with --receipt-path, in CI or an agent, without a terminal, and on a "
+        "shared wallet.",
     )
 
     # ── update ─────────────────────────────────────────

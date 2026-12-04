@@ -988,6 +988,12 @@ class TestDeployEnvVarsLogged:
 
 
 class TestStaleDeploymentRecovery:
+    @pytest.fixture(autouse=True)
+    def _a_human_at_a_terminal(self, monkeypatch):
+        # #545: the opt-in is human-only and never on a shared wallet; these tests
+        # exercise the recovery itself, so they stand in for that human.
+        monkeypatch.setattr(dp_mod, "_stale_recovery_refusal", lambda **_k: None)
+
     @patch("just_akash.deploy.time")
     @patch("just_akash.deploy.AkashConsoleAPI")
     def test_already_exists_closes_only_what_it_can_prove(
