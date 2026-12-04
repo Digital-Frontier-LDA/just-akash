@@ -69,7 +69,7 @@ def test_shared_wallet_pool_via_AKASH_API_KEYS_bypasses_stale_recovery_refusal(
     """wallet_pool.configured_api_keys() reads AKASH_API_KEYS, while _stale_recovery_refusal
     only checks the non-existent AKASH_API_KEY_POOL env var.
 
-    On a shared 2-key pool (AKASH_API_KEYS="key-a,key-b") at an interactive TTY without
+    On a shared 2-key pool (two keys in AKASH_API_KEYS) at an interactive TTY without
     --quiet-wallet, recover_stale_on_conflict=True SHOULD be refused before any spend,
     but instead runs prefix close + second create on the shared pool wallet.
     """
