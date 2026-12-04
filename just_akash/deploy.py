@@ -1554,6 +1554,24 @@ def deploy(
             # which older deployment blocked it. The outcome is UNRESOLVED: record it,
             # alert, and send nothing else -- no close chosen by prefix, no second create.
             if prepared_receipt is not None:
+                try:
+                    mark_create_unresolved(*prepared_receipt, reason="already_exists")
+                except Exception as receipt_error:
+                    # Report only what is true: the receipt still reads "submitting".
+                    emit(
+                        Code.DEPLOY_CREATE_FAILED,
+                        "error",
+                        "create answered 'already exists'; outcome unresolved, and the "
+                        "receipt could not record it (still submitting). No close and no "
+                        "second create were sent.",
+                    )
+                    raise RuntimeError(
+                        "NON-RETRYABLE CREATE OUTCOME AMBIGUOUS: Console answered "
+                        "'already exists', but the local recovery receipt could not record "
+                        "it. The receipt remains a create-submitted recovery seed; reconcile "
+                        "it against the chain before any retry. "
+                        f"Receipt error: {error_text(receipt_error)}"
+                    ) from receipt_error
                 _log(
                     logging.ERROR, f"Create deployment UNRESOLVED: {RECEIPT_CREATE_ALREADY_EXISTS}"
                 )
@@ -1563,16 +1581,6 @@ def deploy(
                     "create answered 'already exists'; outcome unresolved, recorded in the "
                     "receipt. No close and no second create were sent.",
                 )
-                try:
-                    mark_create_unresolved(*prepared_receipt, reason="already_exists")
-                except Exception as receipt_error:
-                    raise RuntimeError(
-                        "NON-RETRYABLE CREATE OUTCOME AMBIGUOUS: Console answered "
-                        "'already exists', but the local recovery receipt could not record "
-                        "it. The receipt remains a create-submitted recovery seed; reconcile "
-                        "it against the chain before any retry. "
-                        f"Receipt error: {error_text(receipt_error)}"
-                    ) from receipt_error
                 raise RuntimeError(RECEIPT_CREATE_ALREADY_EXISTS) from e
             if not recover_stale_on_conflict:
                 _log(

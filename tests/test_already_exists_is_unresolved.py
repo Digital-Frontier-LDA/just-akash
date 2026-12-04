@@ -162,6 +162,23 @@ def test_receipt_mode_already_exists_exits_nonzero_with_the_fixed_message(
     assert decode_receipt(env.receipt.read_bytes())["state"] == "create_unresolved"
 
 
+def test_receipt_write_failure_says_so_and_still_sends_nothing(env, monkeypatch):
+    emitted: list[str] = []
+    monkeypatch.setattr(dp, "emit", lambda _code, _level, message, **_k: emitted.append(message))
+
+    def fail(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dp, "mark_create_unresolved", fail)
+    with pytest.raises(RuntimeError, match="NON-RETRYABLE CREATE OUTCOME AMBIGUOUS"):
+        dp.deploy(env.sdl, receipt_path=str(env.receipt), receipt_operation_id="op-545")
+
+    assert _counts(env.client) == (1, 0)
+    assert decode_receipt(env.receipt.read_bytes())["state"] == "submitting"
+    assert not any("recorded in the receipt" in message for message in emitted)
+    assert any("could not record it" in message for message in emitted)
+
+
 def test_receipt_mode_refuses_the_opt_in_before_any_post(env):
     with pytest.raises(RuntimeError, match="recover_stale_on_conflict"):
         dp.deploy(
