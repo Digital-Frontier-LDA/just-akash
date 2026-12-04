@@ -427,6 +427,19 @@ def main():
         "--receipt-operation-id",
         help="Caller lifecycle/run identifier stored in every local receipt state",
     )
+    # #545: an "already exists" create reply is an unresolved outcome. By default deploy
+    # records/reports it and stops: no close, no second create. The old recovery chose
+    # what to close by group prefix, which on a shared wallet can reach another project's
+    # deployment, so it now runs only when asked for, and never with a receipt.
+    deploy_p.add_argument(
+        "--recover-stale-on-conflict",
+        action="store_true",
+        dest="recover_stale_on_conflict",
+        help="Opt in: on an 'already exists' create reply, close this repo's aged lease-less "
+        "deployments (selected by group prefix) and send ONE more create. Off by default; "
+        "refused with --receipt-path, in CI or an agent, without a terminal, and on a "
+        "shared wallet.",
+    )
 
     # ── update ─────────────────────────────────────────
     update_p = subparsers.add_parser(
@@ -993,10 +1006,19 @@ def main():
                 receipt_operation_id=args.receipt_operation_id,
                 quiet_wallet=args.quiet_wallet,
                 charter=load_charter(args.charter),
+                recover_stale_on_conflict=args.recover_stale_on_conflict,
             )
+            # #545: the last act in receipt mode, so a caller can tell a finished deploy
+            # from one killed by a signal (which never gets here).
+            from .deploy import report_outcome_complete
+
+            report_outcome_complete(args.receipt_operation_id, 0)
             sys.exit(0)
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
+            from .deploy import report_outcome_complete
+
+            report_outcome_complete(args.receipt_operation_id, 1)
             sys.exit(1)
 
     # ── update ─────────────────────────────────────────

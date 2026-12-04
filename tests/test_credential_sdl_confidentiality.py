@@ -294,7 +294,10 @@ def test_existing_already_exists_retry_is_preserved(private_deploy, monkeypatch,
     ]
     cleanup = Mock()
     monkeypatch.setattr(dp, "_close_stale_for_retry", cleanup)
-    assert dp.deploy(path, bid_wait=2, bid_wait_retry=2)["dseq"] == "42"
+    # #545: the recovery is opt-in now; when asked for, it still keeps upstream prose private.
+    monkeypatch.setattr(dp, "_stale_recovery_refusal", lambda **_k: None)  # a human's terminal
+    result = dp.deploy(path, bid_wait=2, bid_wait_retry=2, recover_stale_on_conflict=True)
+    assert result["dseq"] == "42"
     assert client.create_deployment.call_count == 2 and cleanup.call_count == 1
     assert ECHO_CANARY not in caplog.text + str(capsys.readouterr())
 
@@ -529,7 +532,7 @@ def test_main_receipt_private_already_exists_refuses_replay_and_stale_sweep(
     )
     assert client.create_deployment.call_count == 1
     cleanup.assert_not_called()
-    assert json.loads(receipt.read_text())["state"] == "submitting"
+    assert json.loads(receipt.read_text())["state"] == "create_unresolved"
     assert ECHO_CANARY not in _visible(caught.value, caplog, capsys)
 
 

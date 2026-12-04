@@ -38,7 +38,7 @@ its final provider decision to the shared `akash-lease-core` auction state machi
 
 ```text
 1. prepare SDL     read → validate (sdl_validate) → image/SSH-key/env overrides
-2. create deploy   POST /v1/deployments (recovers from "already exists")
+2. create deploy   POST /v1/deployments ("already exists" = unresolved; recovery opt-in)
 3. select bid      collect for one [0, T] window (default/max 60s)
                    at T: cheapest PREFERRED, else cheapest eligible BACKUP
 4. tier tables     log PREFERRED / BACKUP / FOREIGN breakdown
@@ -74,7 +74,7 @@ Selection.
 
 ### Failure/recovery paths
 
-- **stale deployment** ("already exists") → close lease-less stale deployments, retry once.
+- **stale deployment** ("already exists") → unresolved: exit 1, no close, no second create (#545). Receipt mode records `create_unresolved` in the receipt. Only `--recover-stale-on-conflict` (off by default, refused with a receipt) closes this repo's aged lease-less deployments by group prefix and retries once.
 - **stale bid at lease time** ("no longer open") → re-fetch open bids, tier order, next cheapest.
 - **transient Console auth flap** ("JWT has invalid claims") → retry same provider after backoff.
 - **all bids stale** → one bounded **re-deploy round**: close the order, re-create, lease a fresh bid immediately (no phased patience — that's what aged the first round). Issues #14/#18/#19.

@@ -153,12 +153,23 @@ def request_is_confidential(data: Any) -> bool:
     return False
 
 
+# Fixed local refusals for an "already exists" create reply (#545). Neither carries upstream
+# prose, so both may cross the private error boundary verbatim.
+RECEIPT_CREATE_ALREADY_EXISTS = (
+    "Receipt-bound create already exists; reconcile the recorded operation before retrying"
+)
+CREATE_ALREADY_EXISTS_UNRESOLVED = (
+    "Create returned 'already exists'; the create outcome is unresolved. No deployment was "
+    "closed and no second create was sent. Reconcile by exact DSEQ, or re-run with "
+    "--recover-stale-on-conflict to opt in to the stale-deployment recovery."
+)
+_FIXED_REFUSALS = frozenset({RECEIPT_CREATE_ALREADY_EXISTS, CREATE_ALREADY_EXISTS_UNRESOLVED})
+
+
 def withheld_error(error: object) -> str:
     """Only fixed classifications may cross the private error boundary."""
     message = str(error)
-    if message == (
-        "Receipt-bound create already exists; reconcile the recorded operation before retrying"
-    ):
+    if message in _FIXED_REFUSALS:
         return message  # Fixed local refusal, not upstream prose or replay authority.
     text = message.lower()
     if "non-retryable create outcome ambiguous" in text:

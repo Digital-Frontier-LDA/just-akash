@@ -988,6 +988,12 @@ class TestDeployEnvVarsLogged:
 
 
 class TestStaleDeploymentRecovery:
+    @pytest.fixture(autouse=True)
+    def _a_human_at_a_terminal(self, monkeypatch):
+        # #545: the opt-in is human-only and never on a shared wallet; these tests
+        # exercise the recovery itself, so they stand in for that human.
+        monkeypatch.setattr(dp_mod, "_stale_recovery_refusal", lambda **_k: None)
+
     @patch("just_akash.deploy.time")
     @patch("just_akash.deploy.AkashConsoleAPI")
     def test_already_exists_closes_only_what_it_can_prove(
@@ -1056,7 +1062,12 @@ class TestStaleDeploymentRecovery:
                 return_value=[f"{dp_mod.PLACEMENT_PREFIX}-run"],
             ),
         ):
-            result = deploy(sdl_path=str(sdl_file), bid_wait=10, bid_wait_retry=10)
+            result = deploy(
+                sdl_path=str(sdl_file),
+                bid_wait=10,
+                bid_wait_retry=10,
+                recover_stale_on_conflict=True,  # #545: opt-in
+            )
 
         assert result["dseq"] == "999"
         closed_args = [c.args[0] for c in client.close_deployment.call_args_list]
@@ -1091,7 +1102,12 @@ class TestStaleDeploymentRecovery:
         mock_time.time.side_effect = t
         mock_time.sleep.return_value = None
 
-        result = deploy(sdl_path=str(sdl_file), bid_wait=10, bid_wait_retry=10)
+        result = deploy(
+            sdl_path=str(sdl_file),
+            bid_wait=10,
+            bid_wait_retry=10,
+            recover_stale_on_conflict=True,  # #545: opt-in
+        )
         assert result["dseq"] == "777"
 
     @patch("just_akash.deploy.AkashConsoleAPI")
@@ -1109,7 +1125,7 @@ class TestStaleDeploymentRecovery:
         client.list_deployments.return_value = []
 
         with pytest.raises(RuntimeError, match="after retry"):
-            deploy(sdl_path=str(sdl_file))
+            deploy(sdl_path=str(sdl_file), recover_stale_on_conflict=True)  # #545: opt-in
 
 
 class TestLateNonDictBidSkipped:

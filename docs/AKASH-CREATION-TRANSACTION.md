@@ -24,11 +24,11 @@ four creates and twelve closes, not four and eleven.
 | Site | Current purpose | Transaction role |
 |---|---|---|
 | `deploy.py:1008` | Initial deployment create | New transaction: prepare, create, bind, persist |
-| `deploy.py:1025` | Retry after an `already exists` response | A separate create attempt and receipt; the cleanup that permits it uses separate sweeper authority |
+| `deploy.py:1025` | Retry after an `already exists` response, only with `--recover-stale-on-conflict` (off by default, refused in receipt mode, #545) | A separate create attempt and receipt; the cleanup that permits it uses separate sweeper authority |
 | `deploy.py:1914` | Re-create an order after stale or missing bids | New transaction after the old transaction has verified closure |
 | `capacity.py:129` | Create an order-only capacity probe | New transaction with the same identity and receipt rules |
 | `deploy.py:137` | Close a run-attributed orphan after an ambiguous create | Reconcile first; compensate only after the prepared identity is positively bound through the originating creator capability |
-| `deploy.py:274` | Close old deployments before an `already exists` retry | Later sweeper authority, not creator capability |
+| `deploy.py:274` | Close old deployments before an `already exists` retry, only with `--recover-stale-on-conflict` (#545) | Later sweeper authority, not creator capability |
 | `deploy.py:1523` | Compensate after no bids | Originating creator capability |
 | `deploy.py:1548` | Compensate after all bids are malformed | Originating creator capability |
 | `deploy.py:1561` | Compensate when bids contain no provider | Originating creator capability |
@@ -108,7 +108,9 @@ but it may not be skipped.
     If execution closure is already proven but settlement cannot be read, retain
     `execution_closed` with settlement unmeasured; never promote either case to `settled`.
 
-The `already exists` recovery remains outside this capability. It selects deployments created by
+The `already exists` recovery remains outside this capability, and since #545 it runs only when
+the caller opts in; by default, and always in receipt mode, `already exists` is an unresolved outcome.
+The recovery It selects deployments created by
 earlier operations and therefore requires the typed cleanup authorization and closure proof being
 developed separately. A successful old-deployment cleanup licenses a new transaction; it does not
 turn the cleanup selector into a creator capability.

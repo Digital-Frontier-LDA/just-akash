@@ -32,6 +32,8 @@ from akash_lease_core.capacity import ProviderCapacity, ResourceProfile
 from . import chain
 from . import charter as charter_mod
 from ._confidential import (
+    CREATE_ALREADY_EXISTS_UNRESOLVED,
+    RECEIPT_CREATE_ALREADY_EXISTS,
     active,
     canonical_dseq,
     diagnostic_context,
@@ -53,9 +55,12 @@ from .api import (
 )
 from .charter import Charter
 from .deployment_receipt import (
+    CREATE_CONFLICT_MARKER,
     credential_binding_for,
     mark_create_response_received,
+    mark_create_unresolved,
     mark_submitting,
+    outcome_complete_line,
     prepare_receipt,
 )
 from .provenance import (
@@ -236,6 +241,49 @@ def _close_proven_orphan(client, dseq: str, key: str) -> bool:
 # (just-akash#267): a wider mutex would serialise the fleet's CI and still leave
 # a cross-ACCOUNT close reachable.
 STALE_RETRY_MIN_AGE_SECONDS = 15 * 60
+
+
+def report_outcome_complete(operation_id: str | None, exit_code: int) -> None:
+    """The deploy CLI's last act in receipt mode: say it finished, and how (#545).
+
+    Callers reconcile a "submitting" receipt by census only after seeing this line, so a
+    child killed by a signal -- which never reaches it -- leaves its receipt pending.
+    """
+    if operation_id:
+        print(outcome_complete_line(operation_id, exit_code), flush=True)
+
+
+def _stale_recovery_refusal(*, quiet_wallet: bool | None) -> str | None:
+    """Why the prefix-based recovery may not run here, or None (ROOT3 review of #546).
+
+    The recovery selects by group prefix, which is not exact authority. It is kept for a
+    human at a terminal on a wallet of their own: never CI, an agent, or a shared wallet.
+    """
+    from .bulk_close import NON_HUMAN_ENV
+
+    for name in NON_HUMAN_ENV:
+        if os.environ.get(name, "").strip():
+            return f"{name} is set: the prefix-based recovery never runs in CI or from an agent"
+    quiet_env = os.environ.get("AKASH_QUIET_WALLET", "").strip().lower()
+    quiet_requested = quiet_wallet or (
+        quiet_wallet is None and quiet_env not in {"", "0", "false", "no", "off"}
+    )
+    # The same key configuration wallet selection reads (AKASH_API_KEYS + AKASH_API_KEY).
+    from .wallet_pool import configured_api_keys
+
+    if len(configured_api_keys()) > 1 or quiet_requested:
+        return (
+            "a wallet pool is configured: the prefix-based recovery never runs on a shared wallet"
+        )
+    try:
+        interactive = sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        interactive = False
+    if not interactive:
+        return "stdin is not a terminal: the prefix-based recovery is human-only"
+    return None
+
+
 STALE_RETRY_MAX_CLOSE = 5
 
 
@@ -1300,6 +1348,7 @@ def deploy(
     receipt_operation_id: str | None = None,
     quiet_wallet: bool | None = None,
     charter: Charter | None = None,
+    recover_stale_on_conflict: bool = False,
 ) -> dict:
     # deposit is user-controlled (--deposit); reject non-finite/non-positive
     # values before they reach json.dumps (which would emit invalid NaN/Infinity).
@@ -1318,6 +1367,18 @@ def deploy(
         raise RuntimeError(
             "deployment receipt arguments are all-or-none: receipt_path and receipt_operation_id"
         )
+    # ⛔ #545: the stale-deployment recovery picks what to close by group PREFIX and then
+    # re-sends a create whose first outcome is unknown. A receipt exists to bind ONE create
+    # to exact authority, so the two cannot be combined. Refused here, before any spend.
+    if recover_stale_on_conflict and receipt_path is not None:
+        raise RuntimeError(
+            "recover_stale_on_conflict cannot be combined with a deployment receipt: "
+            "receipt mode never closes by prefix or re-sends a create"
+        )
+    if recover_stale_on_conflict:
+        refusal = _stale_recovery_refusal(quiet_wallet=quiet_wallet)
+        if refusal is not None:
+            raise RuntimeError(f"recover_stale_on_conflict refused: {refusal}")
     fallback_wait = bid_wait_retry - bid_wait
     # ⛔ VALIDATE BEFORE YOU SPEND. This raises on a bad --select, and it must raise HERE:
     #   resolving it next to its use (just before the auction) put it AFTER
@@ -1538,15 +1599,55 @@ def deploy(
         deployment_response = client.create_deployment(sdl_content, deposit=create_deposit)
     except RuntimeError as e:
         if "already exists" in error_text(e).lower():
+            # ⛔ #545: "already exists" proves neither that this create committed nor
+            # which older deployment blocked it. The outcome is UNRESOLVED: record it,
+            # alert, and send nothing else -- no close chosen by prefix, no second create.
+            if prepared_receipt is not None or not recover_stale_on_conflict:
+                # FIRST, and flushed: the caller's signal must not depend on the receipt
+                # write below succeeding (ROOT3 review of #546).
+                _log(logging.ERROR, CREATE_CONFLICT_MARKER)
             if prepared_receipt is not None:
-                # Receipt-mode CI shares its wallet with other runs and purposes.
-                # This response proves neither which create committed nor which
-                # older deployment may be closed. Preserve the submitting receipt
-                # for exact reconciliation; do not sweep or send a second create.
-                raise RuntimeError(
-                    "Receipt-bound create already exists; reconcile the recorded "
-                    "operation before retrying"
-                ) from e
+                try:
+                    mark_create_unresolved(*prepared_receipt, reason="already_exists")
+                except Exception as receipt_error:
+                    # Report only what is true: the receipt still reads "submitting".
+                    emit(
+                        Code.DEPLOY_CREATE_FAILED,
+                        "error",
+                        "create answered 'already exists'; outcome unresolved, and the "
+                        "receipt could not record it (still submitting). No close and no "
+                        "second create were sent.",
+                    )
+                    raise RuntimeError(
+                        "NON-RETRYABLE CREATE OUTCOME AMBIGUOUS: Console answered "
+                        "'already exists', but the local recovery receipt could not record "
+                        "it. The receipt remains a create-submitted recovery seed; reconcile "
+                        "it against the chain before any retry. "
+                        f"Receipt error: {error_text(receipt_error)}"
+                    ) from receipt_error
+                _log(
+                    logging.ERROR, f"Create deployment UNRESOLVED: {RECEIPT_CREATE_ALREADY_EXISTS}"
+                )
+                emit(
+                    Code.DEPLOY_CREATE_FAILED,
+                    "error",
+                    "create answered 'already exists'; outcome unresolved, recorded in the "
+                    "receipt. No close and no second create were sent.",
+                )
+                raise RuntimeError(RECEIPT_CREATE_ALREADY_EXISTS) from e
+            if not recover_stale_on_conflict:
+                _log(
+                    logging.ERROR,
+                    f"Create deployment UNRESOLVED: {CREATE_ALREADY_EXISTS_UNRESOLVED}",
+                )
+                emit(
+                    Code.DEPLOY_CREATE_FAILED,
+                    "error",
+                    "create answered 'already exists'; outcome unresolved. No close and no "
+                    "second create were sent (stale recovery is opt-in).",
+                )
+                raise RuntimeError(CREATE_ALREADY_EXISTS_UNRESOLVED) from e
+            # Opt-in only (--recover-stale-on-conflict). Never reached in receipt mode.
             _log(
                 logging.WARNING,
                 "Deployment already exists — closing stale deployments and retrying...",
@@ -3069,6 +3170,16 @@ def deploy_main():
     )
     parser.add_argument("--receipt-path")
     parser.add_argument("--receipt-operation-id")
+    # Mirrors `just-akash deploy --recover-stale-on-conflict` (cli.py), #545.
+    parser.add_argument(
+        "--recover-stale-on-conflict",
+        action="store_true",
+        dest="recover_stale_on_conflict",
+        help="Opt in: on an 'already exists' create reply, close this repo's aged lease-less "
+        "deployments (selected by group prefix) and send ONE more create. Off by default; "
+        "refused with --receipt-path, in CI or an agent, without a terminal, and on a "
+        "shared wallet.",
+    )
     # Mirrors `just-akash deploy --charter` (cli.py): without it, enforce would refuse every
     # flynn-*/fleet-* deploy here with advice this entry point could not follow.
     parser.add_argument(
@@ -3130,8 +3241,11 @@ def deploy_main():
             receipt_path=args.receipt_path,
             receipt_operation_id=args.receipt_operation_id,
             charter=charter_mod.load_charter(args.charter),
+            recover_stale_on_conflict=args.recover_stale_on_conflict,
         )
+        report_outcome_complete(args.receipt_operation_id, 0)
         sys.exit(0)
     except RuntimeError as e:
         print(f"Error: {error_text(e)}", file=sys.stderr)
+        report_outcome_complete(args.receipt_operation_id, 1)
         sys.exit(1)

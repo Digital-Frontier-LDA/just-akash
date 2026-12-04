@@ -205,8 +205,14 @@ def _reconcile_receipt(
     started_at: float,
     _api_key: str,
     dseq_ref: dict,
+    *,
+    output: str | None,
 ) -> None:
-    """Recover a returned DSEQ or reconcile a submitted create before reporting HELD."""
+    """Recover a returned DSEQ or reconcile a submitted create before reporting HELD.
+
+    ``output=None`` means the create outcome is unavailable (interrupted, or killed on
+    timeout): a submitted receipt then stays pending and nothing is closed (#545).
+    """
     try:
         receipt = decode_receipt(receipt_path.read_bytes())
     except Exception as exc:  # noqa: BLE001 - report ambiguity without replacing it
@@ -215,13 +221,20 @@ def _reconcile_receipt(
     if receipt["operation_id"] != operation_id:
         log_fail("HELD: create receipt operation ID disagrees with this lifecycle operation")
         return
-    if receipt["state"] == "submitting":
+    if receipt["state"] == "submitting" and output is None:
+        log_fail(
+            "HELD: create outcome unavailable (interrupted or timed out); receipt left "
+            "pending, nothing closed. Reconcile by exact DSEQ."
+        )
+    elif receipt["state"] == "submitting":
         log_fail(
             "HELD: create request was submitted without a response identity; running "
             "owner-scoped/provenance reconciliation before exit"
         )
     try:
-        recovered = reconcile_paid_receipt(receipt_path, operation_id, started_at, dseq_ref)
+        recovered = reconcile_paid_receipt(
+            receipt_path, operation_id, started_at, dseq_ref, output=output
+        )
     except Exception as exc:  # noqa: BLE001 - reconciliation failure remains HELD
         log_fail(f"HELD: reconciliation could not complete ({exc})")
         return
@@ -339,6 +352,7 @@ def main():
                     deploy_started_at,
                     api_key,
                     dseq_ref,
+                    output=None,  # interrupted: the outcome is unavailable
                 )
         except Exception as exc:  # noqa: BLE001 - interruption remains HELD
             log_fail(f"HELD: interrupted create receipt could not be reconciled ({exc})")
@@ -370,6 +384,7 @@ def main():
             deploy_started_at,
             api_key,
             dseq_ref,
+            output=None if timed_out else output,  # killed on timeout: no outcome
         )
 
     if timed_out or r.returncode != 0:

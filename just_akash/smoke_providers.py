@@ -1123,7 +1123,8 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
             if receipt_dseq:
                 verified_cleanup(dseq_ref)
             elif receipt["state"] == "submitting":
-                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref)
+                # Interrupted: the outcome is unavailable, so the receipt stays pending.
+                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=None)
         except Exception:
             pass
         raise
@@ -1137,7 +1138,7 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         )
         dseq_ref["dseq"] = receipt_dseq
         if receipt_dseq is None:
-            reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref)
+            reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
     except Exception:
         receipt, receipt_dseq = None, None
     # findall + [-1], never search: on the stale-bid path (issue #19) deploy closes

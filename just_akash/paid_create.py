@@ -13,7 +13,15 @@ from pathlib import Path
 
 from . import chain
 from ._e2e import robust_destroy
-from .deployment_receipt import DeploymentReceipt, decode_receipt
+from .deployment_receipt import (
+    DeploymentReceipt,
+    create_conflict_reported,
+    decode_receipt,
+    outcome_complete_reported,
+)
+from .deployment_receipt import (  # re-exported for callers and tests
+    outcome_complete_line as outcome_complete_line,
+)
 from .provenance import run_id_of
 
 
@@ -118,8 +126,27 @@ def _receipt_run_id(receipt: DeploymentReceipt) -> str:
     return next(iter(run_ids))
 
 
-def reconcile_receipt(path: Path, operation_id: str, started_at: float, ref: dict) -> str | None:
-    """Recover a response DSEQ or safely close one uniquely corroborated submit."""
+def reconcile_receipt(
+    path: Path,
+    operation_id: str,
+    started_at: float,
+    ref: dict,
+    *,
+    output: str | None,
+) -> str | None:
+    """Recover a response DSEQ or safely close one uniquely corroborated submit.
+
+    ``output`` is the deploy's captured output, or None when the outcome is unavailable
+    (the deploy was interrupted or killed on timeout, and its output with it). Both hold a
+    "submitting" receipt pending, as does output that reports an "already exists" conflict:
+    the receipt may read "submitting" only because deploy could not record the conflict
+    before it died (#545). Required, so no caller can reconcile by census by omission.
+
+    Census reconciliation runs only when the output POSITIVELY reports a completed
+    outcome: this operation's completion line, printed by the deploy CLI as its last act.
+    A child killed by a signal (raised or not, or reported by a wrapper as an ordinary
+    nonzero exit) never prints it, so its receipt stays pending (ROOT3 item 96).
+    """
     try:
         receipt, dseq = receipt_identity(path, operation_id)
     except ReceiptOperationMismatch:
@@ -135,7 +162,11 @@ def reconcile_receipt(path: Path, operation_id: str, started_at: float, ref: dic
     )
     if dseq is not None:
         return dseq
-    if receipt["state"] != "submitting":
+    if (
+        receipt["state"] != "submitting"
+        or not outcome_complete_reported(output, operation_id)
+        or create_conflict_reported(output)
+    ):
         return None
     active = chain.list_active_deployments(receipt["expected_owner"])
     if active is None:

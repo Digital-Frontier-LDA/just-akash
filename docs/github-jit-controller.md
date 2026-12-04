@@ -50,8 +50,9 @@ admission nor retry authority. Legacy callers retain their error contract.
 The owner authorizes Console accounts shared across CI, production and other
 purposes. Track each CI operation's exact run, create receipt, deployment/lease,
 runner and attributable costs independently. Receipt-mode `deploy` retains an
-`already exists` response as unresolved: it neither sweeps older deployments nor
-sends a second create. Reconcile that receipt before retrying. Broad account or
+`already exists` response as unresolved: it records `create_unresolved` in the
+receipt, exits 1, and neither sweeps older deployments nor sends a second create.
+Reconcile that receipt before retrying. Broad account or
 service/age sweeps are not a CI cleanup path on a shared account.
 
 All requests use the fixed `https://api.github.com` organization origin, refuse
