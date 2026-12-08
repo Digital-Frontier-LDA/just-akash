@@ -15,5 +15,5 @@
 akashnet_upgrade_plan_announced{plan="v2.4.0"} 1
 akashnet_upgrade_plan_announced_at_seconds{plan="v2.4.0"} 1796698869
 akashnet_upgrade_plan_watch_up 1
-akashnet_upgrade_plan_watch_published_at_seconds 1796752481
+akashnet_upgrade_plan_watch_published_at_seconds 1796754570
 # Scrape path (for the df-grafana job): /Digital-Frontier-LDA/just-akash/telemetry/upgrade-plan-metrics.prom
