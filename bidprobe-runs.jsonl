@@ -924,3 +924,4 @@
 {"run_id":"48000178722","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-08T06:11:35Z","attempt":"1","accrued_at":"2026-12-08T06:19:12Z","published":true}
 {"run_id":"48026228177","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-08T09:07:54Z","attempt":"1","accrued_at":"2026-12-08T09:15:52Z","published":true}
 {"run_id":"48056826429","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-08T12:09:59Z","attempt":"1","accrued_at":"2026-12-08T12:17:58Z","published":true}
+{"run_id":"48089542747","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-08T15:07:00Z","attempt":"1","accrued_at":"2026-12-08T15:14:35Z","published":true}
