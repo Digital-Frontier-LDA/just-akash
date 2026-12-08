@@ -44,9 +44,9 @@ akash_canary_unreachable_checks_total{provider="hetzner_hel"} 50
 akash_canary_unreachable_checks_total{provider="onidc"} 57
 # HELP akash_canary_checks_total Total collector checks.
 # TYPE akash_canary_checks_total counter
-akash_canary_checks_total{provider="alphavps"} 5408
-akash_canary_checks_total{provider="hetzner_hel"} 5342
-akash_canary_checks_total{provider="onidc"} 5359
+akash_canary_checks_total{provider="alphavps"} 5409
+akash_canary_checks_total{provider="hetzner_hel"} 5343
+akash_canary_checks_total{provider="onidc"} 5360
 # HELP akash_canary_deployed 1 if this provider has a canary deployment with an ingress to scrape at all. 0 means no canary EXISTS -- not that one is broken.
 # TYPE akash_canary_deployed gauge
 akash_canary_deployed{provider="alphavps"} 1
@@ -60,14 +60,14 @@ akash_canary_providers_total 3
 akash_canary_active_deployments 3
 # HELP akash_canary_uptime_seconds Seconds since the canary process started (resets on restart).
 # TYPE akash_canary_uptime_seconds gauge
-akash_canary_uptime_seconds{provider="alphavps"} 1015996.319
-akash_canary_uptime_seconds{provider="hetzner_hel"} 1013470.065
-akash_canary_uptime_seconds{provider="onidc"} 1013858.015
+akash_canary_uptime_seconds{provider="alphavps"} 1017100.766
+akash_canary_uptime_seconds{provider="hetzner_hel"} 1014574.392
+akash_canary_uptime_seconds{provider="onidc"} 1014962.228
 # HELP akash_canary_egress_ok_total Successful outbound HTTP probes from inside the deployment.
 # TYPE akash_canary_egress_ok_total counter
-akash_canary_egress_ok_total{provider="alphavps"} 692985.0
-akash_canary_egress_ok_total{provider="hetzner_hel"} 687368.0
-akash_canary_egress_ok_total{provider="onidc"} 683608.0
+akash_canary_egress_ok_total{provider="alphavps"} 693058.0
+akash_canary_egress_ok_total{provider="hetzner_hel"} 687442.0
+akash_canary_egress_ok_total{provider="onidc"} 683682.0
 # HELP akash_canary_egress_fail_total FAILED outbound HTTP probes from inside — the workload could not reach out.
 # TYPE akash_canary_egress_fail_total counter
 akash_canary_egress_fail_total{provider="alphavps"} 1329.0
@@ -75,9 +75,9 @@ akash_canary_egress_fail_total{provider="hetzner_hel"} 17.0
 akash_canary_egress_fail_total{provider="onidc"} 769.0
 # HELP akash_canary_dns_ok_total Successful DNS resolutions from inside the deployment.
 # TYPE akash_canary_dns_ok_total counter
-akash_canary_dns_ok_total{provider="alphavps"} 692987.0
-akash_canary_dns_ok_total{provider="hetzner_hel"} 687381.0
-akash_canary_dns_ok_total{provider="onidc"} 683930.0
+akash_canary_dns_ok_total{provider="alphavps"} 693060.0
+akash_canary_dns_ok_total{provider="hetzner_hel"} 687455.0
+akash_canary_dns_ok_total{provider="onidc"} 684004.0
 # HELP akash_canary_dns_fail_total FAILED DNS resolutions from inside the deployment.
 # TYPE akash_canary_dns_fail_total counter
 akash_canary_dns_fail_total{provider="alphavps"} 1327.0
@@ -85,34 +85,34 @@ akash_canary_dns_fail_total{provider="hetzner_hel"} 4.0
 akash_canary_dns_fail_total{provider="onidc"} 447.0
 # HELP akash_canary_disk_write_seconds fsync latency for a 4KiB write as the workload feels it (-1 = unusable).
 # TYPE akash_canary_disk_write_seconds gauge
-akash_canary_disk_write_seconds{provider="alphavps"} 0.000972
-akash_canary_disk_write_seconds{provider="hetzner_hel"} 0.001311
-akash_canary_disk_write_seconds{provider="onidc"} 0.00098
+akash_canary_disk_write_seconds{provider="alphavps"} 0.001088
+akash_canary_disk_write_seconds{provider="hetzner_hel"} 0.000724
+akash_canary_disk_write_seconds{provider="onidc"} 0.001885
 # HELP akash_canary_sched_jitter_seconds How late the probe tick fired — CPU contention from the customer's side.
 # TYPE akash_canary_sched_jitter_seconds gauge
-akash_canary_sched_jitter_seconds{provider="alphavps"} 9.9e-05
-akash_canary_sched_jitter_seconds{provider="hetzner_hel"} 0.000129
-akash_canary_sched_jitter_seconds{provider="onidc"} 0.0001
+akash_canary_sched_jitter_seconds{provider="alphavps"} 0.000163
+akash_canary_sched_jitter_seconds{provider="hetzner_hel"} 0.000113
+akash_canary_sched_jitter_seconds{provider="onidc"} 0.000142
 # HELP akash_canary_scrape_seconds Time to fetch the canary's /metrics over its public ingress.
 # TYPE akash_canary_scrape_seconds gauge
-akash_canary_scrape_seconds{provider="alphavps"} 0.3781
-akash_canary_scrape_seconds{provider="hetzner_hel"} 0.5787
-akash_canary_scrape_seconds{provider="onidc"} 0.3974
+akash_canary_scrape_seconds{provider="alphavps"} 0.3758
+akash_canary_scrape_seconds{provider="hetzner_hel"} 0.4537
+akash_canary_scrape_seconds{provider="onidc"} 0.2901
 # HELP akash_canary_last_collect_timestamp_seconds Unix time of this collection.
 # TYPE akash_canary_last_collect_timestamp_seconds gauge
-akash_canary_last_collect_timestamp_seconds 1796700024
+akash_canary_last_collect_timestamp_seconds 1796701128
 # HELP akash_wallet_free_credit_usd Deploy credit available NOW. This is what gates the next deploy.
 # TYPE akash_wallet_free_credit_usd gauge
-akash_wallet_free_credit_usd{account="akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"} 1124.61
+akash_wallet_free_credit_usd{account="akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"} 1125.59
 # HELP akash_wallet_granted_usd Total Console grant. Nearly constant, and NOT the spendable figure.
 # TYPE akash_wallet_granted_usd gauge
-akash_wallet_granted_usd{account="akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"} 1124.61
+akash_wallet_granted_usd{account="akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"} 1125.59
 # HELP akash_wallet_locked_in_escrow_usd Grant currently held in escrow by live deployments.
 # TYPE akash_wallet_locked_in_escrow_usd gauge
-akash_wallet_locked_in_escrow_usd{account="akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"} 330.57
+akash_wallet_locked_in_escrow_usd{account="akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"} 294.01
 # HELP akash_wallet_credit_timestamp_seconds Unix time the credit was READ.
 # TYPE akash_wallet_credit_timestamp_seconds gauge
-akash_wallet_credit_timestamp_seconds 1796699982
+akash_wallet_credit_timestamp_seconds 1796701073
 # HELP akash_canary_orphan_scan_degraded 1 when the fleet could not be fully enumerated, so the orphan count below is a FLOOR and not a measurement. The count is withheld entirely in that case -- a zero from a half-read fleet is a false all-clear.
 # TYPE akash_canary_orphan_scan_degraded gauge
 akash_canary_orphan_scan_degraded 0
