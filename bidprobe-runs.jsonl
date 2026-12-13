@@ -960,3 +960,4 @@
 {"run_id":"49008065217","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-12T18:08:30Z","attempt":"1","accrued_at":"2026-12-12T18:16:47Z","published":true}
 {"run_id":"49026248337","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-12T21:06:09Z","attempt":"1","accrued_at":"2026-12-12T21:14:46Z","published":true}
 {"run_id":"49045282247","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-13T00:22:34Z","attempt":"1","accrued_at":"2026-12-13T00:30:51Z","published":true}
+{"run_id":"49060113067","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-13T03:10:12Z","attempt":"1","accrued_at":"2026-12-13T03:18:49Z","published":true}
