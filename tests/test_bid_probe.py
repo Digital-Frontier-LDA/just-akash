@@ -45,15 +45,20 @@ HETZNER = next(p for p in PROVIDERS if p.cluster == "hetzner_hel")
 
 def test_only_the_gpu_clusters_are_asked_about_gpu():
     gpu = {p.cluster for p, s in eligible_pairs() if s.name == "gpu"}
-    assert gpu == {"onidc", "porto_h6i"}
+    # Not porto_h6i: it sells GPUs only 4 or 8 per pod and refuses the 1-GPU
+    # scenario on purpose (see the note on its ProviderTarget).
+    assert gpu == {"onidc"}
 
 
 def test_porto_h6i_mirrors_its_in_cluster_capabilities():
     # CLUSTER_CAPABILITIES["porto_h6i"] in the autobidder repo is
     # {cpu, gpu, persistent-beta3}; nodeport is on every provider (#257). No
     # ip-lease (no ip-operator) and no gpu-supply (onidc's pricing shape).
+    # gpu is left out deliberately: the autobidder's GPU-units gate (4,8 per
+    # pod) refuses the 1-GPU order from these wallets, so it would page on
+    # every run. The in-cluster probe, which the gate exempts, covers it.
     pairs = {s.name for p, s in eligible_pairs() if p.cluster == "porto_h6i"}
-    assert pairs == {"cpu", "gpu", "persistent-beta3", "nodeport"}
+    assert pairs == {"cpu", "persistent-beta3", "nodeport"}
 
 
 def test_hetzner_is_not_asked_about_ip_lease():

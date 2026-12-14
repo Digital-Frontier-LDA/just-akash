@@ -453,8 +453,18 @@ PROVIDERS: tuple[ProviderTarget, ...] = (
         attributes={"region": "eu-north", "organization": "digital frontier"},
     ),
     # porto_h6i (added 2026-12-14): Porto, 5 workers x 8 V100 SXM2 32GB, Rook-Ceph
-    # beta3, no ip-operator. Capabilities mirror its CLUSTER_CAPABILITIES in the
-    # autobidder repo ({cpu, gpu, persistent-beta3}) plus nodeport (#257).
+    # beta3, no ip-operator. Capabilities are its CLUSTER_CAPABILITIES in the
+    # autobidder repo ({cpu, gpu, persistent-beta3}) plus nodeport (#257), MINUS gpu.
+    #
+    # ⛔ NO GPU ORDER. Its autobidder sells GPUs only 4 or 8 per pod
+    # (GPU_UNITS_PER_REPLICA_ALLOWED=4,8, src/gpu_units_gate.py in the autobidder
+    # repo: it keeps whole 8-GPU nodes free). The gpu scenario asks for 1, so
+    # every run would be a real refusal and a critical NO-BID page. The first run
+    # (2026-12-14 15:18Z) logged exactly that: `SKIP ... skip_reason=
+    # gpu_units_not_allowed gpu_units_per_replica=1 allowed=4,8`. The gate exempts
+    # only the in-cluster synthetic-probe wallet, whose 1-GPU scenario keeps
+    # covering this cluster's GPU path. These wallets are not exempt on purpose:
+    # they hold real long-lived leases.
     #
     # ⚠ ITS PIN IS NOT UNIQUE ON CHAIN. porto (unprobed) carries exactly these
     # attributes, and no attribute tells the two apart for a CPU order (checked
@@ -465,11 +475,10 @@ PROVIDERS: tuple[ProviderTarget, ...] = (
     #   * attribution is by address: probe_order_sdl keeps only this wallet's bid,
     #     and the chain cross-check filters by provider, so porto's bid can
     #     neither count as porto_h6i's nor turn its NO-BID into an index-lag skip.
-    # The gpu order is porto_h6i's alone (porto has no GPUs).
     ProviderTarget(
         cluster="porto_h6i",
         wallet="akash1cm6f79lw736kceh7t7mw4rf8nxr553jfnz2s3t",  # pragma: allowlist secret
-        capabilities=frozenset({"cpu", "gpu", "persistent-beta3", "nodeport"}),
+        capabilities=frozenset({"cpu", "persistent-beta3", "nodeport"}),
         attributes={
             "region": "eu-west",
             "organization": "digital frontier",
