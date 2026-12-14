@@ -452,10 +452,39 @@ PROVIDERS: tuple[ProviderTarget, ...] = (
         capabilities=frozenset({"cpu", "persistent-beta3", "nodeport"}),
         attributes={"region": "eu-north", "organization": "digital frontier"},
     ),
+    # porto_h6i (added 2026-12-14): Porto, 5 workers x 8 V100 SXM2 32GB, Rook-Ceph
+    # beta3, no ip-operator. Capabilities mirror its CLUSTER_CAPABILITIES in the
+    # autobidder repo ({cpu, gpu, persistent-beta3}) plus nodeport (#257).
+    #
+    # ⚠ ITS PIN IS NOT UNIQUE ON CHAIN. porto (unprobed) carries exactly these
+    # attributes, and no attribute tells the two apart for a CPU order (checked
+    # 2026-12-14 via the Console: identical region/organization/hosting-provider/
+    # city/country/location-region/tier). That is acceptable here, for two reasons:
+    #   * the 20-bid cap race the pin exists for needs 20 bidders; this pin
+    #     admits two;
+    #   * attribution is by address: probe_order_sdl keeps only this wallet's bid,
+    #     and the chain cross-check filters by provider, so porto's bid can
+    #     neither count as porto_h6i's nor turn its NO-BID into an index-lag skip.
+    # The gpu order is porto_h6i's alone (porto has no GPUs).
+    ProviderTarget(
+        cluster="porto_h6i",
+        wallet="akash1cm6f79lw736kceh7t7mw4rf8nxr553jfnz2s3t",  # pragma: allowlist secret
+        capabilities=frozenset({"cpu", "gpu", "persistent-beta3", "nodeport"}),
+        attributes={
+            "region": "eu-west",
+            "organization": "digital frontier",
+            "hosting-provider": "oni",
+            "city": "OPO",
+        },
+    ),
 )
 
 # ⛔ porto (akash1jk3v62a5kf7m4ee0lqpagwvvjyw6e3vnl5ggr9, the second DC, on chain
-# since 2026-10-06) is DELIBERATELY ABSENT until its attributes are audited.
+# since 2026-10-06) is ABSENT. The audit blocker below is GONE (the Console
+# reports it audited on 2026-12-14), but adding it now needs a pin that tells it
+# apart from porto_h6i, which has the same attributes (see porto_h6i above), or a
+# deliberate relaxation of test_pinning_attributes_are_unique_per_provider. It
+# was originally absent until its attributes were audited:
 # Probe orders placed through the Console carry `signedBy` the audit authority
 # (sdl_validate.AUDIT_AUTHORITY_ADDRESS), and porto has no signed attributes, so
 # it declines every one: "attribute signature requirements not met" (porto's
@@ -819,7 +848,10 @@ def probe_pair(
     from .smoke_providers import _chain_bids_exist
 
     owner = res.get("owner") or owner
-    on_chain = _chain_bids_exist(str(res.get("dseq") or ""), owner)
+    # provider= is load-bearing: another of OUR providers can be eligible for
+    # this pinned order (see the pin notes under PROVIDERS), and its bid must
+    # not read as evidence that THIS provider bid.
+    on_chain = _chain_bids_exist(str(res.get("dseq") or ""), owner, provider=target.wallet)
     if on_chain is True:
         return ProbeRecord(
             cluster=target.cluster,
