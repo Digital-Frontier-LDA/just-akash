@@ -43,9 +43,17 @@ HETZNER = next(p for p in PROVIDERS if p.cluster == "hetzner_hel")
 # --------------------------------------------------------------------------
 
 
-def test_only_onidc_is_asked_about_gpu():
+def test_only_the_gpu_clusters_are_asked_about_gpu():
     gpu = {p.cluster for p, s in eligible_pairs() if s.name == "gpu"}
-    assert gpu == {"onidc"}
+    assert gpu == {"onidc", "porto_h6i"}
+
+
+def test_porto_h6i_mirrors_its_in_cluster_capabilities():
+    # CLUSTER_CAPABILITIES["porto_h6i"] in the autobidder repo is
+    # {cpu, gpu, persistent-beta3}; nodeport is on every provider (#257). No
+    # ip-lease (no ip-operator) and no gpu-supply (onidc's pricing shape).
+    pairs = {s.name for p, s in eligible_pairs() if p.cluster == "porto_h6i"}
+    assert pairs == {"cpu", "gpu", "persistent-beta3", "nodeport"}
 
 
 def test_hetzner_is_not_asked_about_ip_lease():
@@ -101,10 +109,11 @@ def test_onidc_pin_excludes_porto_by_city():
     assert not ONIDC.attributes.items() <= porto_on_chain.items()
 
 
-def test_porto_is_not_probed_until_audited():
-    # Console orders carry signedBy the audit authority and porto declines all of
-    # them ("attribute signature requirements not met"), so probing it records
-    # only "untestable" and the autobidder's bidprobe-untestable rule would page.
+def test_porto_is_not_probed():
+    # Originally because porto was unaudited and declined every Console order.
+    # It is audited since 2026-12; what keeps it out now is that its on-chain
+    # attributes equal porto_h6i's pin, which the uniqueness test above forbids
+    # among probed providers. Adding it needs a distinguishing pin first.
     assert "porto" not in {p.cluster for p in PROVIDERS}
 
 
@@ -145,7 +154,7 @@ def _chain_verdict(value):
     would each have to be updated — and each was already at the line-length
     limit.
     """
-    return lambda dseq, owner=None: value
+    return lambda dseq, owner=None, provider=None: value
 
 
 class FakeClient:
@@ -617,7 +626,7 @@ class TestCrossCheckCarriesTheOwner:
     def _recording(monkeypatch, verdict):
         calls: list[tuple[str, Any]] = []
 
-        def fake(dseq, owner=None):
+        def fake(dseq, owner=None, provider=None):
             calls.append((dseq, owner))
             return verdict
 
@@ -827,3 +836,44 @@ def test_skip_reaches_the_metric_contract():
     assert f"{M_SKIPPED}{{" in text
     line = [ln for ln in text.splitlines() if ln.startswith(M_SKIPPED + "{")][0]
     assert line.rstrip().endswith(" 1"), f"skipped must be 1 for a skip, got: {line}"
+
+
+class TestChainCrossCheckIsPerProvider:
+    """A NO-BID's chain cross-check must ask about THIS provider's bid only.
+
+    onidc and oni_h6i carry identical attributes, as do porto and porto_h6i, so
+    an order pinned for one is open to the other. The cross-check used to count
+    any bidder: with onidc silent and oni_h6i bidding, the chain "had bids", the
+    run scored INDEX_LAG (a skip) and a real onidc outage could not page.
+    """
+
+    def test_the_cross_check_names_the_target_provider(self, monkeypatch):
+        seen: list[Any] = []
+
+        def fake(dseq, owner=None, provider=None):
+            seen.append(provider)
+            return False
+
+        monkeypatch.setattr("just_akash.smoke_providers._chain_bids_exist", fake)
+        target = ProviderTarget(
+            "hetzner_hel", HETZNER.wallet, frozenset({"cpu"}), HETZNER.attributes
+        )
+        recs = run_probe(FakeClient([[], []]), providers=[target], sleep=lambda _s: None, wait_s=0)
+        assert seen and set(seen) == {HETZNER.wallet}, (
+            "the chain cross-check went out without the target wallet, so another "
+            "of our providers' bids can mask this one's NO-BID as index lag"
+        )
+        assert recs[0].outcome == OUTCOME_NO_BID
+
+    def test_another_providers_bid_does_not_mask_a_no_bid(self, monkeypatch):
+        # The chain holds a bid, but from a different provider: per-provider it is
+        # "no bid from us", which must stay a NO-BID, not become INDEX_LAG.
+        def fake(dseq, owner=None, provider=None):
+            return provider != HETZNER.wallet
+
+        monkeypatch.setattr("just_akash.smoke_providers._chain_bids_exist", fake)
+        target = ProviderTarget(
+            "hetzner_hel", HETZNER.wallet, frozenset({"cpu"}), HETZNER.attributes
+        )
+        recs = run_probe(FakeClient([[], []]), providers=[target], sleep=lambda _s: None, wait_s=0)
+        assert recs[0].outcome == OUTCOME_NO_BID

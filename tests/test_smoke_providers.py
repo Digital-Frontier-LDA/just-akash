@@ -2547,7 +2547,7 @@ class TestChainCrossCheckUsesTheOwnerFilter:
     for a dseq that demonstrably had a bid; state=closed/lost time out.)
     """
 
-    def _capture(self, monkeypatch, owner):
+    def _capture(self, monkeypatch, owner, provider=None):
         seen = []
 
         class _Resp:
@@ -2568,8 +2568,19 @@ class TestChainCrossCheckUsesTheOwnerFilter:
         self.requests: list = []
         monkeypatch.setattr(sp.urllib.request, "urlopen", fake_urlopen)
         monkeypatch.setattr(sp.json, "load", lambda fh: {"bids": []})
-        sp._chain_bids_exist("12345", owner)
+        sp._chain_bids_exist("12345", owner, provider=provider)
         return seen
+
+    def test_provider_is_sent_when_known(self, monkeypatch):
+        """The bid probe asks about ONE provider; another provider's bid on
+        the same pinned order is not evidence about it."""
+        urls = self._capture(monkeypatch, "akash1owner", provider="akash1prov")
+        assert urls and all("filters.provider=akash1prov" in u for u in urls)
+
+    def test_provider_filter_is_absent_when_not_given(self, monkeypatch):
+        """The smoke's caller asks about any bid; it must keep doing so."""
+        urls = self._capture(monkeypatch, "akash1owner")
+        assert urls and all("filters.provider" not in u for u in urls)
 
     def test_requests_carry_an_explicit_user_agent(self, monkeypatch):
         """Cloudflare in front of both default LCDs 403s urllib's default

@@ -976,8 +976,16 @@ def _record_no_bid_evidence(provider: str, out: str, dseq: str = "") -> None:
         )
 
 
-def _chain_bids_exist(dseq: str, owner: str | None = None) -> bool | None:
+def _chain_bids_exist(
+    dseq: str, owner: str | None = None, provider: str | None = None
+) -> bool | None:
     """Do any bids exist ON-CHAIN for this dseq? (2026-07-23 audit.)
+
+    With ``provider``, only THAT provider's bids count. The bid probe needs this:
+    its question is "did OUR provider bid", and two of our providers can be
+    eligible for the same pinned order (onidc and oni_h6i carry identical
+    attributes, as do porto and porto_h6i). Counting any bidder let one
+    provider's bid turn the other's real NO-BID into an "index lag" skip.
 
     The smoke's NO-BID verdict — and the critical page behind it — used to rest
     entirely on the Console bid index, a single endpoint whose HTTP-200 empty
@@ -1023,6 +1031,10 @@ def _chain_bids_exist(dseq: str, owner: str | None = None) -> bool | None:
         params = {"filters.dseq": dseq, "pagination.limit": "5"}
         if owner:
             params["filters.owner"] = owner
+        if provider:
+            # Verified 2026-12-14 on both default LCDs: the bidder's address
+            # returns its bid, another address returns none for the same dseq.
+            params["filters.provider"] = provider
         # urlencode, not concatenation: an owner or dseq carrying a reserved
         # character (&, ?, #) would otherwise change the query's meaning — at
         # best dropping the owner filter and silently restoring the timeout
