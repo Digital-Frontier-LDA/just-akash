@@ -61,6 +61,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ._confidential import error_text
 from ._diagnostics import Code, emit
 from ._e2e import (
     GREEN,
@@ -1073,13 +1074,35 @@ def _chain_bids_exist(
     return None
 
 
+RECEIPT_UNKNOWN = "receipt-unknown"
+
+
+def _report_receipt_failure(
+    where: str, receipt_path: Path, operation_id: str, exc: BaseException
+) -> None:
+    """Say why the create receipt could not be read or reconciled (#376).
+
+    Names the receipt file and operation id so the uploaded receipt and the sweep can be
+    matched to this line. The message goes through error_text, which withholds it in
+    confidential mode: the exception can come from chain, Console or destroy paths.
+    """
+    print(
+        f"  {RED}{RECEIPT_UNKNOWN}{RESET}: {where}: {type(exc).__name__}: {error_text(exc)[:300]} "
+        f"(receipt {receipt_path}, operation {operation_id}). Whether a paid deployment "
+        "exists is unknown: the receipt stays for the upload and the sweep.",
+        flush=True,
+    )
+
+
 def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, str]:
     """Deploy the probe pinned to ``provider``. Returns (dseq, note).
 
     dseq is None when the provider did not bid (note == "no-bid") or the deploy
-    failed (note == "deploy-failed"). Backups are disabled so the lease can only
-    land on the target provider. SSH_PUBKEY (set by main) is substituted into the
-    SDL's PLACEHOLDER so sshd trusts our ephemeral key.
+    failed (note == "deploy-failed"). note == "receipt-unknown" when the create
+    receipt exists but could not be read or reconciled: a deployment may exist.
+    Backups are disabled so the lease can only land on the target provider.
+    SSH_PUBKEY (set by main) is substituted into the SDL's PLACEHOLDER so sshd
+    trusts our ephemeral key.
 
     A returned dseq means a lease genuinely exists: deploy exits non-zero on every
     pre-lease failure, and only ever returns 0 after create_lease succeeds. That is
@@ -1124,6 +1147,8 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         r = _run(command, env={**os.environ, **receipt_env}, timeout=420)
         timed_out = False
     except BaseException:
+        if not receipt_path.exists():
+            raise  # deploy writes the receipt before it submits anything: nothing to clean
         try:
             receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
             dseq_ref.update(
@@ -1137,22 +1162,30 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
             elif receipt["state"] == "submitting":
                 # Interrupted: the outcome is unavailable, so the receipt stays pending.
                 reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=None)
-        except Exception:
-            pass
+        except Exception as exc:
+            _report_receipt_failure("interrupted deploy", receipt_path, operation_id, exc)
         raise
     out = (r.stdout or "") + (r.stderr or "")
-    try:
-        receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
-        dseq_ref.update(
-            owner=receipt["expected_owner"],
-            groups=receipt["group_population"],
-            credential=receipt.get("credential_binding"),
-        )
-        dseq_ref["dseq"] = receipt_dseq
-        if receipt_dseq is None:
-            reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
-    except Exception:
-        receipt, receipt_dseq = None, None
+    receipt, receipt_dseq = None, None
+    # deploy writes the receipt ("prepared", then "submitting") before it sends the
+    # create, so no receipt means nothing was submitted: classify the output below.
+    # Checked on its own: a FileNotFoundError from reconciliation or cleanup is not this.
+    if receipt_path.exists():
+        try:
+            receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
+            dseq_ref.update(
+                owner=receipt["expected_owner"],
+                groups=receipt["group_population"],
+                credential=receipt.get("credential_binding"),
+            )
+            dseq_ref["dseq"] = receipt_dseq
+            if receipt_dseq is None:
+                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
+        except Exception as exc:
+            # The receipt exists but could not be read, or reconciliation failed. A paid
+            # deployment may exist, so this is never a market or credential skip (#376).
+            _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
+            return None, RECEIPT_UNKNOWN
     # findall + [-1], never search: on the stale-bid path (issue #19) deploy closes
     # the original order and re-creates a fresh one, printing BOTH dseqs. The LAST
     # is the live lease; the first is already closed. Taking the first would test a
@@ -2118,6 +2151,7 @@ def smoke_provider(
                 # "couldn't test" skips — they never page and never gate.
                 "bid-index-lag": "BID-INDEX-LAG",
                 "no-bid-unverified": "NO-BID-UNVERIFIED",
+                # RECEIPT_UNKNOWN is deliberately absent: an unknown deployment is a FAIL.
             }.get(note, "FAIL")
             colour = RED if results["deploy"] == "FAIL" else YELLOW
             print(f"  {colour}{note}{RESET} — cannot test remaining features")

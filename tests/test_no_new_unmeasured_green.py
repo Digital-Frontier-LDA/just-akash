@@ -1159,26 +1159,6 @@ BASELINE: dict[tuple[str, str, str, str], tuple[int, str]] = {
         "_delete_resolved_provider_smoke_receipts",
         "ee5053bf339b",  # pragma: allowlist secret
     ): (1, "an unreadable receipt is kept on disk for the upload step"),
-    # except Exception : receipt , receipt_dseq = None , None
-    (
-        "R1",
-        "just_akash/smoke_providers.py",
-        "_deploy",
-        "048c23769e34",  # pragma: allowlist secret
-    ): (
-        1,
-        "DEFECT (#376): a failed receipt read or reconciliation is swallowed unlogged",
-    ),
-    # except Exception : pass
-    (
-        "R1",
-        "just_akash/smoke_providers.py",
-        "_deploy",
-        "0a41f9034f28",  # pragma: allowlist secret
-    ): (
-        1,
-        "DEFECT (#376): interrupt-path cleanup errors are swallowed unlogged",
-    ),
     # except Exception : return False
     (
         "R1",
