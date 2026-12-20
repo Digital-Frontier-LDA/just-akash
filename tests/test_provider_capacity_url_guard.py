@@ -110,6 +110,9 @@ class TestNonPublicTargetsAreRefused:
             "http://169.254.169.254/latest/",  # cloud metadata — the prize
             "http://[::1]:8443/status",  # loopback v6
             "http://0.0.0.0/status",  # unspecified
+            "http://100.99.100.246:9091/status",  # RFC6598 CGNAT — Tron on the mesh (issue #255)
+            "http://100.64.0.0/status",  # CGNAT /10 base
+            "http://100.127.255.255/status",  # CGNAT /10 upper edge
         ],
     )
     def test_a_provider_cannot_point_us_at_our_own_network(self, url):
@@ -117,6 +120,49 @@ class TestNonPublicTargetsAreRefused:
 
         with self._pytest.raises(UnsafeProviderURL):
             _require_safe_url(url)
+
+    def test_cgnat_is_refused_but_its_public_neighbour_is_not(self, monkeypatch):
+        """⛔ #255's boundary: 100.64.0.0/10 is is_private=False in the stdlib, so the guard
+        must reject it explicitly — but 100.128.0.0/10 and beyond are genuine public space and
+        must still pass. Stub resolution to each so this measures the /10 edge, not the network."""
+        import ipaddress
+
+        from just_akash import provider_capacity as pc
+
+        def _stub(addr: str, monkeypatch) -> None:
+            monkeypatch.setattr(
+                pc.socket, "getaddrinfo", lambda h, p, *a, **k: [(2, 1, 6, "", (addr, 0))]
+            )
+
+        # inside the /10 -> refused (the trap: stdlib is_private is False here)
+        _stub("100.99.100.246", monkeypatch)
+        assert not ipaddress.ip_address("100.99.100.246").is_private
+        with self._pytest.raises(pc.UnsafeProviderURL):
+            pc._require_safe_url("http://100.99.100.246:9091/status")
+        # the /10's public neighbour -> allowed (a real Akash provider could sit here)
+        _stub("100.128.0.1", monkeypatch)
+        assert pc._require_safe_url("http://100.128.0.1:8443/status") is not None
+
+    def test_cgnat_is_the_one_range_python_thinks_is_public(self):
+        """⛔ The whole point of #255: 100.64.0.0/10 is is_private=False in the stdlib, so the
+        guard must reject it explicitly. Pin the exact boundary so a /10 drift cannot reopen it."""
+        import ipaddress
+
+        from just_akash.provider_capacity import _is_cgnat
+
+        a = ipaddress.ip_address
+        # stdlib says these are NOT private (the trap):
+        assert not a("100.64.0.0").is_private
+        assert not a("100.99.100.246").is_private
+        # our guard flags the /10:
+        assert _is_cgnat(a("100.64.0.0"))
+        assert _is_cgnat(a("100.99.100.246"))
+        assert _is_cgnat(a("100.127.255.255"))
+        # ...and nothing just outside it:
+        assert not _is_cgnat(a("100.128.0.0"))
+        assert not _is_cgnat(a("99.255.255.255"))
+        # v6 is not in the CGNAT v4 range:
+        assert not _is_cgnat(a("::1"))
 
     def test_a_genuinely_public_url_is_still_allowed(self, monkeypatch):
         """The control. A guard that refuses everything would pass every test above
