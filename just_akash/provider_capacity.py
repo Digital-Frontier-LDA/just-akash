@@ -111,7 +111,7 @@ def _is_public_host(host: str) -> bool:
             or addr.is_reserved
             or addr.is_multicast
             or addr.is_unspecified
-            or _is_cgnat(addr)  # RFC 6598 100.64.0.0/10 — is_private=False, but our mesh lives here
+            or _is_cgnat(addr)  # RFC 6598 100.64.0.0/10: is_private=False, but our mesh lives here
         ):
             return False
     return True
