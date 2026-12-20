@@ -57,6 +57,25 @@ class UnsafeProviderURL(ValueError):
     """A provider advertised a URL we will not dereference."""
 
 
+def _is_cgnat(addr: ipaddress._BaseAddress) -> bool:
+    """Whether ``addr`` is RFC 6598 carrier-grade NAT space, 100.64.0.0/10.
+
+    ⛔ Python's ``ipaddress`` reports 100.64.0.0/10 as ``is_private=False`` — it is
+    "shared" space, which no predicate in ``_is_public_host`` consults. Yet that range
+    is exactly where our internal mesh lives (df-net NetBird addresses are 100.99.x.x,
+    including Tron and the akash-node RPC endpoints), so a provider-advertised URL of
+    ``http://100.99.100.246/...`` would pass every other check and reach our own
+    network. Treated as non-public, the same as private space.
+
+    IPv6: the 6to4-embedded CGNAT v4 space is unreachable from here (no 6to4 gateway on
+    the mesh), so only the plain v4 range is rejected; a v6 address with a 100.64.x.x
+    6to4 embed is NOT flagged — noted rather than silently closed.
+    """
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return False
+    return addr in ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_public_host(host: str) -> bool:
     """Whether ``host`` resolves ONLY to public addresses.
 
@@ -92,6 +111,7 @@ def _is_public_host(host: str) -> bool:
             or addr.is_reserved
             or addr.is_multicast
             or addr.is_unspecified
+            or _is_cgnat(addr)  # RFC 6598 100.64.0.0/10: is_private=False, but our mesh lives here
         ):
             return False
     return True
@@ -106,7 +126,7 @@ def _require_safe_url(url: str) -> str:
     if not _is_public_host(parsed.hostname):
         raise UnsafeProviderURL(
             f"refusing non-public host {parsed.hostname!r} — a provider-advertised URL "
-            "must not point at loopback, private, link-local or reserved space"
+            "must not point at loopback, private, CGNAT (100.64/10), link-local or reserved space"
         )
     return url
 
