@@ -192,9 +192,15 @@ def placement_keys(text: str) -> list[str]:
 # back. `_KEY_RE` already admits dots, and so does the on-chain name.
 RUN_SEPARATOR = "."
 _RUN_ID_RE = re.compile(r"^[a-f0-9]{6,32}$")
-# A whole key line, with any trailing comment captured so it can be kept.
+# A key line: the key, and at most three shapes may follow the colon — nothing, a
+# trailing comment, or a value opening with `{`. #349: the `deployment.<service>.<KEY>`
+# reference is one YAML value written two ways — block or `: {profile: …, count: …}` —
+# and Akash reads it the same either way, so the flow form must move with the declaration
+# the rewrite renames. "Any value" is wrong: a plain scalar that merely carries the key
+# name (a `params:` entry) is data the workload reads, and renaming it under the key
+# would change the workload's input, not the placement.
 _SCOPE_LINE_RE = re.compile(
-    r"^(?P<ind>[ \t]+)(?P<key>[A-Za-z0-9._-]+):(?P<rest>[ \t]*(?:#[^\n]*)?)$"
+    r"^(?P<ind>[ \t]+)(?P<key>[A-Za-z0-9._-]+):(?P<rest>[ \t]*(?:#[^\n]*|\{.*)?)$"
 )
 
 

@@ -504,6 +504,56 @@ def test_a_commented_key_line_is_rewritten_and_keeps_its_comment():
     )
 
 
+def test_block_and_flow_style_references_move_together():
+    """#349: the `deployment.<service>.<KEY>` reference is one YAML value written two
+    ways — block or `: {profile: …, count: …}` — and Akash reads it the same either way.
+    A flow-style reference left behind while the declaration moves names a placement
+    group that no longer exists, which Akash rejects (while validate_sdl accepts it)."""
+    block = (
+        "services:\n  web:\n    image: x\n"
+        "profiles:\n  placement:\n    just-akash-runner:\n"
+        "      pricing: {web: {price: {uakt: {minimum: 1, maximum: 1}}}}\n"
+        "deployment:\n  web:\n"
+        "    just-akash-runner:\n"
+        "      profile: web\n      count: 2\n"
+    )
+    flow = block.replace(
+        "    just-akash-runner:\n      profile: web\n      count: 2",
+        "    just-akash-runner: {profile: web, count: 2}   # picks the placement above",
+    )
+    for styled in (block, flow):
+        out, keys = stamp_run(styled, RUN)
+        assert keys == [f"just-akash-runner.{RUN}"]
+        assert out.count(f"just-akash-runner.{RUN}:") == 2
+        assert placement_keys(out) == [f"just-akash-runner.{RUN}"]
+        assert not re.search(rf"(?m)^[ \t]+{re.escape('just-akash-runner')}:", out), (
+            "an unscoped reference survived — it names a placement group that does not exist"
+        )
+
+
+def test_a_scalar_value_named_like_the_key_is_not_renamed():
+    """Review of the first #349 fix: a match on ANY value after the key swept up plain
+    scalars that merely carry the key name — the code before #349 left them alone, and
+    they are data the workload reads (a `params:` entry), not a placement reference.
+    Only the shapes a reference can take may move with the declaration: the bare key
+    line, a trailing comment, or a flow mapping — a value opening with `{`."""
+    sdl = (
+        "services:\n  web:\n    image: x\n    params:\n"
+        "      just-akash-runner: keep\n"
+        "profiles:\n  placement:\n    just-akash-runner:\n"
+        "deployment:\n  web:\n"
+        "    just-akash-runner:\n"
+        "      profile: web\n      count: 2\n"
+    )
+    out, keys = stamp_run(sdl, RUN)
+    assert keys == [f"just-akash-runner.{RUN}"]
+    assert "      just-akash-runner: keep" in out, (
+        "a scalar value sharing the key name was renamed — it is data, not a "
+        "placement reference"
+    )
+    assert out.count(f"just-akash-runner.{RUN}:") == 2, "the real copies must still move"
+
+
 def test_a_placement_group_shared_by_several_services_is_fully_rewritten():
     """Valid SDLs may point more than one service at the same placement group. Missing
     one reference leaves that service selecting a group that no longer exists."""
