@@ -8,10 +8,18 @@
 
 ## Endpoint
 
-The lease-shell WebSocket endpoint is served directly by the **Akash provider daemon**, not the Console API.
+just-akash does not connect to the provider directly. It opens one WebSocket to the **Console provider-proxy**, which relays frames to the provider daemon that serves the lease shell (`just_akash/transport/lease_shell.py`):
 
 ```
-wss://{provider_host}:{provider_port}/lease/{dseq}/{gseq}/{oseq}/shell
+wss://console.akash.network/provider-proxy-mainnet
+```
+
+The default is `TransportConfig.provider_proxy_url` (`https://...`); `_get_proxy_ws_url` swaps `https` for `wss` and refuses any plaintext (`http`/`ws`) endpoint.
+
+The provider's shell URL is not dialled. It is sent to the proxy as the `url` field of each message (see Authentication):
+
+```
+{provider_hostUri}/lease/{dseq}/{gseq}/{oseq}/shell?{query}
 ```
 
 **Path parameters:**
@@ -26,28 +34,37 @@ wss://{provider_host}:{provider_port}/lease/{dseq}/{gseq}/{oseq}/shell
 
 | Param | Type | Description |
 |-------|------|-------------|
-| `cmd` | `string` | Command to execute (non-interactive exec) |
-| `tty` | `bool` | Enable TTY mode for interactive shell |
+| `cmd0`, `cmd1`, ... | `string` | Command to execute (non-interactive exec), one argv part per parameter, split with `shlex` and URL-encoded |
+| `tty` | `1` / `0` | Enable TTY mode for interactive shell. The provider checks for the literal `1`; `true` reads as off |
 | `service` | `string` | Target service name (from SDL) |
-| `stdin` | `bool` | Enable stdin channel |
+| `stdin` | `1` / `0` | Enable stdin channel (`1` / `0`, as for `tty`) |
 | `podIndex` | `int` | Pod replica index (0-based, default 0) |
 
 **Example URL:**
 ```
-wss://provider.us-east.akash.pub:8443/lease/1234567/1/1/shell?service=app&tty=true&stdin=true
+https://provider.us-east.akash.pub:8443/lease/1234567/1/1/shell?podIndex=0&service=app&tty=1&stdin=1
 ```
 
-**HTTP Upgrade:** Standard WebSocket upgrade via `GET` with `Connection: Upgrade` + `Upgrade: websocket` headers.
+**HTTP Upgrade:** Standard WebSocket upgrade to the proxy via `GET` with `Connection: Upgrade` + `Upgrade: websocket` headers.
 
 ---
 
 ## Authentication
 
-Authentication uses a **JWT bearer token** with `shell` permission scope, passed in the HTTP upgrade request header:
+Authentication uses a **JWT** with `shell` permission scope, issued by the Console API (`POST /v1/create-jwt-token` with the API key). There is no `Authorization` header. The JWT travels inside the JSON envelope of **every** message sent to the proxy (the first one and each stdin or resize frame), together with the provider's shell URL and address:
 
+```json
+{
+  "type": "websocket",
+  "url": "<provider shell URL>",
+  "providerAddress": "<akash1... provider address>",
+  "auth": {"type": "jwt", "token": "<JWT>"},
+  "isBase64": true,
+  "data": "<base64 frame bytes, when sending stdin or resize>"
+}
 ```
-Authorization: Bearer <JWT_TOKEN>
-```
+
+The proxy rejects a message without `url` and `providerAddress`. Its replies are JSON envelopes whose `message` carries the provider frame (base64 or a byte list).
 
 **JWT claims include:**
 - `scope`: must include `"shell"` permission
@@ -56,7 +73,7 @@ Authorization: Bearer <JWT_TOKEN>
 
 **Critical:** JWT tokens expire. Long-running sessions MUST implement token refresh before expiry — see `PITFALLS.md` for implementation pattern.
 
-**Provider address discovery:** The provider host/port is retrieved from the Console API deployment status (`leases[].provider`), then used to construct the WebSocket URL.
+**Provider address discovery:** The provider address and `hostUri` come from the Console API deployment status (`leases[].provider`) and are used to build the shell URL and the `providerAddress` field of the envelope.
 
 ---
 
@@ -119,15 +136,17 @@ frame = bytes([105]) + struct.pack('>HH', rows, cols)  # big-endian uint16 pairs
 
 ## Connection Lifecycle
 
-### Non-interactive exec (`cmd` query param)
+The diagrams show the provider frames. Every arrow goes through the Console provider-proxy, wrapped in the JSON envelope above.
+
+### Non-interactive exec (`cmd0`, `cmd1`, ... query params)
 
 ```
-Client                          Provider
+Client                          Provider (via proxy)
   |                                 |
-  |-- WebSocket UPGRADE ----------->|
-  |   ?cmd=echo+hello&service=app   |
-  |   Authorization: Bearer <jwt>   |
-  |<-- 101 Switching Protocols -----|
+  |-- WebSocket UPGRADE (proxy) --->|
+  |-- envelope: url=...shell?       |
+  |   service=app&cmd0=echo&cmd1=hello
+  |   auth.token=<jwt>              |
   |                                 |
   |<-- [100] stdout: "hello\n" -----|
   |<-- [102] result: exit_code=0 ---|
@@ -135,15 +154,15 @@ Client                          Provider
   |-- WebSocket CLOSE ACK --------->|
 ```
 
-### Interactive shell (`tty=true`, `stdin=true`)
+### Interactive shell (`tty=1`, `stdin=1`)
 
 ```
-Client                          Provider
+Client                          Provider (via proxy)
   |                                 |
-  |-- WebSocket UPGRADE ----------->|
-  |   ?service=app&tty=true&stdin=true
-  |   Authorization: Bearer <jwt>   |
-  |<-- 101 Switching Protocols -----|
+  |-- WebSocket UPGRADE (proxy) --->|
+  |-- envelope: url=...shell?       |
+  |   service=app&tty=1&stdin=1     |
+  |   auth.token=<jwt>              |
   |                                 |
   |-- [104] stdin: "ls\n" --------->|
   |<-- [100] stdout: "bin etc\n" ---|
@@ -180,24 +199,23 @@ deployment = client.get_deployment(dseq)
 provider_url = deployment["leases"][0]["provider"]["hostUri"]
 # e.g. "https://provider.us-east.akash.pub:8443"
 
-# 3. Construct WebSocket URL
-ws_url = provider_url.replace("https://", "wss://") \
-                     .replace("http://", "ws://")
-ws_url += f"/lease/{dseq}/{gseq}/{oseq}/shell"
+# 3. Build the shell URL that goes in the envelope's "url" field
+#    (not dialled: the socket goes to the Console provider-proxy)
+shell_url = f"{provider_url}/lease/{dseq}/{gseq}/{oseq}/shell?{query}"
 ```
 
 ---
 
 ## TLS / mTLS
 
-The provider endpoint uses **TLS**. For Console-proxied access, standard CA-signed certs are used. For direct provider access, providers may use self-signed certificates — clients must allow insecure TLS or load the provider's CA cert.
+The connection to the Console provider-proxy uses **TLS with full certificate and hostname verification**. This is the only supported way to connect:
 
 ```python
 import ssl
-ssl_ctx = ssl.create_default_context()
-ssl_ctx.check_hostname = False   # providers use self-signed certs
-ssl_ctx.verify_mode = ssl.CERT_NONE  # TODO: load provider CA in production
+ssl_ctx = ssl.create_default_context()  # verifies the certificate and the hostname
 ```
+
+Never turn verification off (`check_hostname = False`, `ssl.CERT_NONE`): the messages carry the JWT and, for secret injection, command data. A plaintext (`http`/`ws`) proxy endpoint is refused, not downgraded. An earlier design that connected to providers directly with verification off was abandoned.
 
 ---
 
@@ -208,14 +226,18 @@ ssl_ctx.verify_mode = ssl.CERT_NONE  # TODO: load provider CA in production
 Use `websockets>=16.0` (async-first, RFC 6455 compliant):
 
 ```python
+import json
 import websockets
 
-async def connect_shell(url: str, jwt: str) -> None:
-    headers = {"Authorization": f"Bearer {jwt}"}
-    async with websockets.connect(url, additional_headers=headers, ssl=ssl_ctx) as ws:
-        # dispatch frames by type code
-        async for frame in ws:
-            if isinstance(frame, bytes):
+async def connect_shell(proxy_url: str, shell_url: str, provider: str, jwt: str) -> None:
+    envelope = {"type": "websocket", "url": shell_url, "providerAddress": provider,
+                "auth": {"type": "jwt", "token": jwt}, "isBase64": True}
+    async with websockets.connect(proxy_url, ssl=ssl_ctx) as ws:  # verified TLS
+        await ws.send(json.dumps(envelope))
+        # each reply is a JSON envelope; its "message" holds the provider frame
+        async for reply in ws:
+            frame = provider_frame(reply)  # base64 "data" (or a byte list) -> bytes
+            if frame:
                 handle_binary_frame(frame)
 ```
 
@@ -245,9 +267,8 @@ The following details are inferred from source patterns and require validation a
 | Field | Assumed | Must validate |
 |-------|---------|---------------|
 | `LeaseShellCodeResult` payload encoding | 4-byte LE int32 exit code | May be JSON or protobuf |
-| JWT token endpoint (how to get `Bearer` token) | Console API `/v1/auth` or JWT issue endpoint | Confirm exact endpoint |
+| JWT token endpoint | Console API `POST /v1/create-jwt-token` (used by `AkashConsoleAPI.create_jwt`) | Confirmed in code |
 | `podIndex` default behaviour | Defaults to first available pod | Confirm with multi-replica deployment |
-| Provider TLS cert validity | Self-signed; skip verify in Phase 7 | Add CA cert support in Phase 8+ |
 | `gseq` / `oseq` values | Always `1/1` for single-group deployments | Confirm with multi-group SDL |
 
 ---
