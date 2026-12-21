@@ -1087,9 +1087,14 @@ _NO_AUTH_RE = re.compile(r"\(401\)|\(403\)|UnauthorizedError|Invalid API key|[Uu
 # and cli.py prints "Failed to create deployment: <error>", where the error starts with
 # api.py's "API Error (<status>): ". Only that leading status counts: a 401 quoted inside a
 # 500's message, or one logged by the orphan lookup after an upstream timeout ("Create
-# deployment FAILED — UPSTREAM TIMEOUT"), is not the create's refusal.
+# deployment FAILED — UPSTREAM TIMEOUT"), is not the create's refusal. So the prefix must
+# START its line, after at most _log's "[<ts>] " or cli.py's "Error: ": a 500 whose message
+# quotes a whole "Failed to create deployment: API Error (401)" never reads as a 401
+# (Sentinel al0mso).
 _CREATE_STATUS_RE = re.compile(
-    r"(?:Create deployment FAILED|Failed to create deployment): API Error \((\d{3})\)"
+    r"^(?:\[[^\]\n]*\] )?(?:Error: )?"
+    r"(?:Create deployment FAILED|Failed to create deployment): API Error \((\d{3})\)",
+    re.MULTILINE,
 )
 
 
