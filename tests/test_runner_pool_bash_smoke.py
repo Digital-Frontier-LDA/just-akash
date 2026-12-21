@@ -16,7 +16,9 @@ shape; two real defects got past all of them:
    attempt 1 (12 CI tests failed).
 
 The layers here fail closed. Layer 1 pipes every rendered block through
-`bash -n`. Layer 2 pins the witness shape: inside a function (where a
+`bash -n` and also rejects bash's "here-document ... delimited by
+end-of-file" warning, which is all a top-level heredoc with an indented
+terminator produces. Layer 2 pins the witness shape: inside a function (where a
 mismatched terminator swallows the closing brace), only the column-0
 terminator parses. Layer 3 runs the extracted `diag_last_code` and each
 bare `VAR=$(diag_last_code ...)` site against a failing stub `uv`, and
@@ -101,9 +103,16 @@ def bash_n(bash: str, script: str, tmp_path: Path, name: str) -> subprocess.Comp
     )
 
 
+# bash's warning when a heredoc runs to end-of-file without its terminator.
+# At top level it is ONLY a warning (exit 0): the rest of the block silently
+# became heredoc text (CodeRabbit on #557).
+HEREDOC_AT_EOF = re.compile(r"here-document at line \d+ delimited by end-of-file")
+
+
 def layer1_rejects(proc: subprocess.CompletedProcess[str]) -> bool:
-    """Whether a `bash -n` result fails Layer 1."""
-    return proc.returncode != 0
+    """Whether a `bash -n` result fails Layer 1: a parse error, or a heredoc
+    that ran to end-of-file, which bash reports only as a warning."""
+    return proc.returncode != 0 or bool(HEREDOC_AT_EOF.search(proc.stderr))
 
 
 def run_probe(bash: str, tmp_path: Path, script: str) -> subprocess.CompletedProcess[str]:
