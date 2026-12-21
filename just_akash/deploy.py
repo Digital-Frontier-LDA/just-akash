@@ -252,11 +252,7 @@ def report_create_refused(operation_id: str | None, error: BaseException) -> Non
     nothing about whether the create was refused, so it prints nothing and its caller
     fails rather than skips.
     """
-    if (
-        operation_id
-        and isinstance(error, AkashAPIError)
-        and not error.is_upstream_timeout()
-    ):
+    if operation_id and isinstance(error, AkashAPIError) and not error.is_upstream_timeout():
         print(create_refused_line(operation_id, error.status), flush=True)
 
 

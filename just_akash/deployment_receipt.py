@@ -159,9 +159,8 @@ def create_refusal_status(output: str | None, operation_id: str) -> int | None:
     two lines that disagree are no refusal at all (fail closed)."""
     if not isinstance(output, str) or not operation_id:
         return None
-    pattern = re.compile(
-        rf"{re.escape(CREATE_REFUSED_PREFIX)} operation={re.escape(operation_id)} status=([0-9]{{3}})"
-    )
+    prefix = f"{re.escape(CREATE_REFUSED_PREFIX)} operation={re.escape(operation_id)}"
+    pattern = re.compile(prefix + r" status=([0-9]{3})")
     statuses = {
         int(match.group(1))
         for line in output.splitlines()
