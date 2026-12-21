@@ -7,9 +7,10 @@ Rows 2 and 4 are pinned word for word, so a reworded claim fails here, and so do
 deliberate edit until this file is updated with it. Of the code, only what row 2 states
 about `_check_exec` is checked: one exec, outside any loop, with frame tracing on (row 4),
 and that the waits it names as examples exist. Their exact behaviour is not this test's.
-Only the direct shape of _check_exec is checked: one _run call site outside any loop, and
-JUST_AKASH_TRACE_FRAMES set to "1" in its env literal. Indirection (a helper called from a
-retry loop) or an env override is not covered.
+Only the direct shape of _check_exec is checked: one _run call site outside any loop,
+and "JUST_AKASH_TRACE_FRAMES": "1" in some dict literal inside _check_exec (not
+necessarily the env passed to _run). Indirection (a helper called from a retry loop) or
+an env override is not covered.
 """
 
 from __future__ import annotations
