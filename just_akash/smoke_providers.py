@@ -77,11 +77,12 @@ from ._e2e import (
 )
 from ._states import TERMINAL_DEPLOYMENT_STATES
 from .api import AkashConsoleAPI, _extract_dseq
-from .deployment_receipt import decode_receipt
+from .deployment_receipt import create_refusal_status, decode_receipt
 from .paid_create import (
     OUTCOME_KEY as RECEIPT_OUTCOME_KEY,
 )
 from .paid_create import (
+    SETTLE_NONE_ACTIVE,
     SETTLE_NOT_SUBMITTED,
     SETTLED,
     delete_receipt,
@@ -1083,21 +1084,6 @@ RECEIPT_UNKNOWN = "receipt-unknown"
 # The create's own refusals: nothing reaches the chain (see _deploy's no-credit / no-auth).
 _NO_CREDIT_RE = re.compile(r"\(402\)|PaymentRequired|[Ii]nsufficient balance")
 _NO_AUTH_RE = re.compile(r"\(401\)|\(403\)|UnauthorizedError|Invalid API key|[Uu]nauthorized")
-# The create request's OWN HTTP status: deploy.py logs "Create deployment FAILED: <error>"
-# and cli.py prints "Failed to create deployment: <error>", where the error starts with
-# api.py's "API Error (<status>): ". Only that leading status counts: a 401 quoted inside a
-# 500's message, or one logged by the orphan lookup after an upstream timeout ("Create
-# deployment FAILED — UPSTREAM TIMEOUT"), is not the create's refusal. So the prefix must
-# START its line, after at most _log's "[<ts>] " or cli.py's "Error: ": a 500 whose message
-# quotes a whole "Failed to create deployment: API Error (401)" never reads as a 401
-# (Sentinel al0mso). re.MULTILINE is needed: those lines follow others (DSEQ, bid logs) in
-# the output. A newline inside an upstream message can still start a line with the
-# prefix, so _deploy also treats statuses that disagree as unknown (Sentinel kbimvw).
-_CREATE_STATUS_RE = re.compile(
-    r"^(?:\[[^\]\n]*\] )?(?:Error: )?"
-    r"(?:Create deployment FAILED|Failed to create deployment): API Error \((\d{3})\)",
-    re.MULTILINE,
-)
 
 
 def _report_receipt_unresolved(state: str, receipt_path: Path, operation_id: str) -> None:
@@ -1251,21 +1237,21 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     # reachable at all: without it the DSEQ match short-circuits every one of them.
     if receipt_dseq and r.returncode == 0 and not timed_out:
         return receipt_dseq, "ok"
-    # #376 review: once the create was SUBMITTED, only the create's own refusal status may
-    # make a credit or credential skip. With a response DSEQ the create was not refused at
-    # all, so a 401 or 402 logged later (a failed lease, its first cleanup) is never a skip:
-    # it reaches deploy-failed. With no receipt, or one never marked submitting, nothing was
-    # sent and the whole output still counts.
+    # #376 review and Sentinel cbht79: once the create was SUBMITTED, a credit or credential
+    # skip is read only from deploy's own refusal line for THIS operation (an AkashAPIError
+    # from the Console, not an upstream timeout), never from error text: the Console's
+    # message is passed verbatim, and three rounds showed any text rule can be quoted
+    # around. And only when the census found nothing of ours active since the run started
+    # (SETTLE_NONE_ACTIVE): with a response DSEQ, or a deployment closed by reconciliation
+    # (SETTLE_CLEANED), something reached the chain, so the create was not refused. Every
+    # other failure after submit is deploy-failed. With no receipt, or one never marked
+    # submitting, nothing was sent and the whole output still counts.
     refusal = out
     if receipt is not None and dseq_ref.get(RECEIPT_OUTCOME_KEY) != SETTLE_NOT_SUBMITTED:
-        statuses = () if receipt_dseq else _CREATE_STATUS_RE.findall(out)
-        # Fail closed (Sentinel kbimvw): deploy.py's log line and cli.py's Error line carry
-        # the SAME status for one refused create. A second, different status means some of
-        # them are upstream text (the Console's message is passed verbatim and can hold a
-        # newline), so which one is the create's own is unknown: never a skip.
-        if len(set(statuses)) > 1:
-            statuses = ()
-        refusal = " ".join(f"({status})" for status in statuses)
+        status = None
+        if not receipt_dseq and dseq_ref.get(RECEIPT_OUTCOME_KEY) == SETTLE_NONE_ACTIVE:
+            status = create_refusal_status(out, operation_id)
+        refusal = f"({status})" if status is not None else ""
     # Insufficient Console credit is account-wide, not a provider fault: the
     # deployment create returns HTTP 402 and NOTHING is created on-chain. Surface
     # it as its own note so the run skips cleanly instead of scoring the provider

@@ -56,6 +56,7 @@ from .api import (
 from .charter import Charter
 from .deployment_receipt import (
     CREATE_CONFLICT_MARKER,
+    create_refused_line,
     credential_binding_for,
     mark_create_response_received,
     mark_create_unresolved,
@@ -241,6 +242,22 @@ def _close_proven_orphan(client, dseq: str, key: str) -> bool:
 # (just-akash#267): a wider mutex would serialise the fleet's CI and still leave
 # a cross-ACCOUNT close reachable.
 STALE_RETRY_MIN_AGE_SECONDS = 15 * 60
+
+
+def report_create_refused(operation_id: str | None, error: BaseException) -> None:
+    """Say, bound to this operation, that the Console refused the create (Sentinel cbht79).
+
+    Only an AkashAPIError that is not an upstream timeout is the Console's own answer to
+    this request; a connection error, an unreadable response or a proxy timeout says
+    nothing about whether the create was refused, so it prints nothing and its caller
+    fails rather than skips.
+    """
+    if (
+        operation_id
+        and isinstance(error, AkashAPIError)
+        and not error.is_upstream_timeout()
+    ):
+        print(create_refused_line(operation_id, error.status), flush=True)
 
 
 def report_outcome_complete(operation_id: str | None, exit_code: int) -> None:
@@ -1718,6 +1735,7 @@ def deploy(
                     )
             else:
                 _log(logging.ERROR, f"Create deployment FAILED: {error_text(e)}")
+                report_create_refused(receipt_operation_id, e)
                 emit(
                     Code.DEPLOY_CREATE_FAILED,
                     "error",
