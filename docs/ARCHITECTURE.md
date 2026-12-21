@@ -121,8 +121,12 @@ ride it as base64 (issue #39 — see SECURITY.md).
 | 105 | resize | client→server | big-endian `>HH` rows, cols |
 
 `rc=0` is **not** a trustworthy success signal — see
-`docs/exec-reliability-investigation.md`. A malformed 102 and a clean close with no
-102 both now raise rather than return 0.
+`docs/exec-reliability-investigation.md`. A clean close with no 102 now raises
+rather than return 0. A malformed 102 raises too, with one temporary exception
+(issue #85): a result payload that is a JSON object with a null `exit_code` or no
+`exit_code` key still returns 0 — it logs a warning and can emit an
+`EXEC_EXIT_CODE_UNKNOWN` diagnostic, and the survey (`analyze-telemetry
+--shim-survey`) counts the probe records.
 
 ## The smoke + telemetry loop (`smoke_providers.py`, `analyze_telemetry.py`)
 
