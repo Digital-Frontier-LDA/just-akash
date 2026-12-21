@@ -101,6 +101,11 @@ def bash_n(bash: str, script: str, tmp_path: Path, name: str) -> subprocess.Comp
     )
 
 
+def layer1_rejects(proc: subprocess.CompletedProcess[str]) -> bool:
+    """Whether a `bash -n` result fails Layer 1."""
+    return proc.returncode != 0
+
+
 def run_probe(bash: str, tmp_path: Path, script: str) -> subprocess.CompletedProcess[str]:
     """Run the probe the way GitHub runs a `run:` block: `bash -e`, a cwd with
     no `pyproject.toml` (the harness's `cwd=tmp_path`), and a PATH headed by
@@ -181,7 +186,26 @@ def test_every_rendered_run_block_passes_bash_n(tmp_path: Path) -> None:
     bash = modern_bash()
     for i, (label, script) in enumerate(run_blocks(), start=1):
         proc = bash_n(bash, script, tmp_path, f"block-{i:02d}.sh")
-        assert proc.returncode == 0, f"step {label!r} does not parse: {proc.stderr}"
+        assert not layer1_rejects(proc), f"step {label!r} does not parse: {proc.stderr}"
+
+
+def test_an_indented_top_level_heredoc_terminator_fails_layer_1(tmp_path: Path) -> None:
+    """Layer 1, mutation (CodeRabbit on #557): the render step's `SDL` heredoc
+    is at TOP level, where an indented terminator makes bash only WARN that the
+    here-document hit end-of-file, and `bash -n` still exits 0 because the
+    rest of the block silently became heredoc text. The live block must be
+    rejected in that shape, so Layer 1 treats the warning as a failure."""
+    bash = modern_bash()
+    blocks = dict(run_blocks())
+    render = blocks["pool/render"]
+    lines = render.splitlines()
+    assert lines.count("SDL") == 1, "expected exactly one column-0 SDL terminator in pool/render"
+    mutant = "\n".join("  SDL" if line == "SDL" else line for line in lines) + "\n"
+    clean = bash_n(bash, render, tmp_path, "render.sh")
+    assert not layer1_rejects(clean), f"the live render block fails Layer 1: {clean.stderr}"
+    proc = bash_n(bash, mutant, tmp_path, "render-mutant.sh")
+    assert proc.returncode == 0, "bash -n now rejects this shape outright; revisit the docstring"
+    assert layer1_rejects(proc), f"an indented SDL terminator passed Layer 1: {proc.stderr!r}"
 
 
 def test_a_body_column_heredoc_terminator_fails_bash_n(tmp_path: Path) -> None:
