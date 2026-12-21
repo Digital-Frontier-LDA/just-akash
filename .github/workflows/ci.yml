@@ -502,7 +502,8 @@ jobs:
     timeout-minutes: 45
     # `changes` decides docs-only; `!cancelled()` keeps this job running if that check failed.
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) }}
+    # Skips only on a docs_only=true from a changes job that SUCCEEDED; a failed check runs E2E.
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -571,7 +572,7 @@ jobs:
     # other job's live deployment — surfacing as "manifest version validation
     # failed" (422) and "lease not active". Serializing keeps each job isolated.
     needs: [changes, e2e-shell]
-    if: ${{ always() && needs.changes.outputs.docs_only != 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) }}
+    if: ${{ always() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

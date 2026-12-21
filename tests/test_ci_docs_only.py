@@ -193,15 +193,26 @@ def _needs(job: dict) -> list[str]:
     return [needs] if isinstance(needs, str) else list(needs)
 
 
+# The full conditions, pinned: an extra or changed conjunct must fail here, not quietly
+# disable both paid jobs (Sentinel Codex read of 5c75a2af, D-20261221-051).
+_SAME_REPO = (
+    "github.event_name == 'push' || (github.event_name == 'pull_request' && "
+    "github.event.pull_request.head.repo.full_name == github.repository && "
+    "github.event.pull_request.user.login != 'dependabot[bot]')"
+)
+_SKIP = "(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true')"
+WANT_IF = {
+    "e2e-shell": f"${{{{ !cancelled() && !{_SKIP} && ({_SAME_REPO}) }}}}",
+    "e2e-secrets": f"${{{{ always() && !{_SKIP} && ({_SAME_REPO}) }}}}",
+}
+
+
 def test_both_paid_e2e_jobs_skip_only_on_an_explicit_true() -> None:
     jobs = _jobs()
-    for job_id in ("e2e-shell", "e2e-secrets"):
-        job = jobs[job_id]
-        assert "changes" in _needs(job), job_id
-        cond = job["if"]
-        assert "needs.changes.outputs.docs_only != 'true'" in cond, job_id
-        # A failed or skipped docs-only check must not skip the paid jobs by default.
-        assert "!cancelled()" in cond or "always()" in cond, job_id
+    assert _needs(jobs["e2e-shell"]) == ["changes"]
+    assert _needs(jobs["e2e-secrets"]) == ["changes", "e2e-shell"]
+    for job_id, want in WANT_IF.items():
+        assert jobs[job_id]["if"] == want, job_id
 
 
 def test_the_docs_only_check_holds_no_secrets_and_runs_the_script() -> None:
