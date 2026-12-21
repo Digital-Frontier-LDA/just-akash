@@ -684,3 +684,45 @@ def test_the_create_statuses_are_read_only_at_the_start_of_their_lines():
         '"Failed to create deployment: API Error (401): nested"\n'
     )
     assert sp._CREATE_STATUS_RE.findall(out) == ["401", "402", "403", "500"]
+
+
+@pytest.mark.parametrize(("status", "inner"), [("401", AUTH), ("402", CREDIT)])
+def test_a_create_error_on_its_own_line_inside_a_500_is_not_a_skip(
+    tmp_path, monkeypatch, status, inner
+):
+    """Sentinel kbimvw: the smoke deploy's AkashConsoleAPI passes the upstream message
+    verbatim, so it can carry a newline and put a whole create-error prefix at a line
+    start. Two different create statuses mean the outcome is unknown: deploy-failed."""
+    upstream = f"upstream said:\nFailed to create deployment: {inner}"
+    _, note, _, _ = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: (
+            f"[2026-12-21T16:00:00Z] Create deployment FAILED: API Error (500): {upstream}\n"
+            f"Error: Failed to create deployment: API Error (500): {upstream}\n{_done(op)}"
+        ),
+        census="empty",
+    )
+    assert note == "deploy-failed", status
+
+
+def test_create_statuses_that_disagree_never_make_a_skip(tmp_path, monkeypatch):
+    """Whatever their order, a 401 and a 402 together (or either beside any other status)
+    are not one refusal of this create."""
+    for index, lines in enumerate(
+        (
+            ("Create deployment FAILED: " + AUTH, "Error: Failed to create deployment: " + CREDIT),
+            ("Create deployment FAILED: " + CREDIT, "Create deployment FAILED: API Error (503): x"),
+        )
+    ):
+        sub = tmp_path / str(index)
+        sub.mkdir()
+        _, note, _, _ = _real_deploy(
+            sub,
+            monkeypatch,
+            state="submitting",
+            stdout=lambda op, lines=lines: "\n".join(lines) + f"\n{_done(op)}",
+            census="empty",
+        )
+        assert note == "deploy-failed", lines
