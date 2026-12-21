@@ -588,19 +588,6 @@ def _bid_state(b) -> str:
     return b.get("state", nested_state)
 
 
-def _backup_fallback_grace_s() -> int:
-    """Max seconds after order creation to keep waiting for a preferred bid
-    while open BACKUP bids are available (issue #14). Akash bids expire
-    ~5 min after the order opens, so a grace longer than that guarantees the
-    fallback pool is stale by the time phase 3 runs. Override with
-    JUST_AKASH_BACKUP_FALLBACK_S.
-    """
-    try:
-        return int(os.environ.get("JUST_AKASH_BACKUP_FALLBACK_S", "240"))
-    except ValueError:
-        return 240
-
-
 def _redeploy_poll_window() -> tuple[float, float, float]:
     """Fast-poll window for the issue-#19 re-deploy round: (total_wait,
     backup_courtesy, poll_interval) in seconds.
@@ -2737,9 +2724,8 @@ def deploy(
     failed_providers: set[str] = set()
     lease_response = None
     # issue #19: one bounded re-deploy round. By the time a backup-only
-    # market reaches lease creation, the selected bid is already
-    # ~JUST_AKASH_BACKUP_FALLBACK_S old (bids expire ~5 min after the ORDER
-    # opens), so a single Console flap (e.g. the ~35s 'JWT has invalid
+    # market reaches lease creation, the selected bid may already be most
+    # of the way to expiry (bids expire ~5 min after the ORDER opens), so a single Console flap (e.g. the ~35s 'JWT has invalid
     # claims' 400 — issue #18) can age the only bid past expiry. Re-fetching
     # bids on the SAME order then finds nothing open — every bid shares the
     # order's clock. Only a NEW order gets fresh bids, so when the stale-bid

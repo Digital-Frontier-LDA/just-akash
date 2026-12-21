@@ -12,7 +12,7 @@ Self-contained — clone, configure `.env`, and run.
 ## Documentation
 
 - [**ASSESSMENT.md**](ASSESSMENT.md) — deep technical assessment: module health, strengths, findings, recommendations.
-- [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md) — layers, the 3-phase bid-selection state machine, the transport abstraction.
+- [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md) — layers, bid selection (one collection window, then the `akash-lease-core` auction), the transport abstraction.
 - [**docs/MODULE_REFERENCE.md**](docs/MODULE_REFERENCE.md) — per-module purpose, public API, invariants.
 - [**docs/DEVELOPING.md**](docs/DEVELOPING.md) — contributor setup, recipes, adding a command/transport, release flow.
 - [**docs/TESTING.md**](docs/TESTING.md) — unit vs live-e2e vs the local fake-Akash integration suite.
@@ -29,7 +29,7 @@ Self-contained — clone, configure `.env`, and run.
   - `events` — stream Kubernetes events to debug why a deployment won't start.
   - `add-funds` — top up a deployment's escrow in USD (`POST /v1/deposit-deployment`).
   - `auto-topup` — show or toggle automatic escrow top-up (`/v2/deployment-settings`).
-- **Tiered provider selection** — preferred + backup allowlists with a 3-phase bid-selection state machine (`AKASH_PROVIDERS_BACKUP` env var, `--provider` / `--backup-provider` CLI flags). See [Bid Selection](#bid-selection).
+- **Tiered provider selection** — preferred + backup allowlists, a bounded preferred window and a first-eligible fallback window (`AKASH_PROVIDERS_BACKUP` env var, `--provider` / `--backup-provider` CLI flags). See [Bid Selection](#bid-selection).
 - **BME migration** — bid-price denom defaults updated from `uakt` (legacy) to `uact`.
 - **Hardened e2e cleanup** — `robust_destroy()` with retry + audit, SIGINT/SIGTERM-safe handler, no-leak guarantee on multi-deployment runs.
 - **Extensive unit + e2e test suite**; `just_akash/deploy.py` and `just_akash/_e2e.py` at 100% line coverage.
