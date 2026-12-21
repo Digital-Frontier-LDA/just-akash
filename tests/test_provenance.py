@@ -820,3 +820,33 @@ def test_a_key_stamped_by_an_earlier_charter_is_restamped():
     assert keys == ["fleet-serve-qwen.ch-0123456789"]
     assert placement_keys(out) == keys
     assert out.count("fleet-serve-qwen.ch-0123456789:") == 2
+
+
+# CodeRabbit on #555: an explicit YAML key ("? web") for the service is valid YAML, but the
+# line walk does not see it as a service, so the reference under it is not renamed while
+# the declaration is. stamp_run already refuses that before create; stamp_charter must too.
+EXPLICIT_SERVICE_KEY = (
+    "profiles:\n"
+    "  placement:\n"
+    "    {key}:\n"
+    "      pricing: {{}}\n"
+    "deployment:\n"
+    "  ? web\n"
+    "  :\n"
+    "    {key}:\n"
+    "      profile: web\n"
+    "      count: 1\n"
+)
+
+
+def test_a_charter_that_would_leave_a_reference_behind_is_refused():
+    from just_akash.provenance import stamp_charter
+
+    with pytest.raises(ValueError, match="name no declared placement group"):
+        stamp_charter(EXPLICIT_SERVICE_KEY.format(key="fleet-x"), CHARTER)
+
+
+def test_a_run_stamp_that_would_leave_a_reference_behind_is_refused_too():
+    """The control: stamp_run already checks its output this way."""
+    with pytest.raises(ValueError, match="name no declared placement group"):
+        stamp_run(EXPLICIT_SERVICE_KEY.format(key=PLACEMENT_PREFIX + "x"), "r1a2b3c4")
