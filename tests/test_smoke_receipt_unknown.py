@@ -560,3 +560,80 @@ def test_an_unverified_final_close_fails_the_provider_and_keeps_the_receipt(
     assert seen[0]["deploy"] == ("NO-BID" if closed else "FAIL")
     assert receipt.exists() is not closed
     assert ("not verified" in capsys.readouterr().out) is not closed
+
+
+# Third review (12e9e606): a create that returned a DSEQ was not refused. A failed lease and
+# a cleanup 401/402 after it must reach deploy-failed, through the real _deploy and main().
+LEASE_FAIL = (
+    "Lease creation FAILED: API Error (500): upstream said (401) Unauthorized\n"
+    "Cleanup of deployment 1784300000001 also failed: {cleanup}\n"
+    "Error: Failed to create lease: API Error (500): upstream said (401) Unauthorized"
+)
+
+
+@pytest.mark.parametrize("cleanup", [AUTH, CREDIT])
+def test_a_failed_lease_after_a_response_dseq_fails_and_the_run_goes_on(
+    tmp_path, monkeypatch, cleanup
+):
+    from just_akash import paid_create
+    from just_akash.deployment_receipt import (
+        mark_create_response_received,
+        mark_submitting,
+        prepare_receipt,
+    )
+
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    destroy = Mock(return_value=True)  # the final close verifies
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+    providers: list[str] = []
+    receipts: list[Path] = []
+
+    def child(command, env=None, timeout=None):
+        value = dict(zip(command, command[1:], strict=False))
+        path, op = value["--receipt-path"], value["--receipt-operation-id"]
+        providers.append(value["--provider"])
+        receipts.append(Path(path))
+        prepared = prepare_receipt(path, operation_id=op, owner=OWNER, sdl_content=STAMPED_SDL)
+        dseq = "1784300000001"
+        mark_create_response_received(
+            *mark_submitting(*prepared), dseq=dseq, deployment_response={"dseq": dseq}
+        )
+        out = f"DSEQ: {dseq}\n{LEASE_FAIL.format(cleanup=cleanup)}\n{_done(op)}"
+        return subprocess.CompletedProcess(command, 1, out, "")
+
+    monkeypatch.setattr(sp, "_run", child)
+    monkeypatch.setattr(sp, "_record_no_bid_evidence", lambda *a, **k: None)
+    monkeypatch.setattr(sp, "_chain_bids_exist", Mock(side_effect=AssertionError("no chain read")))
+    monkeypatch.setattr(sp, "_provider_room", lambda _p: (True, "ok"))
+    monkeypatch.setattr(sp, "install_signal_cleanup", lambda _ref: None)
+    seen: list[dict] = []
+
+    def provider_records(_provider, _dseq, results, *_a, **_k):
+        seen.append(dict(results))
+        return []
+
+    monkeypatch.setattr(sp, "_provider_records", provider_records)
+    _prepare_main(tmp_path, monkeypatch, ["--provider", "akash1a", "--provider", "akash1b"])
+    assert sp.main() == 1
+    assert providers == ["akash1a", "akash1b"], "a cleanup 402 must not stop the run"
+    assert [row["deploy"] for row in seen] == ["FAIL", "FAIL"]
+    assert destroy.call_count == 2, "the final close still runs"
+    assert not any(path.exists() for path in receipts), "a verified close deletes the receipt"
+
+
+def test_a_401_quoted_inside_a_500_create_error_is_not_no_auth(tmp_path, monkeypatch):
+    """The create's own status is 500; the 401 is only text in its message."""
+    quoted = "API Error (500): upstream said (401) Unauthorized"
+    _, note, _, _ = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: (
+            f"Create deployment FAILED: {quoted}\n"
+            f"Error: Failed to create deployment: {quoted}\n{_done(op)}"
+        ),
+        census="empty",
+    )
+    assert note == "deploy-failed"

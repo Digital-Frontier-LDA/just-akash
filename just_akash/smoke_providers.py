@@ -1083,11 +1083,13 @@ RECEIPT_UNKNOWN = "receipt-unknown"
 # The create's own refusals: nothing reaches the chain (see _deploy's no-credit / no-auth).
 _NO_CREDIT_RE = re.compile(r"\(402\)|PaymentRequired|[Ii]nsufficient balance")
 _NO_AUTH_RE = re.compile(r"\(401\)|\(403\)|UnauthorizedError|Invalid API key|[Uu]nauthorized")
-# The lines deploy prints when the create request ITSELF is refused (deploy.py logs the
-# first, cli.py prints the second). An upstream timeout logs "Create deployment FAILED —
-# UPSTREAM TIMEOUT", which this does not match; its orphan lookup logs a separate line.
-_CREATE_REFUSAL_LINE_RE = re.compile(
-    r"^.*(?:Create deployment FAILED: |Failed to create deployment: ).*$", re.MULTILINE
+# The create request's OWN HTTP status: deploy.py logs "Create deployment FAILED: <error>"
+# and cli.py prints "Failed to create deployment: <error>", where the error starts with
+# api.py's "API Error (<status>): ". Only that leading status counts: a 401 quoted inside a
+# 500's message, or one logged by the orphan lookup after an upstream timeout ("Create
+# deployment FAILED — UPSTREAM TIMEOUT"), is not the create's refusal.
+_CREATE_STATUS_RE = re.compile(
+    r"(?:Create deployment FAILED|Failed to create deployment): API Error \((\d{3})\)"
 )
 
 
@@ -1242,17 +1244,15 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     # reachable at all: without it the DSEQ match short-circuits every one of them.
     if receipt_dseq and r.returncode == 0 and not timed_out:
         return receipt_dseq, "ok"
-    # #376 review: once the create was SUBMITTED, only a refusal of that create may make a
-    # credit or credential skip. A 401 from the orphan lookup after an upstream timeout is
-    # about the lookup, so it must reach deploy-failed, not NO-AUTH. With no receipt, or
-    # one never marked submitting, nothing was sent and the whole output still counts.
+    # #376 review: once the create was SUBMITTED, only the create's own refusal status may
+    # make a credit or credential skip. With a response DSEQ the create was not refused at
+    # all, so a 401 or 402 logged later (a failed lease, its first cleanup) is never a skip:
+    # it reaches deploy-failed. With no receipt, or one never marked submitting, nothing was
+    # sent and the whole output still counts.
     refusal = out
-    if (
-        receipt is not None
-        and receipt_dseq is None
-        and dseq_ref.get(RECEIPT_OUTCOME_KEY) != SETTLE_NOT_SUBMITTED
-    ):
-        refusal = "\n".join(m.group(0) for m in _CREATE_REFUSAL_LINE_RE.finditer(out))
+    if receipt is not None and dseq_ref.get(RECEIPT_OUTCOME_KEY) != SETTLE_NOT_SUBMITTED:
+        statuses = () if receipt_dseq else _CREATE_STATUS_RE.findall(out)
+        refusal = " ".join(f"({status})" for status in statuses)
     # Insufficient Console credit is account-wide, not a provider fault: the
     # deployment create returns HTTP 402 and NOTHING is created on-chain. Surface
     # it as its own note so the run skips cleanly instead of scoring the provider
