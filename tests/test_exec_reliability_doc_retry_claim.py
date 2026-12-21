@@ -18,6 +18,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 _REPO_ROOT = Path(__file__).parents[1]
 _DOC = _REPO_ROOT / "docs" / "exec-reliability-investigation.md"
 _SMOKE = _REPO_ROOT / "just_akash" / "smoke_providers.py"
@@ -69,8 +71,10 @@ def test_row_4_ties_the_marker_to_the_drain() -> None:
     assert _row(4) == ROW_4
 
 
-def test_check_exec_runs_exec_once_outside_any_loop() -> None:
-    func = _functions()["_check_exec"]
+_LOOPS: tuple[type[ast.AST], ...] = (ast.For, ast.While, ast.AsyncFor)
+
+
+def _run_calls_and_loops(func: ast.AST) -> tuple[list[ast.Call], list[ast.AST]]:
     runs = [
         node
         for node in ast.walk(func)
@@ -78,11 +82,36 @@ def test_check_exec_runs_exec_once_outside_any_loop() -> None:
         and isinstance(node.func, ast.Name)
         and node.func.id == "_run"
     ]
+    loops = [node for node in ast.walk(func) if isinstance(node, _LOOPS)]
+    return runs, loops
+
+
+def _inside_a_loop(call: ast.Call, loops: list[ast.AST]) -> bool:
+    return any(call in list(ast.walk(loop)) for loop in loops)
+
+
+def test_check_exec_runs_exec_once_outside_any_loop() -> None:
+    runs, loops = _run_calls_and_loops(_functions()["_check_exec"])
     assert len(runs) == 1
-    loops = [
-        node for node in ast.walk(func) if isinstance(node, (ast.For, ast.While, ast.AsyncFor))
-    ]
-    assert not any(runs[0] in list(ast.walk(loop)) for loop in loops)
+    assert not _inside_a_loop(runs[0], loops)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "r = [_run() for _ in range(3)][-1]",
+        "r = {_run() for _ in range(3)}",
+        "r = list(_run() for _ in range(3))",
+        "r = {i: _run() for i in range(3)}",
+        "for _ in range(3):\n        r = _run()",
+    ],
+)
+def test_a_run_repeated_by_any_loop_form_is_seen(body: str) -> None:
+    """CodeRabbit on #556: a comprehension repeats the call as surely as a for loop."""
+    func = ast.parse(f"def _check_exec():\n    {body}\n").body[0]
+    runs, loops = _run_calls_and_loops(func)
+    assert len(runs) == 1
+    assert _inside_a_loop(runs[0], loops), body
 
 
 def test_check_exec_runs_with_frame_tracing() -> None:
