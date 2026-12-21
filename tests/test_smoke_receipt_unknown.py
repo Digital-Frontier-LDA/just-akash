@@ -193,6 +193,14 @@ NO_BID_LINE = "NO BID FROM 1 allowlisted provider(s)"
 AUTH = "API Error (401): Invalid API key"
 
 
+def _refused(operation_id: str, error: str) -> str:
+    """deploy's own refusal line for this create (Sentinel cbht79): only an AkashAPIError
+    that is not an upstream timeout prints it, bound to the receipt's operation ID."""
+    from just_akash.deployment_receipt import create_refused_line
+
+    return create_refused_line(operation_id, int(error.split("(")[1][:3]))
+
+
 def _done(operation_id: str) -> str:
     from just_akash.deployment_receipt import outcome_complete_line
 
@@ -430,6 +438,7 @@ def test_a_refusal_of_this_create_with_a_settled_census_keeps_its_skip(
         state="submitting",
         stdout=lambda op: (
             f"Create deployment FAILED: {refused}\n"
+            f"{_refused(op, refused)}\n"
             f"Error: Failed to create deployment: {refused}\n{_done(op)}"
         ),
         census="empty",
@@ -671,21 +680,6 @@ def test_a_create_error_prefix_quoted_inside_a_500_is_not_no_credit(tmp_path, mo
     assert note == "deploy-failed"
 
 
-def test_the_create_statuses_are_read_only_at_the_start_of_their_lines():
-    """deploy.py's _log writes "[<ts>] Create deployment FAILED: ..." and cli.py prints
-    "Error: Failed to create deployment: ...". Those leading statuses count; the same
-    prefix anywhere later on a line does not."""
-    out = (
-        "[2026-12-21T16:00:00Z] Create deployment FAILED: API Error (401): Invalid API key\n"
-        "Error: Failed to create deployment: API Error (402): PaymentRequired\n"
-        "Create deployment FAILED: API Error (403): x\n"
-        'note: "Create deployment FAILED: API Error (418): quoted"\n'
-        "[2026-12-21T16:00:00Z] Create deployment FAILED: API Error (500): "
-        '"Failed to create deployment: API Error (401): nested"\n'
-    )
-    assert sp._CREATE_STATUS_RE.findall(out) == ["401", "402", "403", "500"]
-
-
 OTHER_5XX = "API Error (503): x"
 
 
@@ -729,3 +723,104 @@ def test_create_statuses_that_disagree_never_make_a_skip(tmp_path, monkeypatch):
             census="empty",
         )
         assert note == "deploy-failed", lines
+
+
+# Sentinel cbht79: the skip is never read from error text after the create was sent.
+# These four shapes all carried a lone 401/402 in text deploy did not write.
+ECHO_401 = "\nFailed to create deployment: API Error (401): Invalid API key"
+ECHO_402 = "\nFailed to create deployment: API Error (402): Insufficient balance"
+
+
+@pytest.mark.parametrize("echo", [ECHO_401, ECHO_402])
+def test_a_create_that_failed_without_an_api_error_is_never_a_skip(tmp_path, monkeypatch, echo):
+    """A: a URLError create raises a plain RuntimeError (no status), and the orphan
+    report logs upstream bodies verbatim; one carries a create-error line."""
+    _, note, _, _ = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: (
+            "Create deployment FAILED: Connection error\n"
+            f"  suspected orphan lookup: upstream said 500: {echo}\n"
+            f"Error: Failed to create deployment: Connection error\n{_done(op)}"
+        ),
+        census="empty",
+    )
+    assert note == "deploy-failed"
+
+
+@pytest.mark.parametrize("echo", [ECHO_401, ECHO_402])
+def test_a_malformed_dseq_echo_is_never_a_skip(tmp_path, monkeypatch, echo):
+    """B: a 200 with a malformed dseq: deploy's AMBIGUOUS error interpolates it."""
+    _, note, _, _ = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: (
+            f"Error: create response AMBIGUOUS: dseq={echo!r} is not a deployment ID{echo}\n"
+            f"{_done(op)}"
+        ),
+        census="empty",
+    )
+    assert note == "deploy-failed"
+
+
+@pytest.mark.parametrize("refused", [AUTH, CREDIT])
+def test_a_refusal_after_a_deployment_reached_the_chain_is_never_a_skip(
+    tmp_path, monkeypatch, refused
+):
+    """C: SETTLE_CLEANED means one of ours was on chain and was closed: the create was
+    not refused, whatever a 401/402 line or even a refusal line says."""
+    _, note, _, ref = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: (
+            f"Create deployment FAILED: {refused}\n{_refused(op, refused)}\n"
+            f"Error: Failed to create deployment: {refused}\n{_done(op)}"
+        ),
+        census="cleaned",
+    )
+    from just_akash.paid_create import SETTLE_CLEANED
+
+    assert ref.get(sp.RECEIPT_OUTCOME_KEY) == SETTLE_CLEANED
+    assert note == "deploy-failed"
+
+
+@pytest.mark.parametrize("refused", [AUTH, CREDIT])
+def test_create_error_text_alone_no_longer_makes_a_skip(tmp_path, monkeypatch, refused):
+    """The removed parse path: the create's error lines, however consistent, without
+    deploy's own refusal line for this operation are deploy-failed."""
+    _, note, _, _ = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: (
+            f"Create deployment FAILED: {refused}\n"
+            f"Error: Failed to create deployment: {refused}\n{_done(op)}"
+        ),
+        census="empty",
+    )
+    assert note == "deploy-failed"
+
+
+def test_a_refusal_line_for_another_operation_or_inside_text_is_not_ours(tmp_path, monkeypatch):
+    from just_akash.deployment_receipt import create_refused_line
+
+    for index, shape in enumerate(
+        (
+            lambda op: create_refused_line("op-someone-else", 401),
+            lambda op: "upstream said: " + create_refused_line(op, 401),
+            lambda op: create_refused_line(op, 401) + "\n" + create_refused_line(op, 402),
+        )
+    ):
+        sub = tmp_path / str(index)
+        sub.mkdir()
+        _, note, _, _ = _real_deploy(
+            sub,
+            monkeypatch,
+            state="submitting",
+            stdout=lambda op, shape=shape: f"{shape(op)}\n{_done(op)}",
+            census="empty",
+        )
+        assert note == "deploy-failed", index
