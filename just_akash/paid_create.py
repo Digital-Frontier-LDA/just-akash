@@ -101,6 +101,11 @@ def delete_receipt(path: Path) -> None:
         path.parent.rmdir()
 
 
+# Set on a carrier whose receipt must outlive a verified close: settle_receipt left it
+# pending, so the smoke reports it and the upload must still find the file (#376 review).
+RECEIPT_HOLD_KEY = "receipt_held"
+
+
 def verified_cleanup(ref: dict) -> bool:
     dseq = ref.get("dseq")
     owner = ref.get("owner")
@@ -111,7 +116,7 @@ def verified_cleanup(ref: dict) -> bool:
         return False
     ref["dseq"] = None
     path = ref.get("receipt_path")
-    if isinstance(path, Path):
+    if isinstance(path, Path) and not ref.get(RECEIPT_HOLD_KEY):
         delete_receipt(path)
     return True
 
@@ -193,6 +198,10 @@ def settle_receipt(
     ref.pop(OUTCOME_KEY, None)
     outcome, dseq = _settle(path, operation_id, started_at, ref, output)
     ref[OUTCOME_KEY] = outcome
+    if outcome == SETTLE_PENDING:
+        # Sticky: a later verified close (the caller's final cleanup retrying a failed
+        # one) must not delete the receipt this run reported as unsettled.
+        ref[RECEIPT_HOLD_KEY] = True
     return outcome, dseq
 
 
@@ -257,8 +266,10 @@ def _settle(
         return (SETTLE_PENDING if uncertain else SETTLE_NONE_ACTIVE), None
     if len(matches) != 1:
         return SETTLE_PENDING, None
-    # The unique match is closed as before; an uncertain other candidate only means this
-    # cannot be called settled.
+    # The unique match is closed as before; an uncertain other candidate means this cannot
+    # be called settled, so the receipt is held BEFORE the close, which would delete it.
+    if uncertain:
+        ref[RECEIPT_HOLD_KEY] = True
     ref["dseq"] = matches[0]
     if not verified_cleanup(ref) or uncertain:
         return SETTLE_PENDING, None

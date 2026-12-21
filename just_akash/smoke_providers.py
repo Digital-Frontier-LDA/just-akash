@@ -80,8 +80,7 @@ from .api import AkashConsoleAPI, _extract_dseq
 from .deployment_receipt import decode_receipt
 from .paid_create import (
     OUTCOME_KEY as RECEIPT_OUTCOME_KEY,
-)
-from .paid_create import (
+    SETTLE_NOT_SUBMITTED,
     SETTLED,
     delete_receipt,
     receipt_environment,
@@ -1082,6 +1081,12 @@ RECEIPT_UNKNOWN = "receipt-unknown"
 # The create's own refusals: nothing reaches the chain (see _deploy's no-credit / no-auth).
 _NO_CREDIT_RE = re.compile(r"\(402\)|PaymentRequired|[Ii]nsufficient balance")
 _NO_AUTH_RE = re.compile(r"\(401\)|\(403\)|UnauthorizedError|Invalid API key|[Uu]nauthorized")
+# The lines deploy prints when the create request ITSELF is refused (deploy.py logs the
+# first, cli.py prints the second). An upstream timeout logs "Create deployment FAILED —
+# UPSTREAM TIMEOUT", which this does not match; its orphan lookup logs a separate line.
+_CREATE_REFUSAL_LINE_RE = re.compile(
+    r"^.*(?:Create deployment FAILED: |Failed to create deployment: ).*$", re.MULTILINE
+)
 
 
 def _report_receipt_unresolved(state: str, receipt_path: Path, operation_id: str) -> None:
@@ -1235,12 +1240,23 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     # reachable at all: without it the DSEQ match short-circuits every one of them.
     if receipt_dseq and r.returncode == 0 and not timed_out:
         return receipt_dseq, "ok"
+    # #376 review: once the create was SUBMITTED, only a refusal of that create may make a
+    # credit or credential skip. A 401 from the orphan lookup after an upstream timeout is
+    # about the lookup, so it must reach deploy-failed, not NO-AUTH. With no receipt, or
+    # one never marked submitting, nothing was sent and the whole output still counts.
+    refusal = out
+    if (
+        receipt is not None
+        and receipt_dseq is None
+        and dseq_ref.get(RECEIPT_OUTCOME_KEY) != SETTLE_NOT_SUBMITTED
+    ):
+        refusal = "\n".join(m.group(0) for m in _CREATE_REFUSAL_LINE_RE.finditer(out))
     # Insufficient Console credit is account-wide, not a provider fault: the
     # deployment create returns HTTP 402 and NOTHING is created on-chain. Surface
     # it as its own note so the run skips cleanly instead of scoring the provider
     # FAIL. (This is the authoritative credit check — the Console API exposes no
     # balance endpoint, and a 402 probe commits no resources.)
-    if _NO_CREDIT_RE.search(out):
+    if _NO_CREDIT_RE.search(refusal):
         return None, "no-credit"
     # OUR OWN CREDENTIAL BEING DEAD IS NOT A PROVIDER FAULT. A rejected Console API
     # key fails the deploy before any order reaches the chain — same shape as the 402
@@ -1250,7 +1266,7 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     # Observed 2026-08-27: the Console key returned HTTP 401 "Invalid API key" and the
     # daily smoke had been red since 08-22 with deploy FAIL in 260-402ms per provider —
     # far too fast to be a bid wait, which is the tell.
-    if _NO_AUTH_RE.search(out):
+    if _NO_AUTH_RE.search(refusal):
         return None, "no-auth"
     # Case-insensitive, and "bids" as well as "bid": deploy's wording differs by path
     # — "NO BID FROM n allowlisted provider(s)" when an allowlisted provider ignored
@@ -2294,7 +2310,15 @@ def smoke_provider(
         _dseq = dseq_ref["dseq"]
         if _dseq:
             print(f"  cleanup: destroying {_dseq}...")
-            verified_cleanup(dseq_ref)
+            # #376 review: an unverified close is escrow we may still be paying for. It
+            # gates, before telemetry, whatever the provider scored (a NO-BID or even a
+            # PASS); verified_cleanup keeps the receipt when it returns False.
+            if not verified_cleanup(dseq_ref):
+                results["deploy"] = "FAIL"
+                print(
+                    f"  {RED}cleanup: close of {_dseq} not verified{RESET} — deploy FAIL; "
+                    "the receipt stays for the upload and the sweep"
+                )
         # Emit telemetry even on an early return or a propagating error (the
         # finally runs in all cases), so a no-bid / never-ready / crashed provider
         # is still recorded with whatever was measured.
@@ -2475,6 +2499,10 @@ def main() -> int:
     else:
         preferred, backup, _ = resolve_tiers()
         providers = preferred + backup if args.all else preferred
+    # #376 review: first-seen order, each provider once. A repeated --provider or a
+    # preferred/backup overlap under --all ran A twice, and the second row (say NO-CREDIT)
+    # replaced the first (a receipt-unknown FAIL) in rows before gating read it.
+    providers = list(dict.fromkeys(providers))
     if not providers:
         print("No providers to test (set AKASH_PROVIDERS or pass --provider).", file=sys.stderr)
         return 1

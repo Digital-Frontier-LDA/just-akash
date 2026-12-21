@@ -199,33 +199,53 @@ def _done(operation_id: str) -> str:
     return outcome_complete_line(operation_id, 1)
 
 
-def _census(monkeypatch, mode: str) -> Mock:
-    """The chain as settle_receipt sees it. Returns the destroy fake."""
+def _census(monkeypatch, mode: str, closes: list[bool] | None = None) -> Mock:
+    """The chain as settle_receipt sees it. Returns the destroy fake.
+
+    In the "match+..." / "...+match" modes the match is the row at `fresh`; the other
+    row is a recent candidate whose groups read [] ("unknown") or whose ID is malformed.
+    `closes` gives the destroy results in order (a failed close, then a retry).
+    """
     from just_akash import paid_create
 
     fresh = int(time.time() * 1000) + 60_000
+    match = {"id": {"owner": OWNER, "dseq": str(fresh)}}
+    unknown = {"id": {"dseq": str(fresh + 1)}}
+    malformed = {"id": {"dseq": "not-a-dseq"}}
     rows = {
         "unavailable": None,
         "empty": [],
-        "one": [{"id": {"owner": OWNER, "dseq": str(fresh)}}],
+        "one": [match],
         "two": [{"id": {"dseq": str(fresh)}}, {"id": {"dseq": str(fresh + 1)}}],
+        "match+unknown": [match, unknown],
+        "unknown+match": [unknown, match],
+        "match+malformed": [match, malformed],
+        "malformed+match": [malformed, match],
     }["one" if mode in ("cleaned", "failed-cleanup", "uncorroborated") else mode]
     monkeypatch.setattr(paid_create.chain, "list_active_deployments", Mock(return_value=rows))
 
-    def corroborate(_owner, _dseq, population):
-        return [] if mode == "uncorroborated" else population
+    def corroborate(_owner, dseq, population):
+        if mode == "uncorroborated":
+            return []
+        if mode in ("match+unknown", "unknown+match") and dseq != str(fresh):
+            return []
+        return population
 
     monkeypatch.setattr(
         paid_create.chain,
         "corroborated_deployment_group_population",
         Mock(side_effect=corroborate),
     )
-    destroy = Mock(return_value=mode != "failed-cleanup")
+    destroy = (
+        Mock(side_effect=closes) if closes else Mock(return_value=mode != "failed-cleanup")
+    )
     monkeypatch.setattr(paid_create, "robust_destroy", destroy)
     return destroy
 
 
-def _real_deploy(tmp_path, monkeypatch, *, state: str, stdout, census: str = "empty"):
+def _real_deploy(
+    tmp_path, monkeypatch, *, state: str, stdout, census: str = "empty", closes=None
+):
     """Run smoke's _deploy with a fake child that leaves a real receipt in `state`."""
     from just_akash.deployment_receipt import (
         mark_create_unresolved,
@@ -236,7 +256,7 @@ def _real_deploy(tmp_path, monkeypatch, *, state: str, stdout, census: str = "em
     runner_temp = tmp_path / "runner-temp"
     runner_temp.mkdir()
     monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
-    destroy = _census(monkeypatch, census)
+    destroy = _census(monkeypatch, census, closes)
 
     def child(command, env=None, timeout=None):
         value = dict(zip(command, command[1:], strict=False))
@@ -346,17 +366,79 @@ def test_a_settled_census_keeps_the_output_classification(tmp_path, monkeypatch,
         assert not ref["receipt_path"].exists(), "a verified close deletes the receipt"
 
 
-def test_a_402_with_a_settled_census_is_still_a_credit_skip(tmp_path, monkeypatch):
-    """The refusal keeps its note only with evidence about this create: the deploy
-    finished, and the census shows nothing of ours active."""
+@pytest.mark.parametrize(
+    ("census", "closes"),
+    [
+        (census, closes)
+        for census in ("match+unknown", "unknown+match", "match+malformed", "malformed+match")
+        for closes in ([True], [False, True])
+    ],
+)
+def test_one_match_beside_an_unknown_candidate_keeps_the_receipt(
+    tmp_path, monkeypatch, census, closes
+):
+    """Second review, finding 1: one candidate matches and another cannot be placed. The
+    match is closed, but the receipt is pending and must survive that close, and also a
+    failed first close followed by the provider's final cleanup retrying it."""
+    _, note, destroy, ref = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: f"{NO_BID_LINE}\n{_done(op)}",
+        census=census,
+        closes=closes,
+    )
+    assert note == sp.RECEIPT_UNKNOWN
+    assert ref["receipt_path"].exists(), "held before the first close"
+    if ref.get("dseq"):
+        # What smoke_provider's finally does with a carrier that still names a DSEQ.
+        assert sp.verified_cleanup(ref) is True
+    assert destroy.call_count == len(closes)
+    assert not ref.get("dseq")
+    assert ref["receipt_path"].exists(), "a verified retry must not delete a pending receipt"
+
+
+# Second review, finding 4: once the create was submitted, a credit or credential skip
+# needs a refusal of THAT create.
+UPSTREAM = "Create deployment FAILED — UPSTREAM TIMEOUT, not this change: API Error (524)"
+LOOKUP_401 = f"Could not check for an orphaned deployment: {AUTH}"
+
+
+def test_a_handled_timeout_then_a_lookup_401_is_deploy_failed(tmp_path, monkeypatch):
+    """deploy handled the upstream timeout and printed its completion line; the census is
+    readable and empty, so the receipt settles. The 401 came from the orphan lookup, not
+    the create, so it is not NO-AUTH."""
+    _, note, destroy, _ = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: (
+            f"{UPSTREAM}\n{LOOKUP_401}\n"
+            f"Error: Failed to create deployment: API Error (524)\n{_done(op)}"
+        ),
+        census="empty",
+    )
+    assert note == "deploy-failed"
+    destroy.assert_not_called()
+
+
+@pytest.mark.parametrize(("refused", "expected"), [(CREDIT, "no-credit"), (AUTH, "no-auth")])
+def test_a_refusal_of_this_create_with_a_settled_census_keeps_its_skip(
+    tmp_path, monkeypatch, refused, expected
+):
+    """Controls: the create itself was refused, the deploy finished, and the census shows
+    nothing of ours active."""
     _, note, _, _ = _real_deploy(
         tmp_path,
         monkeypatch,
         state="submitting",
-        stdout=lambda op: f"{CREDIT}\n{_done(op)}",
+        stdout=lambda op: (
+            f"Create deployment FAILED: {refused}\n"
+            f"Error: Failed to create deployment: {refused}\n{_done(op)}"
+        ),
         census="empty",
     )
-    assert note == "no-credit"
+    assert note == expected
 
 
 def test_a_receipt_never_marked_submitting_keeps_the_credit_skip(tmp_path, monkeypatch):
@@ -370,20 +452,21 @@ def test_a_receipt_never_marked_submitting_keeps_the_credit_skip(tmp_path, monke
 # Finding 3: a later credit skip must not mask an earlier failure.
 
 
-def _run_main(tmp_path, monkeypatch, rows_by_provider: dict) -> int:
+def _prepare_main(tmp_path, monkeypatch, args: list[str]) -> None:
     keys = tmp_path / "keys"
     keys.mkdir()
-    providers = list(rows_by_provider)
-    argv = ["smoke", "--no-sweep"]
-    for p in providers:
-        argv += ["--provider", p]
-    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(sys, "argv", ["smoke", "--no-sweep", *args])
     monkeypatch.setenv("AKASH_API_KEY", "not-a-real-key")
     monkeypatch.delenv("SMOKE_TELEMETRY_FILE", raising=False)
     monkeypatch.delenv("SMOKE_BENCHMARK_FILE", raising=False)
     monkeypatch.setattr(sp, "_generate_keypair", lambda: str(keys / "id_ed25519"))
     monkeypatch.setattr(sp, "_quarantined_providers", lambda: set())
     monkeypatch.setattr(sp, "sweep_orphan_probes", Mock(side_effect=AssertionError("no sweep")))
+
+
+def _run_main(tmp_path, monkeypatch, rows_by_provider: dict) -> int:
+    providers = list(rows_by_provider)
+    _prepare_main(tmp_path, monkeypatch, [a for p in providers for a in ("--provider", p)])
 
     def row(deploy: str) -> dict:
         out = dict.fromkeys(sp.FEATURES, "-")
@@ -408,3 +491,74 @@ def test_an_earlier_unknown_failure_is_not_masked_by_a_later_credit_skip(tmp_pat
 
 def test_credit_exhaustion_alone_still_exits_clean(tmp_path, monkeypatch):
     assert _run_main(tmp_path, monkeypatch, {"akash1b": "NO-CREDIT", "akash1c": "PASS"}) == 0
+
+
+def _run_main_in_order(tmp_path, monkeypatch, args: list[str], outcomes: list[str]):
+    """main() with each smoke_provider call scored by the next outcome in `outcomes`."""
+    _prepare_main(tmp_path, monkeypatch, args)
+    tested: list[str] = []
+
+    def smoke_provider(provider, *_a, **_k):
+        tested.append(provider)
+        out = dict.fromkeys(sp.FEATURES, "-")
+        out["deploy"] = outcomes[len(tested) - 1]
+        return out
+
+    monkeypatch.setattr(sp, "smoke_provider", smoke_provider)
+    return sp.main(), tested
+
+
+def test_a_repeated_provider_runs_once_so_its_failure_stands(tmp_path, monkeypatch):
+    """Second review, finding 3: a second run of A scoring NO-CREDIT replaced A's
+    receipt-unknown FAIL in the rows and exited 0."""
+    args = ["--provider", "akash1a", "--provider", "akash1a"]
+    rc, tested = _run_main_in_order(tmp_path, monkeypatch, args, ["FAIL", "NO-CREDIT"])
+    assert tested == ["akash1a"]
+    assert rc == 1
+
+
+def test_a_backup_that_repeats_a_preferred_provider_runs_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("AKASH_PROVIDERS", "akash1a,akash1b")
+    monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", "akash1a")
+    rc, tested = _run_main_in_order(tmp_path, monkeypatch, ["--all"], ["FAIL", "PASS", "NO-CREDIT"])
+    assert tested == ["akash1a", "akash1b"]
+    assert rc == 1
+
+
+@pytest.mark.parametrize(("closed", "rc"), [(False, 1), (True, 0)])
+def test_an_unverified_final_close_fails_the_provider_and_keeps_the_receipt(
+    tmp_path, monkeypatch, capsys, closed, rc
+):
+    """Second review, finding 2: a response receipt (a DSEQ on the carrier), then no bids.
+    The final cleanup's close is not verified: that is a gating FAIL, recorded in the
+    telemetry, and the receipt stays. Control: a verified close keeps the NO-BID skip."""
+    from just_akash import paid_create
+
+    receipt = tmp_path / "receipt" / "create.json"
+    receipt.parent.mkdir()
+    receipt.write_text("{}")
+
+    def fake_deploy(_sdl, _provider, dseq_ref):
+        dseq_ref.update(
+            dseq="1784300000000", owner=OWNER, groups=[{"name": "g"}], receipt_path=receipt
+        )
+        return None, "no-bid"
+
+    destroy = Mock(return_value=closed)
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+    monkeypatch.setattr(sp, "_deploy", fake_deploy)
+    monkeypatch.setattr(sp, "_provider_room", lambda _p: (True, "ok"))
+    monkeypatch.setattr(sp, "install_signal_cleanup", lambda _ref: None)
+    seen: list[dict] = []
+
+    def provider_records(_provider, _dseq, results, *_a, **_k):
+        seen.append(dict(results))
+        return []
+
+    monkeypatch.setattr(sp, "_provider_records", provider_records)
+    _prepare_main(tmp_path, monkeypatch, ["--provider", "akash1a"])
+    assert sp.main() == rc
+    destroy.assert_called_once()
+    assert seen[0]["deploy"] == ("NO-BID" if closed else "FAIL")
+    assert receipt.exists() is not closed
+    assert ("not verified" in capsys.readouterr().out) is not closed
