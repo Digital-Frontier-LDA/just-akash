@@ -80,6 +80,8 @@ from .api import AkashConsoleAPI, _extract_dseq
 from .deployment_receipt import decode_receipt
 from .paid_create import (
     OUTCOME_KEY as RECEIPT_OUTCOME_KEY,
+)
+from .paid_create import (
     SETTLE_NOT_SUBMITTED,
     SETTLED,
     delete_receipt,

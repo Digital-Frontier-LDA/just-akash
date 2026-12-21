@@ -236,16 +236,12 @@ def _census(monkeypatch, mode: str, closes: list[bool] | None = None) -> Mock:
         "corroborated_deployment_group_population",
         Mock(side_effect=corroborate),
     )
-    destroy = (
-        Mock(side_effect=closes) if closes else Mock(return_value=mode != "failed-cleanup")
-    )
+    destroy = Mock(side_effect=closes) if closes else Mock(return_value=mode != "failed-cleanup")
     monkeypatch.setattr(paid_create, "robust_destroy", destroy)
     return destroy
 
 
-def _real_deploy(
-    tmp_path, monkeypatch, *, state: str, stdout, census: str = "empty", closes=None
-):
+def _real_deploy(tmp_path, monkeypatch, *, state: str, stdout, census: str = "empty", closes=None):
     """Run smoke's _deploy with a fake child that leaves a real receipt in `state`."""
     from just_akash.deployment_receipt import (
         mark_create_unresolved,
@@ -520,7 +516,9 @@ def test_a_repeated_provider_runs_once_so_its_failure_stands(tmp_path, monkeypat
 def test_a_backup_that_repeats_a_preferred_provider_runs_once(tmp_path, monkeypatch):
     monkeypatch.setenv("AKASH_PROVIDERS", "akash1a,akash1b")
     monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", "akash1a")
-    rc, tested = _run_main_in_order(tmp_path, monkeypatch, ["--all"], ["FAIL", "PASS", "NO-CREDIT"])
+    rc, tested = _run_main_in_order(
+        tmp_path, monkeypatch, ["--all"], ["FAIL", "PASS", "NO-CREDIT"]
+    )
     assert tested == ["akash1a", "akash1b"]
     assert rc == 1
 

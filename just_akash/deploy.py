@@ -2725,8 +2725,9 @@ def deploy(
     lease_response = None
     # issue #19: one bounded re-deploy round. By the time a backup-only
     # market reaches lease creation, the selected bid may already be most
-    # of the way to expiry (bids expire ~5 min after the ORDER opens), so a single Console flap (e.g. the ~35s 'JWT has invalid
-    # claims' 400 — issue #18) can age the only bid past expiry. Re-fetching
+    # of the way to expiry (bids expire ~5 min after the ORDER opens), so a
+    # single Console flap (e.g. the ~35s 'JWT has invalid claims' 400 — issue
+    # #18) can age the only bid past expiry. Re-fetching
     # bids on the SAME order then finds nothing open — every bid shares the
     # order's clock. Only a NEW order gets fresh bids, so when the stale-bid
     # retry runs out of open bids: close the order, re-create it, and lease

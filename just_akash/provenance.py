@@ -312,8 +312,10 @@ def _rewrite_keys(sdl_text: str, targets: dict[str, str]) -> str:
 
         m = _SCOPE_LINE_RE.match(line)
         key = m.group("key") if m else None
-        if m and key in targets and (
-            path == ["profiles", "placement"] or (len(path) == 2 and path[0] == "deployment")
+        if (
+            m
+            and key in targets
+            and (path == ["profiles", "placement"] or (len(path) == 2 and path[0] == "deployment"))
         ):
             # The trailing comment and the value are kept. The key appears twice, and a
             # comment on only ONE of them — typically the `deployment.<service>.<KEY>`
@@ -321,9 +323,7 @@ def _rewrite_keys(sdl_text: str, targets: dict[str, str]) -> str:
             # group that no longer exists, which Akash rejects.
             out_lines.append(f"{m.group('ind')}{targets[key]}:{m.group('rest')}")
         elif m and len(path) == 1 and path[0] == "deployment":
-            out_lines.append(
-                f"{m.group('ind')}{key}:{_flow_rename(m.group('rest'), targets)}"
-            )
+            out_lines.append(f"{m.group('ind')}{key}:{_flow_rename(m.group('rest'), targets)}")
         else:
             out_lines.append(line)
 
@@ -381,6 +381,7 @@ def _check_references(sdl_text: str) -> None:
             "after renaming placement keys, deployment references name no declared "
             f"placement group: {', '.join(missing)}; refusing before create"
         )
+
 
 def stamp_run(sdl_text: str, run_id: str) -> tuple[str, list[str]]:
     """Rewrite every OWNED placement key to carry ``run_id``. Returns (sdl, new keys).

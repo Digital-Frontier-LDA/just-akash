@@ -549,8 +549,7 @@ def test_a_scalar_value_named_like_the_key_is_not_renamed():
     out, keys = stamp_run(sdl, RUN)
     assert keys == [f"just-akash-runner.{RUN}"]
     assert "      just-akash-runner: keep" in out, (
-        "a scalar value sharing the key name was renamed — it is data, not a "
-        "placement reference"
+        "a scalar value sharing the key name was renamed — it is data, not a placement reference"
     )
     assert out.count(f"just-akash-runner.{RUN}:") == 2, "the real copies must still move"
 
