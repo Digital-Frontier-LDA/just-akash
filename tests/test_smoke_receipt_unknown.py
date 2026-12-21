@@ -20,7 +20,8 @@ from just_akash import _confidential
 from just_akash import smoke_providers as sp
 
 OWNER = "akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"
-OPERATION = "provider-smoke-fedcba9876543210"
+# A made-up operation ID for the fake receipt, not a credential.
+OPERATION = "provider-smoke-fedcba9876543210"  # pragma: allowlist secret
 CREDIT = "API Error (402): Insufficient balance"
 
 
