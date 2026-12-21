@@ -28,7 +28,7 @@ _SMOKE = _REPO_ROOT / "just_akash" / "smoke_providers.py"
 
 ROW_5 = (
     "| 5 | **Fast-fail lease-state precheck** — read `lease.state`/`_service_availability` "
-    "and, when the lease is not active, fail fast with a distinct \"lease not active\" "
+    'and, when the lease is not active, fail fast with a distinct "lease not active" '
     "diagnostic instead of running the exec check, which against a closed lease returns "
     "the synthetic `rc==0` | Classifies (B) immediately, so a closed lease never spends "
     "the exec check's 45 s subprocess timeout, and (B) surfaces distinctly in telemetry | "
