@@ -71,7 +71,16 @@ def test_row_4_ties_the_marker_to_the_drain() -> None:
     assert _row(4) == ROW_4
 
 
-_LOOPS: tuple[type[ast.AST], ...] = (ast.For, ast.While, ast.AsyncFor)
+# Comprehensions repeat a call as surely as a for loop (CodeRabbit on #556).
+_LOOPS: tuple[type[ast.AST], ...] = (
+    ast.For,
+    ast.While,
+    ast.AsyncFor,
+    ast.ListComp,
+    ast.SetComp,
+    ast.GeneratorExp,
+    ast.DictComp,
+)
 
 
 def _run_calls_and_loops(func: ast.AST) -> tuple[list[ast.Call], list[ast.AST]]:
