@@ -116,8 +116,12 @@ provider-proxy (`wss://…/provider-proxy-mainnet`), which relays to the provide
 - `_pump_frames`, `_dispatch_frame`, `_recv_proxy_message`, `_decode_payload` — the
   frame protocol (see `ARCHITECTURE.md`).
 
-Invariant: **rc=0 is not trusted** — a malformed result frame and a clean close
-before any result both raise (see `docs/exec-reliability-investigation.md`).
+Invariant: **rc=0 is not trusted** — a clean close before any result now raises rather than return 0.
+A malformed result frame raises too, with one temporary exception (issue #85): a
+result payload that is a JSON object with a null `exit_code` or no `exit_code` key
+still returns 0 — it logs a warning and can emit an `EXEC_EXIT_CODE_UNKNOWN`
+diagnostic, and the survey (`analyze-telemetry --shim-survey`) counts the probe
+records (see `docs/exec-reliability-investigation.md`).
 
 ## `transport/ssh.py` — SSH fallback
 

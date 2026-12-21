@@ -84,7 +84,11 @@ def test_the_verdict_is_known_and_never_closable() -> None:
     assert "LEAVE-canary" not in STALE_VERDICTS
 
 
-@pytest.mark.parametrize("dseq", [_dseq_aged(41 * 86400), "not-a-dseq"])
+# A fixed id: the value comes from the clock, so a bare id would change every run and any
+# test-by-test comparison of two runs would see this case vanish (just-akash-53c).
+@pytest.mark.parametrize(
+    "dseq", [pytest.param(_dseq_aged(41 * 86400), id="aged-41d"), "not-a-dseq"]
+)
 def test_no_provenance_read_for_a_canary(dseq) -> None:
     """classify returns before group_names is consulted, so the chain round-trip would be
     read by nothing. Unaged too: the canary branch does not look at age either."""

@@ -183,15 +183,20 @@ failure(103)/error — is a **provider/protocol correctness defect** worth escal
 | # | Action | Rationale | Status |
 |---|--------|-----------|--------|
 | 1 | **Marker-echo check** in `_check_exec` (require token in stdout, not `rc==0`) | Catches both (A) and (B); `rc==0` is not trustworthy | **shipped** |
-| 2 | **Retry-on-empty** (2–3 attempts, short backoff) | Transient (A) recovers on a later attempt; persistent (B) fails all attempts → cleanly separates transient from real breakage | **shipped** (v1.17.0+) |
+| 2 | **Retry-on-empty** (2–3 attempts, short backoff) in `_check_exec` | A retry can let a transient (A) pass on a later attempt, while a persistent (B) fails every attempt. But if the attempts are independent and each fails with the same probability p, three attempts all fail with probability p³ and at least one passes with 1 − p³: the retry would push the observed failure rate down to ~p³ and mask the race for the test while real users keep hitting the raw rate. Rejected in v1.17.0 in favour of the transport-layer drain (row 3); `_check_exec` runs exec once. Other bounded waits in the smoke suite can repeat an exec, for example the readiness waits (`_wait_ready`, `_wait_exec_ready`, `_wait_ssh_ready`) and the inject readback's retry (v1.33.0). This row makes no claim about their exact conditions | **rejected in v1.17.0** |
 | 3 | **Drain trailing stdout** after the result frame | Recovers a late stdout frame for (A) where possible | **shipped** (#49) |
-| 4 | **`flaky-pass` telemetry marker** for retried-but-passed execs | Preserves visibility into how often (A) fires; do **not** let retries hide the raw first-attempt failure | **shipped** |
-| 5 | **Fast-fail lease-state precheck** — read `lease.state`/`_service_availability` and fail fast with a distinct "lease not active" diagnostic instead of exhausting retries | A closed lease never recovers on retry; classifies (B) immediately, avoids ~2×45 s wasted round-trips, surfaces it distinctly in telemetry | **proposed** (quorum) |
-| 6 | **Quarantine** persistently-broken providers from the reliability SLO — **manual**, gated on ≥2 consecutive full-run failures (all retries exhausted) | Keeps a broken provider monitored without reddening CI on a single transient hiccup; never auto-quarantine on one retry-exhaustion | **partial** (`_quarantined_providers` exists) |
+| 4 | **`flaky-pass` telemetry marker** for drain-recovered execs | Fires only when the transport drain catches the race — a stdout frame still in flight arrives after the result frame, and its bytes are reported as recovered; a genuine upstream drop the drain cannot measure (no frame ever delivered; §6(A)) yields `recovered=0` and no marker, and the exec still fails the marker-echo check instead of being absorbed. In the smoke test, `_check_exec` runs exec with `JUST_AKASH_TRACE_FRAMES=1`, so the evidence is the `FRAME-TRACE` line's `recovered=N` (the trace subsumes the marker); `flaky-pass` is the marker only with tracing off | **shipped** (v1.17.0) |
+| 5 | **Fast-fail lease-state precheck** — read `lease.state`/`_service_availability` and, when the lease is not active, fail fast with a distinct "lease not active" diagnostic instead of running the exec check, which against a closed lease returns the synthetic `rc==0` | Classifies (B) immediately, so a closed lease never spends the exec check's 45 s subprocess timeout, and (B) surfaces distinctly in telemetry | **proposed** (quorum) |
+| 6 | **Quarantine** persistently-broken providers from the reliability SLO — **manual**: list the provider in the `SMOKE_QUARANTINE_PROVIDERS` env var (`_quarantined_providers` reads that list); no two-run failure threshold exists in code | Keeps a broken provider monitored without reddening CI on a single transient hiccup; quarantine is a human decision, never tripped automatically by a run | **partial** (`_quarantined_providers` exists) |
 
-**Guardrail:** retries are a *classification/gating* mechanism, not a root-cause fix for (A). The
-raw first-attempt outcome and the `flaky-pass` rate must stay visible so a genuine provider
-regression is never silently absorbed.
+**Guardrail:** the transport drain is a *recovery* mechanism, not a root-cause fix for (A): it
+recovers only stdout frames still in flight that arrive after the result frame, and cannot
+recover stdout dropped upstream (no frame ever delivered) — the lease-shell frame trace records
+that as `shape=[result]`, `recovered=0`, and the exec still fails the marker-echo check. The SSH
+exec path is a separate implementation with no such drain. In the smoke run `_check_exec` runs
+exec once with `JUST_AKASH_TRACE_FRAMES=1`, so the per-exec evidence is the `FRAME-TRACE`
+line's `recovered=N`, which subsumes the `flaky-pass` marker. The raw per-exec outcome and that
+trace must stay visible so a genuine provider regression is never silently absorbed.
 
 ---
 
