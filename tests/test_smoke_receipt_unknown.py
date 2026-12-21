@@ -163,3 +163,66 @@ def test_an_interrupt_before_any_receipt_is_quiet(tmp_path, capsys):
         receipt_identity={"side_effect": AssertionError("no receipt to read")},
     )
     assert "receipt-unknown" not in capsys.readouterr().out
+
+
+# just-akash-xoo: no exception, but the receipt still leaves the create's outcome open.
+
+def _state(state: str):
+    data = {"expected_owner": OWNER, "group_population": [], "state": state}
+    return data, None
+
+
+NO_BID = "NO BID FROM 1 allowlisted provider(s)"
+DONE = f"DEPLOY OUTCOME COMPLETE operation={OPERATION} exit=1"
+
+
+def _settled(receipt, state: str, stdout: str):
+    return _deploy(
+        receipt,
+        stdout=stdout,
+        receipt_identity={"return_value": _state(state)},
+        reconcile_receipt={"return_value": None},
+        _record_no_bid_evidence={"return_value": None},
+    )
+
+
+def test_create_unresolved_is_unknown_not_a_skip(receipt, capsys):
+    """Console answered "already exists": a deployment may exist whatever else the
+    output says, even a credit refusal."""
+    for stdout in (NO_BID + "\n" + DONE, CREDIT):
+        assert _settled(receipt, "create_unresolved", stdout) == (None, sp.RECEIPT_UNKNOWN)
+    assert "reads create_unresolved" in capsys.readouterr().out
+
+
+def test_submitting_without_the_completion_line_is_unknown(receipt, capsys):
+    """The deploy did not finish and say how, so its no-bid text is not evidence."""
+    assert _settled(receipt, "submitting", NO_BID) == (None, sp.RECEIPT_UNKNOWN)
+    out = capsys.readouterr().out
+    assert "reads submitting" in out and str(receipt) in out and OPERATION in out
+
+
+def test_another_operations_completion_line_does_not_count(receipt):
+    other = "DEPLOY OUTCOME COMPLETE operation=provider-smoke-0000000000000000 exit=1"
+    assert _settled(receipt, "submitting", NO_BID + "\n" + other) == (None, sp.RECEIPT_UNKNOWN)
+
+
+def test_submitting_with_the_conflict_marker_is_unknown(receipt):
+    from just_akash.deployment_receipt import CREATE_CONFLICT_MARKER
+
+    stdout = CREATE_CONFLICT_MARKER + "\n" + NO_BID + "\n" + DONE
+    assert _settled(receipt, "submitting", stdout) == (None, sp.RECEIPT_UNKNOWN)
+
+
+@pytest.mark.parametrize(
+    ("stdout", "note"),
+    [(CREDIT, "no-credit"), ("API Error (401): Invalid API key", "no-auth")],
+)
+def test_the_creates_own_refusal_keeps_its_note(receipt, stdout, note):
+    """A 402 or 401 from the create leaves submitting with nothing created."""
+    assert _settled(receipt, "submitting", stdout) == (None, note)
+
+
+def test_a_finished_deploy_keeps_the_output_classification(receipt):
+    """With this operation's completion line, reconciliation already ran its census;
+    the no-bid note stands."""
+    assert _settled(receipt, "submitting", NO_BID + "\n" + DONE) == (None, "no-bid")

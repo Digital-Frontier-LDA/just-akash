@@ -77,7 +77,11 @@ from ._e2e import (
 )
 from ._states import TERMINAL_DEPLOYMENT_STATES
 from .api import AkashConsoleAPI, _extract_dseq
-from .deployment_receipt import decode_receipt
+from .deployment_receipt import (
+    create_conflict_reported,
+    decode_receipt,
+    outcome_complete_reported,
+)
 from .paid_create import (
     delete_receipt,
     receipt_environment,
@@ -1075,6 +1079,19 @@ def _chain_bids_exist(
 
 
 RECEIPT_UNKNOWN = "receipt-unknown"
+# The create's own refusals: nothing reaches the chain (see _deploy's no-credit / no-auth).
+_NO_CREDIT_RE = re.compile(r"\(402\)|PaymentRequired|[Ii]nsufficient balance")
+_NO_AUTH_RE = re.compile(r"\(401\)|\(403\)|UnauthorizedError|Invalid API key|[Uu]nauthorized")
+
+
+def _report_receipt_unresolved(state: str, receipt_path: Path, operation_id: str) -> None:
+    """Say that the receipt was read but leaves the create's outcome open (just-akash-xoo)."""
+    print(
+        f"  {RED}{RECEIPT_UNKNOWN}{RESET}: receipt reads {state} with no recorded outcome "
+        f"(receipt {receipt_path}, operation {operation_id}). Whether a paid deployment "
+        "exists is unknown: the receipt stays for the upload and the sweep.",
+        flush=True,
+    )
 
 
 def _report_receipt_failure(
@@ -1179,13 +1196,31 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
                 credential=receipt.get("credential_binding"),
             )
             dseq_ref["dseq"] = receipt_dseq
+            recovered = None
             if receipt_dseq is None:
-                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
+                recovered = reconcile_receipt(
+                    receipt_path, operation_id, started_at, dseq_ref, output=out
+                )
         except Exception as exc:
             # The receipt exists but could not be read, or reconciliation failed. A paid
             # deployment may exist, so this is never a market or credential skip (#376).
             _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
             return None, RECEIPT_UNKNOWN
+        # just-akash-xoo: no exception, but the receipt still cannot say what happened. A
+        # create_unresolved receipt means Console answered "already exists"; a submitting
+        # receipt without this operation's completion line (or with the conflict marker)
+        # means the deploy did not finish and say how. Either way a deployment may exist,
+        # so the output below must not turn it into a skip. Only the create's own 402/401
+        # leaves submitting with nothing created, so that response keeps its note.
+        if receipt_dseq is None and recovered is None:
+            state = receipt["state"]
+            unfinished = state == "submitting" and (
+                not outcome_complete_reported(out, operation_id) or create_conflict_reported(out)
+            )
+            refused = bool(_NO_CREDIT_RE.search(out) or _NO_AUTH_RE.search(out))
+            if state == "create_unresolved" or (unfinished and not refused):
+                _report_receipt_unresolved(state, receipt_path, operation_id)
+                return None, RECEIPT_UNKNOWN
     # findall + [-1], never search: on the stale-bid path (issue #19) deploy closes
     # the original order and re-creates a fresh one, printing BOTH dseqs. The LAST
     # is the live lease; the first is already closed. Taking the first would test a
@@ -1211,7 +1246,7 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     # it as its own note so the run skips cleanly instead of scoring the provider
     # FAIL. (This is the authoritative credit check — the Console API exposes no
     # balance endpoint, and a 402 probe commits no resources.)
-    if re.search(r"\(402\)|PaymentRequired|[Ii]nsufficient balance", out):
+    if _NO_CREDIT_RE.search(out):
         return None, "no-credit"
     # OUR OWN CREDENTIAL BEING DEAD IS NOT A PROVIDER FAULT. A rejected Console API
     # key fails the deploy before any order reaches the chain — same shape as the 402
@@ -1221,7 +1256,7 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     # Observed 2026-08-27: the Console key returned HTTP 401 "Invalid API key" and the
     # daily smoke had been red since 08-22 with deploy FAIL in 260-402ms per provider —
     # far too fast to be a bid wait, which is the tell.
-    if re.search(r"\(401\)|\(403\)|UnauthorizedError|Invalid API key|[Uu]nauthorized", out):
+    if _NO_AUTH_RE.search(out):
         return None, "no-auth"
     # Case-insensitive, and "bids" as well as "bid": deploy's wording differs by path
     # — "NO BID FROM n allowlisted provider(s)" when an allowlisted provider ignored
