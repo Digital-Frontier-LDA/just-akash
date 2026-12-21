@@ -686,6 +686,9 @@ def test_the_create_statuses_are_read_only_at_the_start_of_their_lines():
     assert sp._CREATE_STATUS_RE.findall(out) == ["401", "402", "403", "500"]
 
 
+OTHER_5XX = "API Error (503): x"
+
+
 @pytest.mark.parametrize(("status", "inner"), [("401", AUTH), ("402", CREDIT)])
 def test_a_create_error_on_its_own_line_inside_a_500_is_not_a_skip(
     tmp_path, monkeypatch, status, inner
@@ -713,7 +716,7 @@ def test_create_statuses_that_disagree_never_make_a_skip(tmp_path, monkeypatch):
     for index, lines in enumerate(
         (
             ("Create deployment FAILED: " + AUTH, "Error: Failed to create deployment: " + CREDIT),
-            ("Create deployment FAILED: " + CREDIT, "Create deployment FAILED: API Error (503): x"),
+            ("Create deployment FAILED: " + CREDIT, "Create deployment FAILED: " + OTHER_5XX),
         )
     ):
         sub = tmp_path / str(index)
