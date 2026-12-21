@@ -637,3 +637,50 @@ def test_a_401_quoted_inside_a_500_create_error_is_not_no_auth(tmp_path, monkeyp
         census="empty",
     )
     assert note == "deploy-failed"
+
+
+def test_a_create_error_prefix_quoted_inside_a_500_is_not_no_auth(tmp_path, monkeypatch):
+    """Sentinel al0mso: the quoted text can carry a whole create-error PREFIX. Only the
+    status at the start of the outer diagnostic line is the create's own."""
+    inner = 'upstream said "Failed to create deployment: API Error (401): Unauthorized"'
+    _, note, _, _ = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: (
+            f"[2026-12-21T16:00:00Z] Create deployment FAILED: API Error (500): {inner}\n"
+            f"Error: Failed to create deployment: API Error (500): {inner}\n{_done(op)}"
+        ),
+        census="empty",
+    )
+    assert note == "deploy-failed"
+
+
+def test_a_create_error_prefix_quoted_inside_a_500_is_not_no_credit(tmp_path, monkeypatch):
+    inner = 'upstream said "Create deployment FAILED: API Error (402): PaymentRequired"'
+    _, note, _, _ = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: (
+            f"[2026-12-21T16:00:00Z] Create deployment FAILED: API Error (500): {inner}\n"
+            f"Error: Failed to create deployment: API Error (500): {inner}\n{_done(op)}"
+        ),
+        census="empty",
+    )
+    assert note == "deploy-failed"
+
+
+def test_the_create_statuses_are_read_only_at_the_start_of_their_lines():
+    """deploy.py's _log writes "[<ts>] Create deployment FAILED: ..." and cli.py prints
+    "Error: Failed to create deployment: ...". Those leading statuses count; the same
+    prefix anywhere later on a line does not."""
+    out = (
+        "[2026-12-21T16:00:00Z] Create deployment FAILED: API Error (401): Invalid API key\n"
+        "Error: Failed to create deployment: API Error (402): PaymentRequired\n"
+        "Create deployment FAILED: API Error (403): x\n"
+        'note: "Create deployment FAILED: API Error (418): quoted"\n'
+        "[2026-12-21T16:00:00Z] Create deployment FAILED: API Error (500): "
+        '"Failed to create deployment: API Error (401): nested"\n'
+    )
+    assert sp._CREATE_STATUS_RE.findall(out) == ["401", "402", "403", "500"]
