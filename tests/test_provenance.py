@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from just_akash.provenance import (
     PLACEMENT_PREFIX,
@@ -580,6 +581,63 @@ def test_the_key_is_not_rewritten_inside_a_comment_or_block_scalar():
     out, _ = stamp_run(sdl, RUN)
     assert "        just-akash-a:" in out, "block scalar content was rewritten"
     assert "# see just-akash-a: for the placement" in out, "a comment was rewritten"
+
+
+_MJ9_BASE = (
+    "services:\n  web:\n    image: x\n"
+    "profiles:\n  placement:\n    just-akash-runner:\n      pricing: {}\n"
+)
+
+
+def test_a_service_written_as_one_flow_mapping_moves_its_reference():
+    """just-akash-mj9: `web: {just-akash-runner: {...}}` is the whole service in flow style.
+    The old line rewrite renamed the placement only, and Akash rejected the SDL."""
+    sdl = _MJ9_BASE + "deployment:\n  web: {just-akash-runner: {profile: web, count: 2}}\n"
+    out, keys = stamp_run(sdl, RUN)
+    assert keys == [f"just-akash-runner.{RUN}"]
+    assert f"  web: {{just-akash-runner.{RUN}: {{profile: web, count: 2}}}}" in out
+    assert yaml.safe_load(out)["deployment"]["web"] == {
+        f"just-akash-runner.{RUN}": {"profile": "web", "count": 2}
+    }
+
+
+def test_an_anchored_reference_moves_with_its_placement():
+    """just-akash-mj9: `just-akash-runner: &d {...}` is a reference with an anchor."""
+    sdl = _MJ9_BASE + "deployment:\n  web:\n    just-akash-runner: &d {profile: web, count: 2}\n"
+    out, _ = stamp_run(sdl, RUN)
+    assert f"    just-akash-runner.{RUN}: &d {{profile: web, count: 2}}" in out
+    assert not re.search(r"(?m)^\s+just-akash-runner:", out)
+
+
+def test_a_key_outside_placement_and_deployment_is_data_and_stays():
+    """just-akash-mj9: `params: {just-akash-runner: ...}` is data the workload reads, even
+    when its value is a flow mapping."""
+    sdl = (
+        "services:\n  web:\n    image: x\n"
+        "params:\n  just-akash-runner: {a: 1}\n"
+        + _MJ9_BASE.split("x\n", 1)[1]
+        + "deployment:\n  web:\n    just-akash-runner:\n      profile: web\n      count: 1\n"
+    )
+    out, _ = stamp_run(sdl, RUN)
+    assert "params:\n  just-akash-runner: {a: 1}\n" in out
+    assert out.count(f"just-akash-runner.{RUN}:") == 2
+
+
+def test_key_colon_brace_without_a_space_is_a_scalar_not_a_key():
+    """`key:{...}` with no space after the colon is a plain scalar in YAML."""
+    sdl = _MJ9_BASE + "deployment:\n  web:\n    just-akash-runner:\n      profile: web\n"
+    sdl = sdl.replace("    image: x\n", "    image: x\n    command:\n      - just-akash-runner:{a}\n")
+    out, _ = stamp_run(sdl, RUN)
+    assert "      - just-akash-runner:{a}\n" in out
+
+
+def test_a_reference_left_unrenamed_is_refused_before_create():
+    """After the rewrite, every deployment.<service>.<KEY> must name a declared placement
+    group, or stamp_run raises: Akash would reject the SDL anyway, and this fails first.
+    Here the reference sits in a one-line `deployment:` mapping the line walk cannot see."""
+    sdl = _MJ9_BASE + "deployment: {web: {just-akash-runner: {profile: web, count: 1}}}\n"
+    with pytest.raises(ValueError, match="no declared placement group"):
+        stamp_run(sdl, RUN)
 
 
 def test_the_template_predicate_agrees_with_the_scanner():

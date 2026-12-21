@@ -1046,7 +1046,7 @@ def _prepare_sdl_content(
     #
     # Stamped BEFORE validation so a bad rewrite fails here, against our own validator,
     # rather than as an opaque rejection from the Console API.
-    sdl_content, _run_keys = stamp_run(sdl_content, run_id or "")
+    sdl_content, _run_keys = _stamp_run_or_refuse(sdl_content, run_id or "")
     if _run_keys:
         _log(logging.DEBUG, f"provenance keys for this run: {_run_keys}")
 
@@ -1197,6 +1197,17 @@ def _sdl_placement_keys(sdl_path: str, gpu: bool) -> tuple[list[str], list[str]]
         k for k in _yaml_placement_keys(text) if k not in keys and charter_mod.is_ours_placement(k)
     ]
     return keys + unscanned, unscanned
+
+
+def _stamp_run_or_refuse(sdl_content: str, run_id: str) -> tuple[str, list[str]]:
+    """stamp_run, with its ValueError (a deployment reference left naming no placement group,
+    just-akash-mj9) turned into the RuntimeError every entry point reports, and a typed
+    SDL_ERROR. Raised before anything is created or updated."""
+    try:
+        return stamp_run(sdl_content, run_id)
+    except ValueError as e:
+        emit(Code.SDL_ERROR, "error", error_text(e))
+        raise RuntimeError(error_text(e)) from e
 
 
 def _stamp_charter_or_refuse(sdl_content: str, charter_id: str) -> tuple[str, list[str]]:
@@ -3039,7 +3050,7 @@ def _restamp_run_for_update(client, dseq: str, sdl_content: str) -> str:
     if not ids:
         return sdl_content
     run_id = ids.pop()
-    sdl_content, stamped = stamp_run(sdl_content, run_id)
+    sdl_content, stamped = _stamp_run_or_refuse(sdl_content, run_id)
     validate_sdl(sdl_content)
     if stamped:
         _log(logging.INFO, f"RUN {run_id} re-stamped: {', '.join(stamped)}")

@@ -192,16 +192,15 @@ def placement_keys(text: str) -> list[str]:
 # back. `_KEY_RE` already admits dots, and so does the on-chain name.
 RUN_SEPARATOR = "."
 _RUN_ID_RE = re.compile(r"^[a-f0-9]{6,32}$")
-# A key line: the key, and at most three shapes may follow the colon — nothing, a
-# trailing comment, or a value opening with `{`. #349: the `deployment.<service>.<KEY>`
-# reference is one YAML value written two ways — block or `: {profile: …, count: …}` —
-# and Akash reads it the same either way, so the flow form must move with the declaration
-# the rewrite renames. "Any value" is wrong: a plain scalar that merely carries the key
-# name (a `params:` entry) is data the workload reads, and renaming it under the key
-# would change the workload's input, not the placement.
+# A key line in block style: indent, key, then a colon that ends the line or is followed by
+# whitespace. `key:{a: 1}` is not one: YAML reads that line as a plain scalar.
 _SCOPE_LINE_RE = re.compile(
-    r"^(?P<ind>[ \t]+)(?P<key>[A-Za-z0-9._-]+):(?P<rest>[ \t]*(?:#[^\n]*|\{.*)?)$"
+    r"^(?P<ind>[ \t]+)(?P<key>[A-Za-z0-9._-]+):(?P<rest>(?:[ \t][^\n]*)?)$"
 )
+# Any other line that opens a mapping key, quoted or not, at any indent (it only sets scope).
+_ANY_KEY_RE = re.compile(r"^(?P<ind>[ \t]*)(?P<key>\"[^\"]*\"|'[^']*'|[^\s#'\"\-][^:#]*?):(?:[ \t]|$)")
+# A YAML anchor, alias or tag in front of a value: `&d {...}`, `!!map {...}`.
+_VALUE_PROPS_RE = re.compile(r"^[ \t]*(?:(?:&|!)[^\s{]*[ \t]+)*")
 
 
 def run_scoped(key: str, run_id: str) -> str:
@@ -231,8 +230,60 @@ def run_id_of(key: str) -> str:
     return tail if _RUN_ID_RE.match(tail) else ""
 
 
+def _flow_rename(value: str, targets: dict[str, str]) -> str:
+    """Rename the top-level keys of one flow mapping (`{just-akash-runner: {...}}`).
+
+    Only keys at depth 1 move; quoted strings and nested mappings are copied as they are.
+    A value that is not a flow mapping is returned unchanged.
+    """
+    lead = _VALUE_PROPS_RE.match(value)
+    start = lead.end() if lead else 0
+    if not value[start:].startswith("{"):
+        return value
+    out: list[str] = [value[: start + 1]]
+    depth = 1
+    i = start + 1
+    expect_key = True
+    while i < len(value):
+        c = value[i]
+        if c in "\"'":
+            j = i + 1
+            while j < len(value) and value[j] != c:
+                j += 2 if (c == '"' and value[j] == "\\") else 1
+            out.append(value[i : j + 1])
+            i = j + 1
+            expect_key = False
+            continue
+        if c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            if depth == 0:
+                out.append(value[i:])
+                return "".join(out)
+        elif c == "," and depth == 1:
+            expect_key = True
+        elif depth == 1 and expect_key and not c.isspace():
+            m = re.match(r"[A-Za-z0-9._-]+(?=[ \t]*:)", value[i:])
+            expect_key = False
+            if m and m.group(0) in targets:
+                out.append(targets[m.group(0)])
+                i += m.end()
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _rewrite_keys(sdl_text: str, targets: dict[str, str]) -> str:
-    """Rename placement keys per ``targets``, at every structural occurrence."""
+    """Rename placement keys per ``targets``, only where they are placement keys.
+
+    #349 review (just-akash-mj9): a key is renamed only at ``profiles.placement.<KEY>`` and
+    ``deployment.<service>.<KEY>``, whatever its value (block, flow mapping, anchor,
+    alias). Any other line whose key merely shares the name (``params: {just-akash-x: 1}``)
+    is data a workload reads and stays as it is. A service written as one flow mapping
+    (``web: {just-akash-runner: {...}}``) has its reference renamed inside the mapping.
+    """
     # A LINE WALK, not a regex over the document, and for the same reason
     # `placement_keys` is one: an SDL may embed a whole YAML document inside a block
     # scalar, e.g. `args: - |` followed by indented text a container receives as an
@@ -241,15 +292,48 @@ def _rewrite_keys(sdl_text: str, targets: dict[str, str]) -> str:
     # changing the workload rather than the placement.
     lines = sdl_text.split("\n")
     out_lines: list[str] = []
+    # (indent, key) of each open block mapping above the current line; "-" for a list item.
+    stack: list[tuple[int, str]] = []
     i = 0
     while i < len(lines):
         line = lines[i]
         stripped = line.strip()
         indent = len(line) - len(line.lstrip())
 
-        # Copy a block scalar's body through untouched.
-        if stripped and _BLOCK_OPEN_RE.search(line):
+        if not stripped or stripped.startswith("#"):
             out_lines.append(line)
+            i += 1
+            continue
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = [k for _, k in stack]
+
+        m = _SCOPE_LINE_RE.match(line)
+        key = m.group("key") if m else None
+        if m and key in targets and (
+            path == ["profiles", "placement"] or (len(path) == 2 and path[0] == "deployment")
+        ):
+            # The trailing comment and the value are kept. The key appears twice, and a
+            # comment on only ONE of them — typically the `deployment.<service>.<KEY>`
+            # reference — would otherwise leave that reference pointing at a placement
+            # group that no longer exists, which Akash rejects.
+            out_lines.append(f"{m.group('ind')}{targets[key]}:{m.group('rest')}")
+        elif m and len(path) == 1 and path[0] == "deployment":
+            out_lines.append(
+                f"{m.group('ind')}{key}:{_flow_rename(m.group('rest'), targets)}"
+            )
+        else:
+            out_lines.append(line)
+
+        if stripped.startswith("-"):
+            stack.append((indent, "-"))
+        else:
+            k = _ANY_KEY_RE.match(line)
+            if k:
+                stack.append((indent, k.group("key").strip("\"'")))
+
+        # Copy a block scalar's body through untouched.
+        if _BLOCK_OPEN_RE.search(line):
             body_min = indent + 1
             i += 1
             while i < len(lines):
@@ -259,22 +343,42 @@ def _rewrite_keys(sdl_text: str, targets: dict[str, str]) -> str:
                 out_lines.append(nxt)
                 i += 1
             continue
-
-        m = _SCOPE_LINE_RE.match(line)
-        if m and m.group("key") in targets:
-            # The trailing comment is preserved. The key appears twice, and a comment on
-            # only ONE of them — typically the `deployment.<service>.<KEY>` reference,
-            # where "# picks the placement above" is a natural note — would otherwise
-            # leave that reference pointing at a placement group that no longer exists.
-            # Akash rejects that SDL, so a comment in a caller's file would break the
-            # deploy outright.
-            out_lines.append(f"{m.group('ind')}{targets[m.group('key')]}:{m.group('rest')}")
-        else:
-            out_lines.append(line)
         i += 1
 
     return "\n".join(out_lines)
 
+
+def _check_references(sdl_text: str) -> None:
+    """Fail closed when a rewrite left a ``deployment.<service>.<KEY>`` reference that names
+    no ``profiles.placement`` group. Akash rejects such an SDL, so this raises before
+    create. Checked only when the SDL parses: a templated SDL does not, and the line walk is
+    then the only reader."""
+    import yaml
+
+    try:
+        doc = yaml.safe_load(sdl_text)
+    except yaml.YAMLError:
+        return
+    deployment = doc.get("deployment") if isinstance(doc, dict) else None
+    if not isinstance(deployment, dict):
+        return
+    profiles = doc.get("profiles")
+    placement = profiles.get("placement") if isinstance(profiles, dict) else None
+    declared = {str(k) for k in placement} if isinstance(placement, dict) else set()
+    missing = sorted(
+        {
+            str(ref)
+            for svc in deployment.values()
+            if isinstance(svc, dict)
+            for ref in svc
+            if str(ref) not in declared
+        }
+    )
+    if missing:
+        raise ValueError(
+            "after renaming placement keys, deployment references name no declared "
+            f"placement group: {', '.join(missing)}; refusing before create"
+        )
 
 def stamp_run(sdl_text: str, run_id: str) -> tuple[str, list[str]]:
     """Rewrite every OWNED placement key to carry ``run_id``. Returns (sdl, new keys).
@@ -300,7 +404,9 @@ def stamp_run(sdl_text: str, run_id: str) -> tuple[str, list[str]]:
     if not targets:
         return sdl_text, []
 
-    return _rewrite_keys(sdl_text, targets), list(targets.values())
+    out = _rewrite_keys(sdl_text, targets)
+    _check_references(out)
+    return out, list(targets.values())
 
 
 # ── Lease charters (openmix-pvr6.1 / just-akash-3sq) ─────────────────────────────────────
