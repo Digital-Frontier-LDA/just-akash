@@ -485,7 +485,12 @@ def stamp_charter(sdl_text: str, charter_id: str) -> tuple[str, list[str]]:
             f"{room - _CUT_HASH_LEN - 1} characters"
         )
 
-    return _rewrite_keys(sdl_text, targets), list(targets.values())
+    out = _rewrite_keys(sdl_text, targets)
+    # Same check as stamp_run (CodeRabbit on #555): a layout the line walk cannot follow,
+    # such as an explicit "? <service>" key, would rename the declaration but not the
+    # reference. Refuse it here, before create.
+    _check_references(out)
+    return out, list(targets.values())
 
 
 def sdl_files() -> list[Path]:

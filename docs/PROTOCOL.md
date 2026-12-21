@@ -73,7 +73,10 @@ The proxy rejects a message without `url` and `providerAddress`. Its replies are
 
 **Critical:** JWT tokens expire. Long-running sessions MUST implement token refresh before expiry — see `PITFALLS.md` for implementation pattern.
 
-**Provider address discovery:** The provider address and `hostUri` come from the Console API deployment status (`leases[].provider`) and are used to build the shell URL and the `providerAddress` field of the envelope.
+**Provider address discovery:** two steps, both from the Console API.
+
+1. The provider address is `leases[].id.provider` in the deployment status. It becomes the envelope's `providerAddress`.
+2. The shell URL is built from the provider's `hostUri`. The lease carries it as `leases[].provider.hostUri` when the Console includes it; when it doesn't, look the provider up by its address (`GET /v1/providers/{address}`, `get_provider` in the client) and read `hostUri` there (`just_akash/transport/lease_shell.py`, `_resolve_host_uri`).
 
 ---
 
@@ -226,8 +229,20 @@ Never turn verification off (`check_hostname = False`, `ssl.CERT_NONE`): the mes
 Use `websockets>=16.0` (async-first, RFC 6455 compliant):
 
 ```python
+import base64
 import json
 import websockets
+
+def provider_frame(reply: str | bytes) -> bytes | None:
+    """The provider frame inside one proxy reply (a sketch of lease_shell's decoder)."""
+    msg = json.loads(reply)
+    message = msg.get("message")
+    data = message.get("data") if isinstance(message, dict) else message
+    if isinstance(data, list):
+        return bytes(data)
+    if isinstance(data, str):
+        return base64.b64decode(data, validate=True)
+    return None
 
 async def connect_shell(proxy_url: str, shell_url: str, provider: str, jwt: str) -> None:
     envelope = {"type": "websocket", "url": shell_url, "providerAddress": provider,
@@ -238,7 +253,7 @@ async def connect_shell(proxy_url: str, shell_url: str, provider: str, jwt: str)
         async for reply in ws:
             frame = provider_frame(reply)  # base64 "data" (or a byte list) -> bytes
             if frame:
-                handle_binary_frame(frame)
+                await handle_binary_frame(frame)
 ```
 
 ### Recv pattern
