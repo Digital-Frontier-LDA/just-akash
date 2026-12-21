@@ -77,14 +77,14 @@ lifetime/cleanup; passing `deposit=0.5` is no proof of a $0.50 limit. See the
 
 ## `deploy.py` — deployment orchestrator
 
-`deploy(...)` — the 6-step lifecycle; step 3 is the 3-phase tiered bid state machine
-(see `ARCHITECTURE.md`). `update(...)` — in-place PUT, same SDL prep, no re-bid.
+`deploy(...)` — the 6-step lifecycle; step 3 is one equal-opportunity bid collection window,
+then one shared decision via the `akash-lease-core` auction (see `ARCHITECTURE.md`).
+`update(...)` — in-place PUT, same SDL prep, no re-bid.
 
 - `_resolve_tier(arg_value, env_name)` — CLI overrides env; empty-list override is
   *explicit* (does not fall back to env); whitespace-only entries dropped.
 - `_classify_bid(provider, preferred, backup)` → `PREFERRED`/`BACKUP`/`FOREIGN`/`ACCEPTED`.
 - `_is_open_bid` — state filter (issue #14); leasing a non-open bid is a guaranteed 400.
-- `_backup_fallback_grace_s` — bounds phase 2 so it can't age backup bids past ~5min expiry.
 - `_redeploy_and_reselect` — the one bounded re-deploy round (issue #19).
 
 Invariant: failure paths clean up the deployment they created (no funded orphans);

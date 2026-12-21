@@ -142,6 +142,33 @@ def outcome_complete_reported(output: str | None, operation_id: str) -> bool:
     return any(pattern.fullmatch(line.strip()) for line in output.splitlines())
 
 
+# Printed by deploy, on a line of its own, when the Console REFUSED this create: an
+# AkashAPIError that is not an upstream timeout (Sentinel cbht79). A caller may skip a
+# submitted create as no-credit or no-auth only on this line: never on error text, which
+# can quote any upstream prose. Like the completion line it names the receipt's operation
+# ID, which Console never sees, so upstream text cannot forge it.
+CREATE_REFUSED_PREFIX = "DEPLOY CREATE REFUSED"
+
+
+def create_refused_line(operation_id: str, status: int) -> str:
+    return f"{CREATE_REFUSED_PREFIX} operation={operation_id} status={int(status)}"
+
+
+def create_refusal_status(output: str | None, operation_id: str) -> int | None:
+    """The status of THIS operation's refusal line, or None. Only whole lines count, and
+    two lines that disagree are no refusal at all (fail closed)."""
+    if not isinstance(output, str) or not operation_id:
+        return None
+    prefix = f"{re.escape(CREATE_REFUSED_PREFIX)} operation={re.escape(operation_id)}"
+    pattern = re.compile(prefix + r" status=([0-9]{3})")
+    statuses = {
+        int(match.group(1))
+        for line in output.splitlines()
+        if (match := pattern.fullmatch(line.strip()))
+    }
+    return statuses.pop() if len(statuses) == 1 else None
+
+
 def create_conflict_reported(output: str | None) -> bool:
     """True when a deploy's captured output carries the conflict marker."""
     return isinstance(output, str) and CREATE_CONFLICT_MARKER in output

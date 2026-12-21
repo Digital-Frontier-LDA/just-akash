@@ -36,6 +36,7 @@ concurrency:
 # -- they do not intersect with it. The two jobs in this file that
 # already declare job-level blocks (symbol-presence-check: contents:
 # read; dependabot-coverage-note: {}) keep their own scopes unchanged.
+# The docs-only `changes` job (added later) also declares its own: contents: read.
 # The remaining five jobs (lint, typecheck, unit-tests, e2e-shell,
 # e2e-secrets) inherit `contents: read` from this block; none of them
 # push, comment, upload SARIF, or publish to GHCR, so the change is a
@@ -423,6 +424,42 @@ jobs:
           # project deps required. Run it directly with the system python.
           python "$SCRIPT" --repo . --base "$BASE_REF" --head HEAD
 
+  # DOCS-ONLY CHANGES SKIP THE PAID E2E JOBS (GA D-20261220-210/-211, just-akash lead).
+  # Both E2E jobs below create paid Akash deployments on every push to a same-repo PR and
+  # again after the merge, so one documentation fix cost four deployments. A change that
+  # touches only README.md, CHANGELOG.md or Markdown under docs/ cannot change what they
+  # test. This job, which holds no secrets, sets docs_only=true only when it can prove
+  # that; on any doubt (unknown event, missing or all-zero commit, git failure, empty diff)
+  # it leaves docs_only empty and both E2E jobs run as before.
+  # ⛔ Not `paths-ignore` on the workflow: lint, typecheck and unit tests are required
+  # checks, and a workflow that never starts never reports them, so the PR would be stuck.
+  # The E2E jobs say `!cancelled()` / `always()`, so a failed run of this job still runs them.
+  changes:
+    name: Docs-only check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A push compares github.event.before with github.sha, which needs history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify the changed files
+        id: classify
+        # Values go in through env, never pasted into the script.
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        # Standard library only; the system python, like symbol-presence-check.
+        run: python3 .github/scripts/docs_only.py
+
   # DEPENDABOT CANNOT REACH SOPS, so these two jobs could never pass on its PRs.
   # GitHub withholds repository secrets from dependabot by design -- a malicious
   # dependency update must not be able to exfiltrate them -- so SOPS_AGE_KEY arrives
@@ -463,7 +500,10 @@ jobs:
     # timeout is the failure #370 exists to prevent.
     # Whole-job e2e observed ~15 min; 45 is 3x headroom.
     timeout-minutes: 45
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')
+    # `changes` decides docs-only; `!cancelled()` keeps this job running if that check failed.
+    needs: changes
+    # Skips only on a docs_only=true from a changes job that SUCCEEDED; a failed check runs E2E.
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -531,8 +571,8 @@ jobs:
     # deployment and the stale-deployment recovery in deploy.py tears down the
     # other job's live deployment — surfacing as "manifest version validation
     # failed" (422) and "lease not active". Serializing keeps each job isolated.
-    needs: e2e-shell
-    if: always() && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'))
+    needs: [changes, e2e-shell]
+    if: ${{ always() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -56,6 +56,7 @@ from .api import (
 from .charter import Charter
 from .deployment_receipt import (
     CREATE_CONFLICT_MARKER,
+    create_refused_line,
     credential_binding_for,
     mark_create_response_received,
     mark_create_unresolved,
@@ -241,6 +242,18 @@ def _close_proven_orphan(client, dseq: str, key: str) -> bool:
 # (just-akash#267): a wider mutex would serialise the fleet's CI and still leave
 # a cross-ACCOUNT close reachable.
 STALE_RETRY_MIN_AGE_SECONDS = 15 * 60
+
+
+def report_create_refused(operation_id: str | None, error: BaseException) -> None:
+    """Say, bound to this operation, that the Console refused the create (Sentinel cbht79).
+
+    Only an AkashAPIError that is not an upstream timeout is the Console's own answer to
+    this request; a connection error, an unreadable response or a proxy timeout says
+    nothing about whether the create was refused, so it prints nothing and its caller
+    fails rather than skips.
+    """
+    if operation_id and isinstance(error, AkashAPIError) and not error.is_upstream_timeout():
+        print(create_refused_line(operation_id, error.status), flush=True)
 
 
 def report_outcome_complete(operation_id: str | None, exit_code: int) -> None:
@@ -586,19 +599,6 @@ def _bid_state(b) -> str:
     nested = b.get("bid", {})
     nested_state = nested.get("state", "?") if isinstance(nested, dict) else "?"
     return b.get("state", nested_state)
-
-
-def _backup_fallback_grace_s() -> int:
-    """Max seconds after order creation to keep waiting for a preferred bid
-    while open BACKUP bids are available (issue #14). Akash bids expire
-    ~5 min after the order opens, so a grace longer than that guarantees the
-    fallback pool is stale by the time phase 3 runs. Override with
-    JUST_AKASH_BACKUP_FALLBACK_S.
-    """
-    try:
-        return int(os.environ.get("JUST_AKASH_BACKUP_FALLBACK_S", "240"))
-    except ValueError:
-        return 240
 
 
 def _redeploy_poll_window() -> tuple[float, float, float]:
@@ -1046,7 +1046,7 @@ def _prepare_sdl_content(
     #
     # Stamped BEFORE validation so a bad rewrite fails here, against our own validator,
     # rather than as an opaque rejection from the Console API.
-    sdl_content, _run_keys = stamp_run(sdl_content, run_id or "")
+    sdl_content, _run_keys = _stamp_run_or_refuse(sdl_content, run_id or "")
     if _run_keys:
         _log(logging.DEBUG, f"provenance keys for this run: {_run_keys}")
 
@@ -1197,6 +1197,17 @@ def _sdl_placement_keys(sdl_path: str, gpu: bool) -> tuple[list[str], list[str]]
         k for k in _yaml_placement_keys(text) if k not in keys and charter_mod.is_ours_placement(k)
     ]
     return keys + unscanned, unscanned
+
+
+def _stamp_run_or_refuse(sdl_content: str, run_id: str) -> tuple[str, list[str]]:
+    """stamp_run, with its ValueError (a deployment reference left naming no placement group,
+    just-akash-mj9) turned into the RuntimeError every entry point reports, and a typed
+    SDL_ERROR. Raised before anything is created or updated."""
+    try:
+        return stamp_run(sdl_content, run_id)
+    except ValueError as e:
+        emit(Code.SDL_ERROR, "error", error_text(e))
+        raise RuntimeError(error_text(e)) from e
 
 
 def _stamp_charter_or_refuse(sdl_content: str, charter_id: str) -> tuple[str, list[str]]:
@@ -1720,6 +1731,7 @@ def deploy(
                     )
             else:
                 _log(logging.ERROR, f"Create deployment FAILED: {error_text(e)}")
+                report_create_refused(receipt_operation_id, e)
                 emit(
                     Code.DEPLOY_CREATE_FAILED,
                     "error",
@@ -2726,10 +2738,10 @@ def deploy(
     failed_providers: set[str] = set()
     lease_response = None
     # issue #19: one bounded re-deploy round. By the time a backup-only
-    # market reaches lease creation, the selected bid is already
-    # ~JUST_AKASH_BACKUP_FALLBACK_S old (bids expire ~5 min after the ORDER
-    # opens), so a single Console flap (e.g. the ~35s 'JWT has invalid
-    # claims' 400 — issue #18) can age the only bid past expiry. Re-fetching
+    # market reaches lease creation, the selected bid may already be most
+    # of the way to expiry (bids expire ~5 min after the ORDER opens), so a
+    # single Console flap (e.g. the ~35s 'JWT has invalid claims' 400 — issue
+    # #18) can age the only bid past expiry. Re-fetching
     # bids on the SAME order then finds nothing open — every bid shares the
     # order's clock. Only a NEW order gets fresh bids, so when the stale-bid
     # retry runs out of open bids: close the order, re-create it, and lease
@@ -3039,7 +3051,7 @@ def _restamp_run_for_update(client, dseq: str, sdl_content: str) -> str:
     if not ids:
         return sdl_content
     run_id = ids.pop()
-    sdl_content, stamped = stamp_run(sdl_content, run_id)
+    sdl_content, stamped = _stamp_run_or_refuse(sdl_content, run_id)
     validate_sdl(sdl_content)
     if stamped:
         _log(logging.INFO, f"RUN {run_id} re-stamped: {', '.join(stamped)}")

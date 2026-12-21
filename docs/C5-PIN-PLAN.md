@@ -1,5 +1,11 @@
 # akash-lease-core pin plan (C5 item 2)
 
+> **Historical — written 2026-08-23 (#180); no longer current.** The plan is finished:
+> `Digital-Frontier-LDA/akash-lease-core#13` closed on 2026-08-23, and the pin was bumped
+> v0.7.0 → v0.8.0 on 2026-08-25 (#206). The pin has moved on since: read the current one in
+> `pyproject.toml` (v0.18.0 at the time of this note). The "do not bump the pin" rule below
+> applied only until that release. Kept as a record.
+
 Tracks the planned bump of the `akash-lease-core` wheel pin in `pyproject.toml`
 from the currently pinned release to the release that carries the verified
 uniformity audit.

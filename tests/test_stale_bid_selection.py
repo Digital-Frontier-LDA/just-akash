@@ -2,7 +2,8 @@
 
 Covers the three fix layers:
 1. `_bid_state` / `_is_open_bid` extraction and the state filter in selection.
-2. The phase-2 grace cut when open BACKUP bids are available.
+2. The bounded two-window selection (the old phase-2 grace cut and its
+   JUST_AKASH_BACKUP_FALLBACK_S knob are gone, just-akash-412).
 3. The lease-creation retry against the next open bid on a stale-bid 400.
 """
 
@@ -11,7 +12,6 @@ from unittest.mock import patch
 import pytest
 
 from just_akash.deploy import (
-    _backup_fallback_grace_s,
     _bid_state,
     _is_open_bid,
     deploy,
@@ -103,12 +103,6 @@ class TestBidStateHelpers:
         # No state field at all → assume open (older API shapes).
         assert _is_open_bid({"id": {"provider": "akash1a"}})
 
-    def test_fallback_grace_env_override(self, monkeypatch):
-        monkeypatch.setenv("JUST_AKASH_BACKUP_FALLBACK_S", "99")
-        assert _backup_fallback_grace_s() == 99
-        monkeypatch.setenv("JUST_AKASH_BACKUP_FALLBACK_S", "not-a-number")
-        assert _backup_fallback_grace_s() == 240
-
 
 class TestSelectionSkipsStaleBids:
     @patch("just_akash.deploy.time")
@@ -172,7 +166,6 @@ class TestBoundedTwoWindowSelection:
         self, MockAPI, mock_time, tmp_path, monkeypatch, capsys
     ):
         """A fallback already observed in phase one is selectable at its boundary."""
-        monkeypatch.setenv("JUST_AKASH_BACKUP_FALLBACK_S", "10")
         client, sdl = _setup(
             MockAPI,
             mock_time,
@@ -197,7 +190,6 @@ class TestBoundedTwoWindowSelection:
         self, MockAPI, mock_time, tmp_path, monkeypatch, capsys
     ):
         """No backup bid → the grace cut must not fire (full patience kept)."""
-        monkeypatch.setenv("JUST_AKASH_BACKUP_FALLBACK_S", "10")
         client, sdl = _setup(
             MockAPI,
             mock_time,
