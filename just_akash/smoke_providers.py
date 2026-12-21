@@ -1090,7 +1090,9 @@ _NO_AUTH_RE = re.compile(r"\(401\)|\(403\)|UnauthorizedError|Invalid API key|[Uu
 # deployment FAILED — UPSTREAM TIMEOUT"), is not the create's refusal. So the prefix must
 # START its line, after at most _log's "[<ts>] " or cli.py's "Error: ": a 500 whose message
 # quotes a whole "Failed to create deployment: API Error (401)" never reads as a 401
-# (Sentinel al0mso).
+# (Sentinel al0mso). re.MULTILINE is needed: those lines follow others (DSEQ, bid logs) in
+# the output. A newline inside an upstream message can still start a line with the
+# prefix, so _deploy also treats statuses that disagree as unknown (Sentinel kbimvw).
 _CREATE_STATUS_RE = re.compile(
     r"^(?:\[[^\]\n]*\] )?(?:Error: )?"
     r"(?:Create deployment FAILED|Failed to create deployment): API Error \((\d{3})\)",
@@ -1257,6 +1259,12 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     refusal = out
     if receipt is not None and dseq_ref.get(RECEIPT_OUTCOME_KEY) != SETTLE_NOT_SUBMITTED:
         statuses = () if receipt_dseq else _CREATE_STATUS_RE.findall(out)
+        # Fail closed (Sentinel kbimvw): deploy.py's log line and cli.py's Error line carry
+        # the SAME status for one refused create. A second, different status means some of
+        # them are upstream text (the Console's message is passed verbatim and can hold a
+        # newline), so which one is the create's own is unknown: never a skip.
+        if len(set(statuses)) > 1:
+            statuses = ()
         refusal = " ".join(f"({status})" for status in statuses)
     # Insufficient Console credit is account-wide, not a provider fault: the
     # deployment create returns HTTP 402 and NOTHING is created on-chain. Surface
