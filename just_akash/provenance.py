@@ -198,7 +198,9 @@ _SCOPE_LINE_RE = re.compile(
     r"^(?P<ind>[ \t]+)(?P<key>[A-Za-z0-9._-]+):(?P<rest>(?:[ \t][^\n]*)?)$"
 )
 # Any other line that opens a mapping key, quoted or not, at any indent (it only sets scope).
-_ANY_KEY_RE = re.compile(r"^(?P<ind>[ \t]*)(?P<key>\"[^\"]*\"|'[^']*'|[^\s#'\"\-][^:#]*?):(?:[ \t]|$)")
+_ANY_KEY_RE = re.compile(
+    r"^(?P<ind>[ \t]*)(?P<key>\"[^\"]*\"|'[^']*'|[^\s#'\"\-][^:#]*?):(?:[ \t]|$)"
+)
 # A YAML anchor, alias or tag in front of a value: `&d {...}`, `!!map {...}`.
 _VALUE_PROPS_RE = re.compile(r"^[ \t]*(?:(?:&|!)[^\s{]*[ \t]+)*")
 

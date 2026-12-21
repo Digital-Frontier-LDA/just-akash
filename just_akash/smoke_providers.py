@@ -77,12 +77,12 @@ from ._e2e import (
 )
 from ._states import TERMINAL_DEPLOYMENT_STATES
 from .api import AkashConsoleAPI, _extract_dseq
-from .deployment_receipt import (
-    create_conflict_reported,
-    decode_receipt,
-    outcome_complete_reported,
+from .deployment_receipt import decode_receipt
+from .paid_create import (
+    OUTCOME_KEY as RECEIPT_OUTCOME_KEY,
 )
 from .paid_create import (
+    SETTLED,
     delete_receipt,
     receipt_environment,
     receipt_identity,
@@ -1087,7 +1087,7 @@ _NO_AUTH_RE = re.compile(r"\(401\)|\(403\)|UnauthorizedError|Invalid API key|[Uu
 def _report_receipt_unresolved(state: str, receipt_path: Path, operation_id: str) -> None:
     """Say that the receipt was read but leaves the create's outcome open (just-akash-xoo)."""
     print(
-        f"  {RED}{RECEIPT_UNKNOWN}{RESET}: receipt reads {state} with no recorded outcome "
+        f"  {RED}{RECEIPT_UNKNOWN}{RESET}: receipt reads {state} and is not settled "
         f"(receipt {receipt_path}, operation {operation_id}). Whether a paid deployment "
         "exists is unknown: the receipt stays for the upload and the sweep.",
         flush=True,
@@ -1196,31 +1196,25 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
                 credential=receipt.get("credential_binding"),
             )
             dseq_ref["dseq"] = receipt_dseq
-            recovered = None
+            dseq_ref.pop(RECEIPT_OUTCOME_KEY, None)
             if receipt_dseq is None:
-                recovered = reconcile_receipt(
-                    receipt_path, operation_id, started_at, dseq_ref, output=out
-                )
+                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
         except Exception as exc:
             # The receipt exists but could not be read, or reconciliation failed. A paid
             # deployment may exist, so this is never a market or credential skip (#376).
             _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
             return None, RECEIPT_UNKNOWN
-        # just-akash-xoo: no exception, but the receipt still cannot say what happened. A
-        # create_unresolved receipt means Console answered "already exists"; a submitting
-        # receipt without this operation's completion line (or with the conflict marker)
-        # means the deploy did not finish and say how. Either way a deployment may exist,
-        # so the output below must not turn it into a skip. Only the create's own 402/401
-        # leaves submitting with nothing created, so that response keeps its note.
-        if receipt_dseq is None and recovered is None:
-            state = receipt["state"]
-            unfinished = state == "submitting" and (
-                not outcome_complete_reported(out, operation_id) or create_conflict_reported(out)
-            )
-            refused = bool(_NO_CREDIT_RE.search(out) or _NO_AUTH_RE.search(out))
-            if state == "create_unresolved" or (unfinished and not refused):
-                _report_receipt_unresolved(state, receipt_path, operation_id)
-                return None, RECEIPT_UNKNOWN
+        # just-akash-xoo and its review: no exception, but unless settle_receipt
+        # positively settled the receipt (never sent, nothing active since the run
+        # started, or the one match verified closed), a deployment may exist. Nothing in
+        # the output may then turn it into a skip: not a 402/401 line (it can come from
+        # the orphan lookup after a timed-out create, or follow an "already exists"
+        # conflict), and not a no-bid line. create_unresolved, the conflict marker, a
+        # missing completion line, an unreadable census, several matches or a failed
+        # close all land here.
+        if receipt_dseq is None and dseq_ref.get(RECEIPT_OUTCOME_KEY) not in SETTLED:
+            _report_receipt_unresolved(receipt["state"], receipt_path, operation_id)
+            return None, RECEIPT_UNKNOWN
     # findall + [-1], never search: on the stale-bid path (issue #19) deploy closes
     # the original order and re-creates a fresh one, printing BOTH dseqs. The LAST
     # is the live lease; the first is already closed. Taking the first would test a
@@ -2544,12 +2538,6 @@ def main() -> int:
     _print_matrix(rows, records)
     print()
 
-    # Insufficient credit is not a provider verdict at all — nothing was tested.
-    # Exit clean (0) so the scheduled run is a no-op, not a red failure.
-    if credit_exhausted:
-        print(f"{YELLOW}SMOKE TEST SKIPPED{RESET}: insufficient Console credit to deploy probes.")
-        return 0
-
     # The gate trips only on a TOOLING regression (a feature broken on a healthy lease)
     # or the mass-lease-down safety valve. LEASE-DOWN is fleet-wide provider infra and
     # is NON-GATING (a quarantined provider's proven update stall is demoted too) — but
@@ -2567,6 +2555,16 @@ def main() -> int:
                 f"{YELLOW}[NON-GATING]{RESET} {p}: {', '.join(demoted)} — provider-"
                 "reliability failure (lease-down / quarantined stall), tracked but NOT gating"
             )
+    # Insufficient credit is not a provider verdict at all — nothing more was tested.
+    # Exit clean (0) so the scheduled run is a no-op, not a red failure — but only when
+    # nothing tested BEFORE the credit ran out failed. #376 review: provider A's
+    # receipt-unknown FAIL followed by provider B's NO-CREDIT returned 0 here, before A
+    # was evaluated, which hid a create whose deployment may still exist.
+    if credit_exhausted and not failed:
+        print(f"{YELLOW}SMOKE TEST SKIPPED{RESET}: insufficient Console credit to deploy probes.")
+        return 0
+    if credit_exhausted:
+        print(f"{YELLOW}insufficient Console credit{RESET}: later providers were not tested.")
     if failed:
         reason = (
             "fleet-wide simultaneous LEASE-DOWN — likely a just-akash manifest/deploy bug"

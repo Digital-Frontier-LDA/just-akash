@@ -1,15 +1,18 @@
 """#376: provider smoke must not hide a failed receipt read or reconciliation.
 
 Every deployment call is faked: _run, receipt_identity and reconcile_receipt are
-patched, so nothing here can create, fund or close a deployment.
+patched, or (in the xoo section) the chain census, corroboration and destroy are, so
+nothing here can create, fund or close a deployment.
 """
 
 from __future__ import annotations
 
 import subprocess
+import sys
+import time
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -165,64 +168,243 @@ def test_an_interrupt_before_any_receipt_is_quiet(tmp_path, capsys):
     assert "receipt-unknown" not in capsys.readouterr().out
 
 
-# just-akash-xoo: no exception, but the receipt still leaves the create's outcome open.
+# just-akash-xoo and its Sentinel review (cb045095): a receipt that settle_receipt did not
+# positively settle is receipt-unknown, whatever the output says. These run the REAL
+# reconciler (paid_create.settle_receipt) against real receipt files; only the chain census,
+# the corroboration read and the destroy are fakes.
 
-def _state(state: str):
-    data = {"expected_owner": OWNER, "group_population": [], "state": state}
-    return data, None
+STAMPED_SDL = """version: "2.0"
+services:
+  app:
+    image: example.invalid/app@sha256:deadbeef
+profiles:
+  placement:
+    just-akash-probe.abc123def456:
+      pricing:
+        app:
+          denom: uact
+          amount: 10000
+deployment:
+  app:
+    just-akash-probe.abc123def456:
+      profile: app
+"""
+NO_BID_LINE = "NO BID FROM 1 allowlisted provider(s)"
+AUTH = "API Error (401): Invalid API key"
 
 
-NO_BID = "NO BID FROM 1 allowlisted provider(s)"
-DONE = f"DEPLOY OUTCOME COMPLETE operation={OPERATION} exit=1"
+def _done(operation_id: str) -> str:
+    from just_akash.deployment_receipt import outcome_complete_line
+
+    return outcome_complete_line(operation_id, 1)
 
 
-def _settled(receipt, state: str, stdout: str):
-    return _deploy(
-        receipt,
-        stdout=stdout,
-        receipt_identity={"return_value": _state(state)},
-        reconcile_receipt={"return_value": None},
-        _record_no_bid_evidence={"return_value": None},
+def _census(monkeypatch, mode: str) -> Mock:
+    """The chain as settle_receipt sees it. Returns the destroy fake."""
+    from just_akash import paid_create
+
+    fresh = int(time.time() * 1000) + 60_000
+    rows = {
+        "unavailable": None,
+        "empty": [],
+        "one": [{"id": {"owner": OWNER, "dseq": str(fresh)}}],
+        "two": [{"id": {"dseq": str(fresh)}}, {"id": {"dseq": str(fresh + 1)}}],
+    }["one" if mode in ("cleaned", "failed-cleanup", "uncorroborated") else mode]
+    monkeypatch.setattr(paid_create.chain, "list_active_deployments", Mock(return_value=rows))
+
+    def corroborate(_owner, _dseq, population):
+        return [] if mode == "uncorroborated" else population
+
+    monkeypatch.setattr(
+        paid_create.chain,
+        "corroborated_deployment_group_population",
+        Mock(side_effect=corroborate),
+    )
+    destroy = Mock(return_value=mode != "failed-cleanup")
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+    return destroy
+
+
+def _real_deploy(tmp_path, monkeypatch, *, state: str, stdout, census: str = "empty"):
+    """Run smoke's _deploy with a fake child that leaves a real receipt in `state`."""
+    from just_akash.deployment_receipt import (
+        mark_create_unresolved,
+        mark_submitting,
+        prepare_receipt,
     )
 
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    destroy = _census(monkeypatch, census)
 
-def test_create_unresolved_is_unknown_not_a_skip(receipt, capsys):
-    """Console answered "already exists": a deployment may exist whatever else the
-    output says, even a credit refusal."""
-    for stdout in (NO_BID + "\n" + DONE, CREDIT):
-        assert _settled(receipt, "create_unresolved", stdout) == (None, sp.RECEIPT_UNKNOWN)
-    assert "reads create_unresolved" in capsys.readouterr().out
+    def child(command, env=None, timeout=None):
+        value = dict(zip(command, command[1:], strict=False))
+        path, op = value["--receipt-path"], value["--receipt-operation-id"]
+        prepared = prepare_receipt(path, operation_id=op, owner=OWNER, sdl_content=STAMPED_SDL)
+        if state != "prepared":
+            submitting = mark_submitting(*prepared)
+            if state == "create_unresolved":
+                mark_create_unresolved(*submitting, reason="already_exists")
+        return subprocess.CompletedProcess(command, 1, stdout(op), "")
+
+    monkeypatch.setattr(sp, "_run", child)
+    monkeypatch.setattr(sp, "_record_no_bid_evidence", lambda *a, **k: None)
+    monkeypatch.setattr(sp, "_chain_bids_exist", Mock(side_effect=AssertionError("no chain read")))
+    dseq_ref: dict = {}
+    dseq, note = sp._deploy("sdl", "akash1prov", dseq_ref)
+    return dseq, note, destroy, dseq_ref
 
 
-def test_submitting_without_the_completion_line_is_unknown(receipt, capsys):
-    """The deploy did not finish and say how, so its no-bid text is not evidence."""
-    assert _settled(receipt, "submitting", NO_BID) == (None, sp.RECEIPT_UNKNOWN)
-    out = capsys.readouterr().out
-    assert "reads submitting" in out and str(receipt) in out and OPERATION in out
-
-
-def test_another_operations_completion_line_does_not_count(receipt):
-    other = "DEPLOY OUTCOME COMPLETE operation=provider-smoke-0000000000000000 exit=1"
-    assert _settled(receipt, "submitting", NO_BID + "\n" + other) == (None, sp.RECEIPT_UNKNOWN)
-
-
-def test_submitting_with_the_conflict_marker_is_unknown(receipt):
+def test_a_conflict_is_unknown_even_beside_a_credit_or_auth_line(tmp_path, monkeypatch, capsys):
+    """Finding 1: the conflict marker prints before the receipt write can fail, so a
+    submitting receipt with the marker, a completion line and a 402/401 diagnostic is
+    still unknown. The census is never read."""
     from just_akash.deployment_receipt import CREATE_CONFLICT_MARKER
 
-    stdout = CREATE_CONFLICT_MARKER + "\n" + NO_BID + "\n" + DONE
-    assert _settled(receipt, "submitting", stdout) == (None, sp.RECEIPT_UNKNOWN)
+    for index, extra in enumerate((CREDIT, AUTH)):
+        sub = tmp_path / str(index)
+        sub.mkdir()
+        _, note, destroy, ref = _real_deploy(
+            sub,
+            monkeypatch,
+            state="submitting",
+            stdout=lambda op, x=extra: f"{CREATE_CONFLICT_MARKER}\n{x}\n{_done(op)}",
+            census="one",
+        )
+        assert note == sp.RECEIPT_UNKNOWN, extra
+        destroy.assert_not_called()
+        assert ref["receipt_path"].exists()
+    assert "reads submitting and is not settled" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    ("stdout", "note"),
-    [(CREDIT, "no-credit"), ("API Error (401): Invalid API key", "no-auth")],
-)
-def test_the_creates_own_refusal_keeps_its_note(receipt, stdout, note):
-    """A 402 or 401 from the create leaves submitting with nothing created."""
-    assert _settled(receipt, "submitting", stdout) == (None, note)
+def test_create_unresolved_is_unknown_beside_a_credit_line(tmp_path, monkeypatch):
+    _, note, destroy, ref = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="create_unresolved",
+        stdout=lambda op: f"{CREDIT}\n{_done(op)}",
+        census="empty",
+    )
+    assert note == sp.RECEIPT_UNKNOWN
+    destroy.assert_not_called()
 
 
-def test_a_finished_deploy_keeps_the_output_classification(receipt):
-    """With this operation's completion line, reconciliation already ran its census;
-    the no-bid note stands."""
-    assert _settled(receipt, "submitting", NO_BID + "\n" + DONE) == (None, "no-bid")
+def test_a_timed_out_create_then_a_401_from_the_orphan_lookup_is_unknown(tmp_path, monkeypatch):
+    """Finding 1: no completion line, only a 401 printed later by the orphan lookup.
+    That 401 is not evidence about this create."""
+    _, note, destroy, _ = _real_deploy(
+        tmp_path, monkeypatch, state="submitting", stdout=lambda op: AUTH, census="empty"
+    )
+    assert note == sp.RECEIPT_UNKNOWN
+    destroy.assert_not_called()
+
+
+@pytest.mark.parametrize("census", ["unavailable", "two", "failed-cleanup", "uncorroborated"])
+def test_completion_with_an_unsettled_census_is_unknown(tmp_path, monkeypatch, census):
+    """Finding 2: the completion line also follows a handled failure. An unreadable
+    census, two matches, a failed close or an uncorroborated candidate leave the receipt
+    pending, so the no-bid line must not become a skip."""
+    _, note, _, ref = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: f"{NO_BID_LINE}\n{_done(op)}",
+        census=census,
+    )
+    assert note == sp.RECEIPT_UNKNOWN
+    assert ref["receipt_path"].exists(), "an unsettled receipt is kept"
+
+
+def test_a_failed_close_keeps_the_dseq_for_the_providers_cleanup(tmp_path, monkeypatch):
+    _, note, destroy, ref = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: f"{NO_BID_LINE}\n{_done(op)}",
+        census="failed-cleanup",
+    )
+    assert note == sp.RECEIPT_UNKNOWN
+    destroy.assert_called_once()
+    assert ref["dseq"], "the unclosed match stays on the carrier for the finally"
+
+
+@pytest.mark.parametrize(("census", "closes"), [("empty", 0), ("cleaned", 1)])
+def test_a_settled_census_keeps_the_output_classification(tmp_path, monkeypatch, census, closes):
+    """Finding 2 controls: nothing active since the run started, or the one match closed
+    and verified closed. Then the no-bid note stands."""
+    _, note, destroy, ref = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: f"{NO_BID_LINE}\n{_done(op)}",
+        census=census,
+    )
+    assert note == "no-bid"
+    assert destroy.call_count == closes
+    if closes:
+        assert not ref["receipt_path"].exists(), "a verified close deletes the receipt"
+
+
+def test_a_402_with_a_settled_census_is_still_a_credit_skip(tmp_path, monkeypatch):
+    """The refusal keeps its note only with evidence about this create: the deploy
+    finished, and the census shows nothing of ours active."""
+    _, note, _, _ = _real_deploy(
+        tmp_path,
+        monkeypatch,
+        state="submitting",
+        stdout=lambda op: f"{CREDIT}\n{_done(op)}",
+        census="empty",
+    )
+    assert note == "no-credit"
+
+
+def test_a_receipt_never_marked_submitting_keeps_the_credit_skip(tmp_path, monkeypatch):
+    _, note, destroy, _ = _real_deploy(
+        tmp_path, monkeypatch, state="prepared", stdout=lambda op: CREDIT, census="unavailable"
+    )
+    assert note == "no-credit"
+    destroy.assert_not_called()
+
+
+# Finding 3: a later credit skip must not mask an earlier failure.
+
+
+def _run_main(tmp_path, monkeypatch, rows_by_provider: dict) -> int:
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    providers = list(rows_by_provider)
+    argv = ["smoke", "--no-sweep"]
+    for p in providers:
+        argv += ["--provider", p]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setenv("AKASH_API_KEY", "not-a-real-key")
+    monkeypatch.delenv("SMOKE_TELEMETRY_FILE", raising=False)
+    monkeypatch.delenv("SMOKE_BENCHMARK_FILE", raising=False)
+    monkeypatch.setattr(sp, "_generate_keypair", lambda: str(keys / "id_ed25519"))
+    monkeypatch.setattr(sp, "_quarantined_providers", lambda: set())
+    monkeypatch.setattr(sp, "sweep_orphan_probes", Mock(side_effect=AssertionError("no sweep")))
+
+    def row(deploy: str) -> dict:
+        out = dict.fromkeys(sp.FEATURES, "-")
+        out["deploy"] = deploy
+        return out
+
+    tested: list[str] = []
+
+    def smoke_provider(provider, *_a, **_k):
+        tested.append(provider)
+        return row(rows_by_provider[provider])
+
+    monkeypatch.setattr(sp, "smoke_provider", smoke_provider)
+    rc = sp.main()
+    assert tested == providers[: len(tested)]
+    return rc
+
+
+def test_an_earlier_unknown_failure_is_not_masked_by_a_later_credit_skip(tmp_path, monkeypatch):
+    assert _run_main(tmp_path, monkeypatch, {"akash1a": "FAIL", "akash1b": "NO-CREDIT"}) == 1
+
+
+def test_credit_exhaustion_alone_still_exits_clean(tmp_path, monkeypatch):
+    assert _run_main(tmp_path, monkeypatch, {"akash1b": "NO-CREDIT", "akash1c": "PASS"}) == 0

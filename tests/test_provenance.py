@@ -626,7 +626,9 @@ def test_a_key_outside_placement_and_deployment_is_data_and_stays():
 def test_key_colon_brace_without_a_space_is_a_scalar_not_a_key():
     """`key:{...}` with no space after the colon is a plain scalar in YAML."""
     sdl = _MJ9_BASE + "deployment:\n  web:\n    just-akash-runner:\n      profile: web\n"
-    sdl = sdl.replace("    image: x\n", "    image: x\n    command:\n      - just-akash-runner:{a}\n")
+    sdl = sdl.replace(
+        "    image: x\n", "    image: x\n    command:\n      - just-akash-runner:{a}\n"
+    )
     out, _ = stamp_run(sdl, RUN)
     assert "      - just-akash-runner:{a}\n" in out
 
