@@ -957,9 +957,10 @@ def main():
             )
             sys.exit(2)
         # --no-backup-fallback with NO preferred tier would INVERT its own promise. deploy()
-        # computes has_allowlist = bool(preferred or backup); emptying backup while preferred
-        # is also empty makes that False, which means "no allowlist -- accept a bid from any
-        # of our providers" (owned-only since just-akash-nke). The flag would then take a
+        # computes named_allowlist = bool(preferred or backup) from the tiers the caller NAMED;
+        # emptying backup while preferred is also empty makes that False, which means "no
+        # allowlist -- accept a bid from any of our providers" (owned-only since
+        # just-akash-nke). The flag would then take a
         # deploy that was constrained to the backup tier and let it land on a provider
         # nobody named.
         #

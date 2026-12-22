@@ -985,12 +985,37 @@ def _refuse_open_auction(wallet, client) -> None:
     )
 
 
+def _refuse_duplicate_keys(root) -> None:
+    """Refuse a mapping that repeats a key, a '<<' merge key included. PyYAML keeps the LAST
+    of two (so gpu units 1 then 0 counts 0) while js-yaml keeps the first or throws: where
+    parsers disagree on what the SDL asks for, the GPU count must not pick a side
+    (just-akash-nke, Claude delta read F1)."""
+    seen: set[int] = set()
+    stack = [root] if root is not None else []
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            keys = set()
+            for key, value in node.value:
+                if isinstance(key, yaml.ScalarNode):
+                    if (key.tag, key.value) in keys:
+                        raise ValueError(f"the SDL repeats the key {key.value!r} in one mapping")
+                    keys.add((key.tag, key.value))
+                stack.extend((key, value))
+        elif isinstance(node, yaml.SequenceNode):
+            stack.extend(node.value)
+
+
 def _sdl_gpu_units(path: str | None = None, *, text: str | None = None) -> int:
     """Total GPU units over every compute profile of the SDL (a file, or the prepared text).
     Raises on anything it cannot read: the caller treats that as a GPU deploy (fail closed)."""
     if text is None:
         with open(str(path), encoding="utf-8") as fh:
             text = fh.read()
+    _refuse_duplicate_keys(yaml.compose(text, Loader=yaml.SafeLoader))
     doc = yaml.safe_load(text)
     if not isinstance(doc, dict):
         raise ValueError("the SDL is not a mapping")
@@ -3377,7 +3402,7 @@ def deploy_main():
             file=sys.stderr,
         )
         sys.exit(2)
-    # Without a preferred tier this flag inverts its own promise: has_allowlist becomes False
+    # Without a preferred tier this flag inverts its own promise: named_allowlist becomes False
     # and deploy() accepts a bid from any of our providers. Same guard as cli.py -- both entry
     # points reach the same deploy(). Raised by Copilot on #145.
     if args.no_backup_fallback and not _resolve_tier(args.preferred_providers, "AKASH_PROVIDERS"):
