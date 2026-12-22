@@ -298,6 +298,37 @@ def test_a_policy_refusal_emits_config_error(
     codes = [e.get("code") for e in events]
     assert codes == ["CONFIG_ERROR"], codes
     assert events[0].get("level") == "error"
+    # GA on 19:35Z: name what caused it, so the run shows which candidate to fix.
+    context = events[0].get("context") or {}
+    if case == "ci_only_backup":
+        assert context.get("provider") == FALLBACK_1, context
+        assert context.get("refused_providers") == 1, context
+    else:
+        assert context.get("option") == "--allow-third-party-providers", context
+
+
+def test_runner_pool_fails_at_once_on_config_error():
+    # GA on 19:35Z: a policy refusal fails the pool at once, without the three retries.
+    # In the attempt loop, CONFIG_ERROR is in the typed-code arm, which exits 1; the
+    # unclassified fall-through (the one that retries) is only for unknown codes.
+    import pathlib
+
+    text = (
+        pathlib.Path(__file__).resolve().parents[1] / ".github/workflows/runner-pool.yml"
+    ).read_text()
+    lines = text.splitlines()
+    arm = next(
+        i
+        for i, line in enumerate(lines)
+        if "CONFIG_ERROR" in line and line.strip().endswith(")") and "|" in line
+    )
+    body = []
+    for line in lines[arm + 1 :]:
+        if line.strip() == ";;":
+            break
+        body.append(line.strip())
+    assert any(b.endswith("exit 1") for b in body), body
+    assert not any(b.endswith("continue") for b in body), body
 
 
 def test_the_gpu_counting_code_is_gone():
