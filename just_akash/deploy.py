@@ -985,8 +985,12 @@ def _refuse_open_auction(wallet, client) -> None:
     )
 
 
+_YAML_KEY_TAGS = frozenset({"tag:yaml.org,2002:str", "tag:yaml.org,2002:merge"})
+
+
 def _refuse_duplicate_keys(root) -> None:
-    """Refuse a mapping that repeats a key, a '<<' merge key included. PyYAML keeps the LAST
+    """Refuse a mapping that repeats a key, a '<<' merge key included, or has a key that is
+    not a plain string (Claude delta read of d29d8a56). PyYAML keeps the LAST
     of two (so gpu units 1 then 0 counts 0) while js-yaml keeps the first or throws: where
     parsers disagree on what the SDL asks for, the GPU count must not pick a side
     (just-akash-nke, Claude delta read F1)."""
@@ -1000,11 +1004,14 @@ def _refuse_duplicate_keys(root) -> None:
         if isinstance(node, yaml.MappingNode):
             keys = set()
             for key, value in node.value:
-                if isinstance(key, yaml.ScalarNode):
-                    if (key.tag, key.value) in keys:
-                        raise ValueError(f"the SDL repeats the key {key.value!r} in one mapping")
-                    keys.add((key.tag, key.value))
-                stack.extend((key, value))
+                # Only a plain string (or a '<<' merge) is a key every parser reads alike:
+                # PyYAML folds yes/on/true, 1/0x1 and null/~ into one key, js-yaml does not.
+                if not isinstance(key, yaml.ScalarNode) or key.tag not in _YAML_KEY_TAGS:
+                    raise ValueError("the SDL has a mapping key that is not a plain string")
+                if key.value in keys:
+                    raise ValueError(f"the SDL repeats the key {key.value!r} in one mapping")
+                keys.add(key.value)
+                stack.append(value)
         elif isinstance(node, yaml.SequenceNode):
             stack.extend(node.value)
 
