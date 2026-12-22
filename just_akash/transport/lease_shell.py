@@ -67,6 +67,13 @@ _FRAME_RESIZE = _core.RESIZE
 # Printed by a stdin-fed command as its first output (#67): the provider only relays
 # stdin once the exec stream is attached, and its first stdout frame proves that.
 _STDIN_READY = "JA_STDIN_READY_"
+# Printed by the same command only after it has succeeded: the write is confirmed by
+# this marker, never by an exit code alone (the #85 shim can report a null one as 0).
+_STDIN_DONE = "JA_STDIN_DONE_"
+# websockets logs every outgoing frame at DEBUG (AKASH_DEBUG=1 turns DEBUG on), and a
+# stdin frame carries the payload, so the stdin path's connection logs only warnings.
+_QUIET_WS_LOGGER = logging.getLogger("just_akash.transport.lease_shell.stdin_ws")
+_QUIET_WS_LOGGER.setLevel(logging.WARNING)
 # Stdin chunk size per 104 frame (each frame is base64 in a JSON envelope).
 _STDIN_CHUNK = 32 * 1024
 
@@ -863,9 +870,10 @@ class LeaseShellTransport(Transport):
         byte count (#67; it used to be ``echo <base64> | base64 -d`` in ``cmd2=``).
         Stdin is sent only after the command's ready marker arrives, because stdin
         sent before the exec stream is attached is silently dropped (measured live:
-        ``head -c <n>`` read 0 bytes). The write is ``umask 077`` + ``chmod 600``,
-        and the remote command fails unless the file holds exactly the bytes sent,
-        so a lost or short stdin raises here instead of leaving an empty file.
+        ``head -c <n>`` read 0 bytes). The file is private before any byte is
+        written, and the write counts only once the command prints its completion
+        marker after a byte-count check, so a lost or short stdin raises here
+        instead of leaving an empty file.
         ``_inject_and_read`` in the smoke reads the file back as a second check.
         """
         if self._service is None:
@@ -877,14 +885,20 @@ class LeaseShellTransport(Transport):
             if rc != 0:
                 raise RuntimeError(f"Failed to create directory for {remote_path}: exit {rc}")
 
-        # `umask 077` so the redirect CREATES the file 0600 — the secret is never
-        # briefly world-/group-readable before chmod. The explicit chmod covers a
-        # `remote_path` that PRE-EXISTED with looser perms (`>` keeps its mode). The
-        # final test makes the command fail unless every byte arrived.
+        # Private before any secret byte exists: `umask 077` makes a NEW file 0600, and
+        # `: >` empties a PRE-EXISTING one (whose mode `>` would keep) so the chmod
+        # runs on an empty file, before the write. The final test makes the command
+        # fail unless every byte arrived.
         data = content.encode("utf-8")
         path = shlex.quote(remote_path)
+        private = f"umask 077; : > {path} && chmod 600 {path}"
+        if not data:  # no stdin needed; `head -c 0` is not portable (BSD head refuses it)
+            rc = self._exec_shell_command(private)
+            if rc != 0:
+                raise RuntimeError(f"Failed to write {remote_path}: exit {rc}")
+            return
         shell_cmd = (
-            f"umask 077; head -c {len(data)} > {path} && chmod 600 {path} && "
+            f"{private} && head -c {len(data)} > {path} && "
             f'[ "$(wc -c < {path} | tr -d " ")" = "{len(data)}" ]'
         )
         rc = self._exec_with_stdin_command(shell_cmd, data)
@@ -967,6 +981,57 @@ class LeaseShellTransport(Transport):
             elif code == _FRAME_FAILURE:
                 raise RuntimeError("the provider reported a failure before stdin was ready")
 
+    def _await_stdin_done(self, ws, done: str) -> int:
+        """After the payload is sent: 0 once the command prints ``done``, else non-zero.
+
+        Success needs the command's own completion marker; an exit code alone is not
+        trusted (the #85 shim reports a null one as 0). The marker's stdout frame may
+        trail the result frame (the cold-stdout race, #12), so after a result we keep
+        reading for a short grace. Raises when the outcome is unknown; never retries,
+        because the payload was already sent.
+        """
+        seen = b""
+        want = done.encode("ascii")
+        rc: int | None = None
+        deadline: float | None = None
+        while True:
+            timeout = self._config.recv_timeout
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+            try:
+                frame = self._recv_proxy_message(ws, timeout=timeout)
+            except (ConnectionClosedOK, TimeoutError):
+                break
+            except ConnectionClosedError as exc:
+                if rc is not None:
+                    break
+                raise RuntimeError(
+                    "the session ended after the payload was sent, before the write "
+                    "was confirmed; its outcome is unknown, so retry the inject"
+                ) from exc
+            if not frame:
+                continue
+            code, payload = frame[0], frame[1:]
+            if code == _FRAME_STDOUT:
+                seen = (seen + payload)[-(len(want) * 4) :]
+                if want in seen:
+                    return 0
+            elif code == _FRAME_RESULT:
+                try:
+                    rc = _core.parse_result_exit_code(payload)
+                except _core.MalformedResultFrame:
+                    rc = None
+                if rc:  # a real non-zero exit: the command failed
+                    return rc
+                deadline = time.monotonic() + max(2.0, self._config.result_grace_s)
+            elif code == _FRAME_FAILURE:
+                raise RuntimeError("the provider reported a failure while writing stdin")
+        if rc is None and deadline is None:
+            raise RuntimeError("the write was never confirmed (no completion marker or result)")
+        return 1  # a result with exit 0 or unknown, but no completion marker
+
     def _exec_with_stdin_command(self, shell_command: str, stdin_data: bytes) -> int:
         """Run ``shell_command`` with ``stdin_data`` on its stdin, off the URL (#67).
 
@@ -977,8 +1042,9 @@ class LeaseShellTransport(Transport):
 
         while attempts < MAX_RECONNECT_ATTEMPTS:
             jwt = self._fetch_jwt()
-            token = _STDIN_READY + secrets.token_hex(8)
-            wrapped = f"printf '%s\\n' {token}; {shell_command}"
+            nonce = secrets.token_hex(8)
+            token, done = _STDIN_READY + nonce, _STDIN_DONE + nonce
+            wrapped = f"printf '%s\\n' {token}; {shell_command} && printf '%s\\n' {done}"
             shell_url = self._build_shell_url_sh_c(shell_command=wrapped, stdin=True)
             proxy_url = self._get_proxy_ws_url()
             ssl_ctx = ssl.create_default_context()
@@ -991,6 +1057,7 @@ class LeaseShellTransport(Transport):
                     open_timeout=30,
                     ping_interval=30,
                     ping_timeout=20,
+                    logger=_QUIET_WS_LOGGER,
                 ) as ws:
                     connect_msg = self._build_proxy_connect_msg(shell_url, jwt)
                     ws.send(connect_msg)
@@ -1005,9 +1072,8 @@ class LeaseShellTransport(Transport):
                         frame = bytes([_FRAME_STDIN]) + chunk
                         ws.send(self._proxy_frame_msg(shell_url, jwt, frame))
 
-                    result = self._pump_frames(ws)
-                    if result is not None:
-                        return result
+                    # The payload is out: from here on, never reconnect and resend it.
+                    return self._await_stdin_done(ws, done)
             except RuntimeError as exc:
                 if _is_auth_expiry_message(str(exc)):
                     pass
