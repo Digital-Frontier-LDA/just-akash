@@ -13,6 +13,7 @@ addresses only (public DNS, 2026-12-22), so the guard needs no exception.
 from __future__ import annotations
 
 import http.server
+import ssl
 import threading
 import urllib.request
 
@@ -37,6 +38,7 @@ def no_network(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", _record)
     monkeypatch.setattr(pc._OPENER, "open", _record, raising=False)
+    monkeypatch.setattr(sp._SMOKE_OPENER, "open", _record, raising=False)
     return calls
 
 
@@ -84,7 +86,7 @@ def test_a_public_ingress_host_is_fetched_through_the_checked_opener(monkeypatch
         seen.append(getattr(req, "full_url", req))
         return _Resp()
 
-    monkeypatch.setattr(pc._OPENER, "open", _open, raising=False)
+    monkeypatch.setattr(sp._SMOKE_OPENER, "open", _open, raising=False)
     assert sp._fetch("lease123.ingress.h4i-dedicated.eu-sw-2.digitalfrontier.so") == "baseline-ok"
     assert seen == ["http://lease123.ingress.h4i-dedicated.eu-sw-2.digitalfrontier.so/"]
 
@@ -123,3 +125,42 @@ def test_an_ingress_redirect_into_private_space_is_not_followed(monkeypatch) -> 
         srv.shutdown()
         srv.server_close()
     assert hits == ["/"], hits
+
+
+def test_the_ingress_fetch_verifies_tls_certificates() -> None:
+    """CodeRabbit on #559: provider_capacity's opener deliberately skips certificate
+    checks (capacity endpoints are self-signed and carry no secret). The smoke's
+    ingress fetch used plain urlopen, which verifies, so an HTTPS redirect from the
+    ingress must still meet a verifying context, and keep n6p's redirect check."""
+    opener = sp._SMOKE_OPENER
+    assert opener is not pc._OPENER
+    handlers = getattr(opener, "handlers")  # noqa: B009 (OpenerDirector's untyped list)
+    https = [h for h in handlers if isinstance(h, urllib.request.HTTPSHandler)]
+    assert https, "no HTTPS handler"
+    for h in https:
+        ctx = getattr(h, "_context", None)
+        if ctx is not None:
+            assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    assert any(isinstance(h, pc._CheckedRedirects) for h in handlers)
+
+
+def test_the_ingress_fetch_does_not_use_the_unverified_capacity_opener(monkeypatch) -> None:
+    monkeypatch.setattr(pc.socket, "getaddrinfo", _resolves_to("213.146.212.69"))
+
+    def _unverified(*a, **k):
+        raise AssertionError("the smoke fetched through the non-verifying capacity opener")
+
+    monkeypatch.setattr(pc._OPENER, "open", _unverified, raising=False)
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"marker"
+
+    monkeypatch.setattr(sp._SMOKE_OPENER, "open", lambda req, timeout=None: _Resp(), raising=False)
+    assert sp._fetch("lease123.ingress.provider.example.com") == "marker"
