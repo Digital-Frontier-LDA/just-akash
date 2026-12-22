@@ -280,13 +280,15 @@ def test_a_policy_refusal_emits_config_error(
     monkeypatch.setenv("AKASH_DIAGNOSTICS", "json")
     _client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I)
     capsys.readouterr()
-    kwargs = (
-        {"allow_third_party_providers": True}
-        if case == "opt_out_flag"
-        else {"backup_providers": [FALLBACK_1]}
-    )
     with pytest.raises(RuntimeError):
-        deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, **kwargs)
+        if case == "opt_out_flag":
+            deploy(
+                sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, allow_third_party_providers=True
+            )
+        else:
+            deploy(
+                sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, backup_providers=[FALLBACK_1]
+            )
     events = []
     for line in capsys.readouterr().err.splitlines():
         try:
