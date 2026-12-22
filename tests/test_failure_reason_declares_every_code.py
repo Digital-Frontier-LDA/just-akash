@@ -1,0 +1,170 @@
+"""Pin: workflow_call.outputs.failure_reason must declare every Code member.
+
+`just_akash/_diagnostics.py`'s `Code` is the closed vocabulary of deploy
+failure reasons. `.github/workflows/runner-pool.yml` declares what a caller
+may actually see in one sentence of the failure_reason description:
+"One of ... — or empty on success." That sentence must name every Code member
+(GH #392, GA ruling D-20261222-153 (b)). Later paragraphs of the same description
+mention names again as prose; prose is not the declaration.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+from just_akash._diagnostics import Code
+
+REPO = Path(__file__).resolve().parents[1]
+WORKFLOW = REPO / ".github" / "workflows" / "runner-pool.yml"
+
+# One whole UPPER_SNAKE name: a token, never a substring of a longer token.
+_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+# The single declarative sentence; everything after it is prose.
+_DECLARED = re.compile(r"One of (.*?)(?:[—–-])\s*or empty on success", re.DOTALL)
+_LITERAL = re.compile(r"failure_reason=([A-Z][A-Z0-9_]*)")
+_REASON_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])REASON=([A-Z][A-Z0-9_]*)")
+
+
+def _name_token(token: str) -> bool:
+    # `failure_reason=PUBLIC_PROFILE_%s` must not contribute `PUBLIC_PROFILE_`.
+    return bool(token) and not token.endswith("_")
+
+
+def _code_members() -> set[str]:
+    # Code is a plain class, not an Enum: membership is its public string attrs.
+    return {v for k, v in vars(Code).items() if not k.startswith("_") and isinstance(v, str)}
+
+
+def _declared_names(description: str) -> set[str]:
+    """The names in "One of ... — or empty on success", as whole-name sets.
+
+    Raises ValueError when the sentence is missing or names no reasons, so a
+    reflow of the description can never make the pin silently blind.
+    """
+    match = _DECLARED.search(description)
+    if match is None:
+        raise ValueError(
+            'the "One of ... — or empty on success" sentence is missing from the '
+            "failure_reason description; the declared list is gone"
+        )
+    names = {token for token in _NAME.findall(match.group(1)) if _name_token(token)}
+    if not names:
+        raise ValueError('the "One of ... — or empty on success" sentence names no reasons')
+    return names
+
+
+def _workflow_own_reasons(text: str, members: set[str]) -> set[str]:
+    """Reasons the workflow writes itself, derived from its text.
+
+    A literal `failure_reason=NAME` or an assignment `REASON=NAME` on a line
+    that is not a comment, minus the Code members (those belong to the pin).
+    """
+    found: set[str] = set()
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for pattern in (_LITERAL, _REASON_ASSIGN):
+            for match in pattern.finditer(line):
+                if _name_token(match.group(1)):
+                    found.add(match.group(1))
+    return found - members
+
+
+def _pin_mismatches(
+    declared: set[str], own: set[str], members: set[str]
+) -> tuple[list[str], list[str]]:
+    """(Code members the declaration never names, names it does name that are
+    neither Code members nor workflow-written reasons)."""
+    undeclared = sorted(members - declared)
+    stale = sorted(declared - own - members)
+    return undeclared, stale
+
+
+# --------------------------------------------------------------------------- #
+# Controls: the machinery above, on planted data.
+# --------------------------------------------------------------------------- #
+
+
+def test_code_has_members() -> None:
+    """Non-vacuity: an empty Code would make the pin a tautology."""
+    assert _code_members()
+
+
+def test_the_parser_reads_only_the_one_of_list() -> None:
+    """Listed names in, prose names out; tokens stay whole.
+
+    A parser that scanned the whole description would pull ZETA_EAGLE in from
+    later prose; one that matched substrings would also pull ALPHA_BIRD out
+    of MEGA_ALPHA_BIRD.
+    """
+    planted = (
+        "WHY a fallback happened, when it did. One of ALPHA_BIRD, "
+        "GAMMA_FISH, DELTA_LION — or empty on success. ZETA_EAGLE is prose "
+        "only, ALPHA_BIRD is mentioned again in prose, and so is MEGA_ALPHA_BIRD."
+    )
+    assert _declared_names(planted) == {"ALPHA_BIRD", "GAMMA_FISH", "DELTA_LION"}
+    lone = "Nothing useful. One of MEGA_ALPHA_BIRD, GAMMA_FISH — or empty on success."
+    assert _declared_names(lone) == {"MEGA_ALPHA_BIRD", "GAMMA_FISH"}
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "WHY a fallback happened. Or empty on success.",
+        "WHY a fallback happened. One of — or empty on success.",
+    ],
+    ids=["sentence_missing", "no_names"],
+)
+def test_the_parser_fails_loudly_when_the_sentence_is_missing_or_empty(
+    description: str,
+) -> None:
+    with pytest.raises(ValueError):
+        _declared_names(description)
+
+
+def test_the_comparison_reports_missing_members_and_stale_names() -> None:
+    undeclared, stale = _pin_mismatches(
+        declared={"ALPHA_BIRD", "STALE_REASON"},
+        own=set(),
+        members={"ALPHA_BIRD", "GAMMA_FISH"},
+    )
+    assert undeclared == ["GAMMA_FISH"]
+    assert stale == ["STALE_REASON"]
+
+
+# --------------------------------------------------------------------------- #
+# The pin itself.
+# --------------------------------------------------------------------------- #
+
+
+def test_declared_set_names_every_code_member() -> None:
+    """A new Code member must be added to the "One of" list in
+    .github/workflows/runner-pool.yml in the same change."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    trigger = doc.get("on") or doc.get(True)
+    assert isinstance(trigger, dict), "the workflow's `on:` trigger did not parse"
+    call = trigger.get("workflow_call")
+    assert isinstance(call, dict), "the workflow lost its `on.workflow_call`"
+    outputs = call.get("outputs")
+    assert isinstance(outputs, dict), "the workflow lost its workflow_call outputs"
+    spec = outputs.get("failure_reason")
+    description = spec.get("description") if isinstance(spec, dict) else spec
+    assert isinstance(description, str) and description, (
+        "workflow_call.outputs.failure_reason has no readable description"
+    )
+    members = _code_members()
+    assert members, "Code has no members; the pin is vacuous"
+    declared = _declared_names(description)
+    own = _workflow_own_reasons(text, members)
+    undeclared, stale = _pin_mismatches(declared, own, members)
+    assert not (undeclared or stale), (
+        "the declared failure_reason set must name every Code member. "
+        f"Undeclared Code members (add them to the 'One of' list): "
+        f"{undeclared}. Declared names that are neither Code members nor "
+        f"workflow-written reasons (remove them): {stale}."
+    )

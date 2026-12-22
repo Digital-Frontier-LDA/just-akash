@@ -7,6 +7,7 @@ import json
 import pytest
 
 from just_akash import analyze_telemetry as at
+from just_akash._diagnostics import Code
 
 
 class TestPercentile:
@@ -189,6 +190,22 @@ class TestReportAndMain:
         report = at.format_report(at.aggregate(rows))
         assert "100%" in report  # the misleading-on-its-own headline...
         assert "LEASE-DOWN×10" in report  # ...now carries the health signal beside it
+
+    def test_both_lease_down_spellings_count_as_one_outcome(self):
+        """The accrued telemetry holds old rows spelled "LEASE-DOWN" next to new rows
+        spelled Code.LEASE_DOWN (#394). Both are the same outcome: neither may fall
+        into ``other``, or lease-downs vanish from the report."""
+        rows = [
+            {"provider": "p", "feature": "exec", "outcome": outcome, "latency_ms": None}
+            for outcome in ["LEASE-DOWN"] * 3 + [Code.LEASE_DOWN] * 2
+        ] + [{"provider": "p", "feature": "exec", "outcome": "PASS", "latency_ms": 1000}]
+        groups = at.aggregate(rows)
+        g = groups[("p", "exec")]
+        assert g["lease_down"] == 5
+        assert g["other"] == 0
+        assert g["fail"] == 0
+        assert g["attempts"] == 1  # still out of the pass/fail denominator
+        assert "LEASE-DOWN×5" in at.format_report(groups)
 
     def test_no_lease_down_flag_when_there_are_none(self):
         rows = [{"provider": "p", "feature": "exec", "outcome": "PASS", "latency_ms": 1000}]
