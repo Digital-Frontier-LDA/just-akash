@@ -75,21 +75,26 @@ class TestClassifyProvider:
         assert classify_provider("akash1same", ["akash1same"], ["akash1same"]) == "preferred"
 
 
-class TestAssertProviderInTiers:
-    def test_no_allowlist_accepts_anything(self, capsys):
-        assert assert_provider_in_tiers("akash1any", [], []) is True
+# Two of our own providers (just_akash/owned_providers.py): the check now also
+# requires the chosen provider to be ours (just-akash-5d5).
+_OURS_A = "akash1hgulk6aekakqzc0v6wukrd3dy9n90f5gkl4ezk"  # pragma: allowlist secret
+_OURS_B = "akash1z9nr23cgweu45g2jktfx95v7g2xp8qlsa3ys2x"  # pragma: allowlist secret
 
-    def test_no_allowlist_accepts_none_provider(self, capsys):
-        # When no tiers configured, even a missing provider passes (matches
-        # deploy.py's "any provider" mode).
-        assert assert_provider_in_tiers(None, [], []) is True
+
+class TestAssertProviderInTiers:
+    def test_no_allowlist_fails_closed(self, capsys):
+        # just-akash-5d5: an empty allowlist used to accept anything.
+        assert assert_provider_in_tiers(_OURS_A, [], []) is False
+
+    def test_no_allowlist_fails_closed_for_none_provider(self, capsys):
+        assert assert_provider_in_tiers(None, [], []) is False
 
     def test_preferred_provider_passes(self, capsys):
-        assert assert_provider_in_tiers("akash1pref", ["akash1pref"], ["akash1back"]) is True
+        assert assert_provider_in_tiers(_OURS_A, [_OURS_A], [_OURS_B]) is True
         assert "PREFERRED" in capsys.readouterr().out
 
     def test_backup_provider_passes_with_info_log(self, capsys):
-        assert assert_provider_in_tiers("akash1back", ["akash1pref"], ["akash1back"]) is True
+        assert assert_provider_in_tiers(_OURS_B, [_OURS_A], [_OURS_B]) is True
         out = capsys.readouterr().out
         assert "BACKUP" in out
 

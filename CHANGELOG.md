@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Security (e2e provider check)
+
+- **The e2e bidder check fails closed unless the lease is on one of our providers (just-akash-5d5).** `assert_provider_in_tiers` took its allowlist only from env (a secret), passed when both tiers were empty, and accepted any backup-tier address. It now fails on an empty allowlist and on any provider not in the new in-repo `just_akash/owned_providers.OWNED_PROVIDERS`: our five providers, each with its on-chain hostUri under our domain as public evidence.
+
 ### Security (provider-controlled targets)
 
 - **A provider's redirect no longer bypasses the public-address guard (just-akash-n6p).** `provider_capacity._get_json` checked the provider-advertised URL, but urllib then followed any http/https 30x unchecked, so a provider could redirect the status fetch into our CGNAT mesh, private, loopback or link-local space. Every redirect target now passes `_require_safe_url` before it is opened.
