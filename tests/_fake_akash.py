@@ -150,6 +150,9 @@ class FakeShell:
 
     def __init__(self) -> None:
         self.fs: dict[str, bytes] = {}
+        # File modes the inject write left (#67): set to 0o600 only by a write that was
+        # made private (umask 077, then ": > path && chmod 600 path") before any byte.
+        self.modes: dict[str, int] = {}
         self.script_overrides: dict[str, bytes] = {}
         # Regression knobs (off by default):
         # close_without_result: proxy closes with NO result frame (the closed-lease
@@ -223,13 +226,17 @@ class FakeProviderProxy:
             r = self._READY.search(self._script)
             if r:  # a marker-wrapped command with no stdin (the empty write)
                 e = re.search(r": > ('(?:[^']|'\"'\"')*'|\S+)", self._script)
-                if e:
-                    self.shell.fs[shlex.split(e.group(1))[0]] = b""
+                ok = bool(e) and _private_write(self._script, e.group(1), 0)
+                if ok:
+                    path = shlex.split(e.group(1))[0]
+                    self.shell.fs[path] = b""
+                    self.shell.modes[path] = 0o600
                 conn.send(_envelope(bytes([_STDOUT]) + (r.group(1) + "\n").encode()))
                 done = self._DONE.search(self._script)
-                if done:
+                if done and ok:
                     conn.send(_envelope(bytes([_STDOUT]) + (done.group(1) + "\n").encode()))
-                conn.send(_envelope(bytes([_RESULT]) + json.dumps({"exit_code": 0}).encode()))
+                rc = 0 if ok else 1
+                conn.send(_envelope(bytes([_RESULT]) + json.dumps({"exit_code": rc}).encode()))
                 return
 
         if self.shell.failure_message is not None:
@@ -273,8 +280,11 @@ class FakeProviderProxy:
             frame = base64.b64decode(json.loads(raw).get("data", ""))
             if frame[:1] == bytes([_STDIN]):
                 data += frame[1:]
-        self.shell.fs[shlex.split(path)[0]] = data[:want]
-        rc = 0 if len(data) == want else 1
+        # Like the real command: refused unless made private first and size-checked.
+        rc = 0 if len(data) == want and _private_write(self._script, path, want) else 1
+        if rc == 0:
+            self.shell.fs[shlex.split(path)[0]] = data[:want]
+            self.shell.modes[shlex.split(path)[0]] = 0o600
         done = self._DONE.search(self._script)
         if rc == 0 and done:
             conn.send(_envelope(bytes([_STDOUT]) + (done.group(1) + "\n").encode()))
@@ -288,6 +298,24 @@ class FakeProviderProxy:
     def stop(self) -> None:
         if self._server is not None:
             self._server.shutdown()
+
+
+def _private_write(script: str, path: str, want: int) -> bool:
+    """Whether an inject write script makes ``path`` private before any byte and, for
+    a payload, checks the byte count: umask 077, then ": > path && chmod 600 path",
+    then (want > 0) "head -c want > path" and the wc -c check. Anything less is the
+    regression the fake must refuse, not quietly accept (#67)."""
+    empty, chmod = f": > {path}", f"chmod 600 {path}"
+    steps = ["umask 077", f"{empty} && {chmod}"]
+    if want:
+        steps += [f"head -c {want} > {path}", f"wc -c < {path}", f'= "{want}" ]']
+    at = 0
+    for step in steps:
+        i = script.find(step, at)
+        if i < 0:
+            return False
+        at = i + len(step)
+    return True
 
 
 def _envelope(frame: bytes) -> str:

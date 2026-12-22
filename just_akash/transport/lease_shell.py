@@ -949,21 +949,31 @@ class LeaseShellTransport(Transport):
 
         raise RuntimeError(f"Failed to re-authenticate after {MAX_RECONNECT_ATTEMPTS} attempts.")
 
-    def _await_stdin_ready(self, ws, token: str) -> bool:
+    def _await_stdin_ready(self, ws, token: str) -> bytes | None:
         """Read frames until the command prints ``token`` (its exec stream is live).
 
-        Returns False on auth expiry (the caller reconnects). Raises if the command
-        exits, fails or goes silent first: then nothing was written, and saying so
-        beats sending stdin into a stream that would drop it.
+        Returns the stdout that followed the token in the same frame (the caller's
+        completion wait starts from it), or None on auth expiry (the caller
+        reconnects). Raises if the command exits, fails or goes silent first, or if
+        the ONE budget runs out while it keeps printing without the token: then
+        nothing was written, and saying so beats sending stdin into a stream that
+        would drop it.
         """
         seen = b""
         want = token.encode("ascii")
+        budget = time.monotonic() + self._config.recv_timeout
         while True:
+            timeout = budget - time.monotonic()
+            if timeout <= 0:
+                raise RuntimeError(
+                    "the stdin channel never became ready (no ready marker from the "
+                    "remote command within its deadline); nothing was sent"
+                )
             try:
-                frame = self._recv_proxy_message(ws, timeout=self._config.recv_timeout)
+                frame = self._recv_proxy_message(ws, timeout=timeout)
             except ConnectionClosedError as exc:
                 if _is_auth_expiry(exc):
-                    return False
+                    return None
                 raise
             except ConnectionClosedOK:
                 raise RuntimeError(
@@ -980,23 +990,26 @@ class LeaseShellTransport(Transport):
             if code == _FRAME_STDOUT:
                 seen = (seen + payload)[-(len(want) * 4) :]
                 if want in seen:
-                    return True
+                    return seen[seen.index(want) + len(want) :]
             elif code == _FRAME_RESULT:
                 raise RuntimeError("the remote command exited before its stdin channel was ready")
             elif code == _FRAME_FAILURE:
                 raise RuntimeError("the provider reported a failure before stdin was ready")
 
-    def _await_stdin_done(self, ws, done: str) -> int:
+    def _await_stdin_done(self, ws, done: str, seen: bytes = b"") -> int:
         """After the payload is sent: 0 once the command prints ``done``, else non-zero.
 
         Success needs the command's own completion marker; an exit code alone is not
         trusted (the #85 shim reports a null one as 0). The marker's stdout frame may
         trail the result frame (the cold-stdout race, #12), so after a result we keep
         reading for a short grace. Raises when the outcome is unknown; never retries,
-        because the payload was already sent.
+        because the payload was already sent. ``seen`` is stdout already read (what
+        followed the ready marker in its frame), so a marker in it is not lost.
         """
-        seen = b""
         want = done.encode("ascii")
+        if want in seen:
+            return 0
+        seen = seen[-(len(want) * 4) :]
         rc: int | None = None
         deadline: float | None = None
         # ONE budget for the whole wait: a provider that keeps sending output and
@@ -1069,7 +1082,13 @@ class LeaseShellTransport(Transport):
                 ) as ws:
                     connect_msg = self._build_proxy_connect_msg(shell_url, jwt)
                     ws.send(connect_msg)
-                    if not self._await_stdin_ready(ws, token):
+                    if not stdin_data:
+                        # Nothing to gate: wait for completion straight away, so both
+                        # markers in one frame, or the result ahead of the stdout (#12),
+                        # still read as the write they are.
+                        return self._await_stdin_done(ws, done)
+                    rest = self._await_stdin_ready(ws, token)
+                    if rest is None:
                         attempts += 1
                         continue
 
@@ -1083,7 +1102,7 @@ class LeaseShellTransport(Transport):
                         frame = bytes([_FRAME_STDIN]) + chunk
                         ws.send(self._proxy_frame_msg(shell_url, jwt, frame))
 
-                    return self._await_stdin_done(ws, done)
+                    return self._await_stdin_done(ws, done, rest)
             except RuntimeError as exc:
                 # Only a failure BEFORE any payload byte left may reconnect. After it,
                 # an error that reads like an auth expiry (proxy error text is
