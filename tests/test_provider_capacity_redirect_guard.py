@@ -52,6 +52,11 @@ def test_a_redirect_to_a_non_public_target_is_refused(target: str) -> None:
         "http://127.0.0.1@provider2.example.com/",  # guard would read the public host
         "http://user@provider2.example.com/",
         "https://provider2.example.com@100.99.2.139/",
+        # urllib percent-decodes the authority before it connects (Request._parse),
+        # so an encoded host is a different target than the one the guard checks.
+        "http://x%40attacker.tld/",
+        "http://%31%30%30.99.2.139/",  # urllib connects to 100.99.2.139
+        "http://100.99.2.139%2f.provider2.example.com/",
     ],
 )
 def test_a_url_carrying_userinfo_is_refused(target: str, monkeypatch) -> None:
