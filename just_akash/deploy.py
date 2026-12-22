@@ -1014,8 +1014,9 @@ def _enforce_owned_providers(
             "(just_akash/owned_providers.OWNED_PROVIDERS); refusing before anything is created."
         )
         # Typed, like the opt-out refusal above: a policy refusal is a config error, never a
-        # market/capacity condition (reader N5 on 27b39cd4).
-        emit(Code.CONFIG_ERROR, "error", why)
+        # market/capacity condition (reader N5 on 27b39cd4). Name the first refused candidate,
+        # so the run says which one to fix (GA on 19:35Z).
+        emit(Code.CONFIG_ERROR, "error", why, provider=bad[0], refused_providers=len(bad))
         raise RuntimeError(why)
     if not named:
         _log(
@@ -1414,7 +1415,7 @@ def deploy(
         )
         # A typed code, so runner-pool.yml stops at once instead of retrying the refusal as an
         # unclassified failure and reporting PROVIDER_CAPACITY (reader N5 on 27b39cd4).
-        emit(Code.CONFIG_ERROR, "error", why)
+        emit(Code.CONFIG_ERROR, "error", why, option="--allow-third-party-providers")
         raise RuntimeError(why)
     # deposit is user-controlled (--deposit); reject non-finite/non-positive
     # values before they reach json.dumps (which would emit invalid NaN/Infinity).
