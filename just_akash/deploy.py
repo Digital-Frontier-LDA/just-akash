@@ -19,7 +19,6 @@ import os
 import re
 import sys
 import time
-import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,7 +64,7 @@ from .deployment_receipt import (
     outcome_complete_line,
     prepare_receipt,
 )
-from .owned_providers import OWNED_PROVIDERS, is_ci_only_provider, is_owned_provider
+from .owned_providers import OWNED_PROVIDERS, is_owned_provider
 from .provenance import (
     CHARTER_ID_RE,
     CHARTER_SEPARATOR,
@@ -986,149 +985,6 @@ def _refuse_open_auction(wallet, client) -> None:
     )
 
 
-_YAML_STR = "tag:yaml.org,2002:str"
-_YAML_NULL = "tag:yaml.org,2002:null"
-# Keys a parser gives a meaning of its own: a merge in PyYAML, the prototype in js-yaml.
-_YAML_SPECIAL_KEYS = frozenset({"<<", "__proto__"})
-# Tokens whose meaning PyYAML and js-yaml do not share (a '!' tag on '<<' merges in one only).
-_YAML_REFUSED_TOKENS = (yaml.TagToken, yaml.DirectiveToken, yaml.AnchorToken, yaml.AliasToken)
-_GPU_UNITS_TEXT = re.compile(r"(?:0|[1-9][0-9]*)")
-
-
-def _refuse_unagreed_text(text: str) -> None:
-    """GA ruling D-20261222-233 (a): the opt-out counts GPUs only on a YAML subset that
-    PyYAML and js-yaml read alike. Line breaks are LF or CRLF only; U+0085, U+2028 and
-    U+2029 end a line in PyYAML but not js-yaml (Claude read of 3662b0fc, B1)."""
-    for i, ch in enumerate(text):
-        if ch == "\n":
-            continue
-        if ch == "\r":
-            if text[i + 1 : i + 2] != "\n":
-                raise ValueError("the SDL has a carriage return that is not part of CRLF")
-            continue
-        if ch == "\ufeff":
-            if i:
-                raise ValueError("the SDL has a byte-order mark after its first character")
-            continue
-        if ch in "\u0085\u2028\u2029" or unicodedata.category(ch) == "Cc":
-            raise ValueError(f"the SDL has the control character U+{ord(ch):04X}")
-
-
-def _refuse_unagreed_tokens(text: str) -> None:
-    documents = 0
-    for token in yaml.scan(text, Loader=yaml.SafeLoader):
-        if isinstance(token, _YAML_REFUSED_TOKENS):
-            raise ValueError(f"the SDL uses a YAML {type(token).__name__[:-5].lower()}")
-        if isinstance(token, yaml.DocumentStartToken):
-            documents += 1
-    if documents > 1:
-        raise ValueError("the SDL has more than one YAML document")
-
-
-def _refuse_duplicate_keys(root) -> None:
-    """Every mapping key must be a plain string that no parser reads specially, and none may
-    repeat. PyYAML folds yes/on/true, 1/0x1 and null/~ into one key and keeps the LAST of
-    two equal keys; js-yaml keeps them apart or throws (just-akash-nke reads F1, B1)."""
-    stack = [root] if root is not None else []
-    while stack:
-        node = stack.pop()
-        if isinstance(node, yaml.MappingNode):
-            keys = set()
-            for key, value in node.value:
-                if not isinstance(key, yaml.ScalarNode) or key.tag != _YAML_STR:
-                    raise ValueError("the SDL has a mapping key that is not a plain string")
-                if key.value in _YAML_SPECIAL_KEYS:
-                    raise ValueError(f"the SDL uses the key {key.value!r}")
-                if key.value in keys:
-                    raise ValueError(f"the SDL repeats the key {key.value!r} in one mapping")
-                keys.add(key.value)
-                stack.append(value)
-        elif isinstance(node, yaml.SequenceNode):
-            stack.extend(node.value)
-
-
-def _is_null(node) -> bool:
-    return node is None or (isinstance(node, yaml.ScalarNode) and node.tag == _YAML_NULL)
-
-
-def _mapping(node, what: str) -> dict:
-    if _is_null(node):
-        return {}
-    if not isinstance(node, yaml.MappingNode):
-        raise ValueError(f"{what} is not a mapping")
-    return {key.value: value for key, value in node.value}
-
-
-def _sdl_gpu_units(path: str | None = None, *, text: str | None = None) -> int:
-    """Total GPU units over every compute profile of the SDL (a file, or the prepared text).
-    Raises ValueError on anything it cannot read, or on YAML outside the subset both parsers
-    agree on (D-20261222-233): the caller treats that as a GPU deploy (fail closed). Counted
-    on the composed nodes, so gpu.units is judged as WRITTEN: a plain ASCII decimal."""
-    if text is None:
-        with open(str(path), encoding="utf-8") as fh:
-            text = fh.read()
-    _refuse_unagreed_text(text)
-    try:
-        _refuse_unagreed_tokens(text)
-        root = yaml.compose(text, Loader=yaml.SafeLoader)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"the SDL is not readable YAML ({type(exc).__name__})") from None
-    _refuse_duplicate_keys(root)
-    if not isinstance(root, yaml.MappingNode):
-        raise ValueError("the SDL is not a mapping")
-    profiles = _mapping(_mapping(root, "the SDL").get("profiles"), "profiles")
-    compute = _mapping(profiles.get("compute"), "profiles.compute")
-    total = 0
-    for profile in compute.values():
-        if _is_null(profile):
-            continue
-        resources = _mapping(profile, "a compute profile").get("resources")
-        gpu = _mapping(resources, "a compute profile's resources").get("gpu")
-        if _is_null(gpu):
-            continue
-        units = _mapping(gpu, "gpu").get("units")
-        if (
-            not isinstance(units, yaml.ScalarNode)
-            or units.style is not None
-            or not _GPU_UNITS_TEXT.fullmatch(units.value)
-        ):
-            raise ValueError("gpu.units is not a plain decimal number")
-        total += int(units.value)
-    return total
-
-
-def _refuse_opt_out_account(wallet, client) -> None:
-    """The opt-out is never for a Flynn wallet or an account we cannot resolve. Run for the
-    wallet that CREATES: again after a quiet-recheck swap (just-akash-nke, MiniMax B1)."""
-    account = _wallet_account(wallet, client)
-    if account is None or account in FLYNN_WALLETS:
-        who = "could not be determined" if account is None else f"{account} is Flynn's"
-        raise RuntimeError(
-            f"--allow-third-party-providers is refused: the wallet ({who}). Our own "
-            "workloads take bids only from our own providers (OWNED_PROVIDERS)."
-        )
-
-
-def _gate_opt_out_content(sdl_content: str, gpu: bool) -> None:
-    """The opt-out's GPU check on prepared content; unreadable counts as a GPU deploy."""
-    try:
-        units = _sdl_gpu_units(text=sdl_content)
-    except Exception as exc:
-        raise RuntimeError(
-            f"--allow-third-party-providers is refused: could not read the SDL's GPU "
-            f"count ({type(exc).__name__}), so it counts as a GPU deploy"
-        ) from None
-    _refuse_gpu_opt_out(units, gpu)
-
-
-def _refuse_gpu_opt_out(units: int, gpu: bool) -> None:
-    if gpu or units > 0:
-        raise RuntimeError(
-            "--allow-third-party-providers is refused for a GPU deploy: every GPU "
-            "workload runs on our own providers only (OWNED_PROVIDERS)"
-        )
-
-
 def _eligible_bidders(bids: list, preferred: list[str], backup: list[str]) -> list[str]:
     """Distinct providers among `bids` (bid dicts or addresses) that the allowlist admits, in
     first-seen order. Every capacity probe goes through this, so a provider the policy
@@ -1142,56 +998,20 @@ def _eligible_bidders(bids: list, preferred: list[str], backup: list[str]) -> li
 
 
 def _enforce_owned_providers(
-    preferred: list[str],
-    backup: list[str],
-    allow_third_party: bool,
-    wallet,
-    client,
-    sdl_path: str,
-    gpu: bool,
+    preferred: list[str], backup: list[str]
 ) -> tuple[list[str], list[str]]:
-    """Owned-only by default (just-akash-nke, GA D-20261222-111/113), checked BEFORE create.
+    """Owned-only (just-akash-nke, GA D-20261222-111/113/244), checked BEFORE create.
 
-    Every preferred and backup provider must be one of OWNED_PROVIDERS. The only opt-out,
-    --allow-third-party-providers, admits CI_ONLY_PROVIDERS (the CI runner registry's ci_only
-    third parties) and nothing else, for a non-GPU SDL only, and is refused outright for a
-    Flynn wallet or an account that cannot be resolved. With no allowlist the auction is
-    restricted to OWNED_PROVIDERS.
+    Every preferred and backup provider must be one of OWNED_PROVIDERS. With no allowlist the
+    auction is restricted to OWNED_PROVIDERS. There is no opt-out (deploy() refuses
+    --allow-third-party-providers until just-akash-at3).
     """
-    if allow_third_party:
-        _refuse_opt_out_account(wallet, client)
-        try:
-            units = _sdl_gpu_units(_resolve_sdl_path(sdl_path, gpu))
-        except Exception as exc:
-            raise RuntimeError(
-                f"--allow-third-party-providers is refused: could not parse the SDL's GPU "
-                f"count ({type(exc).__name__}), so it counts as a GPU deploy"
-            ) from None
-        _refuse_gpu_opt_out(units, gpu)
     named = list(dict.fromkeys(preferred + backup))
-    bad = [
-        p
-        for p in named
-        if not is_owned_provider(p) and not (allow_third_party and is_ci_only_provider(p))
-    ]
+    bad = [p for p in named if not is_owned_provider(p)]
     if bad:
-        if allow_third_party:
-            why = (
-                "outside both OWNED_PROVIDERS and the CI runner registry's ci_only set "
-                "(CI_ONLY_PROVIDERS), the only third parties --allow-third-party-providers admits"
-            )
-        else:
-            why = (
-                "not one of our own providers (just_akash/owned_providers.OWNED_PROVIDERS); "
-                "refusing before anything is created"
-            )
-        raise RuntimeError(f"Provider(s) {', '.join(bad)} {why}.")
-    third = [p for p in named if not is_owned_provider(p)]
-    if third:
-        _log(
-            logging.WARNING,
-            "THIRD-PARTY provider(s) admitted by --allow-third-party-providers "
-            f"(ci_only, non-GPU): {', '.join(third)}",
+        raise RuntimeError(
+            f"Provider(s) {', '.join(bad)} not one of our own providers "
+            "(just_akash/owned_providers.OWNED_PROVIDERS); refusing before anything is created."
         )
     if not named:
         _log(
@@ -1580,6 +1400,14 @@ def deploy(
     recover_stale_on_conflict: bool = False,
     allow_third_party_providers: bool = False,
 ) -> dict:
+    if allow_third_party_providers:
+        # GA D-20261222-244: the D-233 stop rule. Four reads each found an SDL that PyYAML and
+        # the Console's js-yaml read differently, so a GPU could pass a count of 0. The opt-out
+        # stays off until just-akash-at3 counts and submits the same canonical text.
+        raise RuntimeError(
+            "--allow-third-party-providers is disabled until just-akash-at3: our workloads take "
+            "bids only from our own providers (OWNED_PROVIDERS). Nothing was created."
+        )
     # deposit is user-controlled (--deposit); reject non-finite/non-positive
     # values before they reach json.dumps (which would emit invalid NaN/Infinity).
     if not math.isfinite(deposit) or deposit <= 0:
@@ -1733,9 +1561,7 @@ def deploy(
         _refuse_open_auction(wallet, client)
     # Owned-only (just-akash-nke): refuses before anything is created, and with no allowlist
     # restricts the auction to our own providers, so any other bid is FOREIGN and rejected.
-    preferred, backup = _enforce_owned_providers(
-        preferred, backup, allow_third_party_providers, wallet, client, sdl_path, gpu
-    )
+    preferred, backup = _enforce_owned_providers(preferred, backup)
     has_allowlist = bool(preferred or backup)
 
     _log(
@@ -1758,11 +1584,6 @@ def deploy(
     _log(logging.INFO, "STEP 1: Preparing SDL")
     sdl_content = _prepare_sdl_content(sdl_path, image=image, env_vars=env_vars)
     protect_content(sdl_content)
-    if allow_third_party_providers:
-        # Count GPUs on the content that will be SUBMITTED, not only the file read earlier
-        # (MiniMax N3: the file can change between the two reads). Env injection and the
-        # run stamp happened in _prepare_sdl_content; the charter stamp is gated again below.
-        _gate_opt_out_content(sdl_content, gpu)
     charter_id = flynn = charter_wallet_label = None
     if charter is not None:
         # The label is resolved BEFORE the charter is written: a lease that cannot be bound
@@ -1806,8 +1627,6 @@ def deploy(
             # is the third-party opt-out on a Flynn or unresolved account (nke, MiniMax B1).
             if not named_allowlist:
                 _refuse_open_auction(wallet, client)
-            if allow_third_party_providers:
-                _refuse_opt_out_account(wallet, client)
             _check_wallet_credit(client, budget)  # the probe described the OLD wallet
             if charter is not None:
                 charter_wallet_label = _charter_wallet_label(charter, wallet, client)
@@ -1834,10 +1653,6 @@ def deploy(
         logging.INFO,
         f"STEP 2: Creating deployment via Console API (escrow deposit: {create_deposit} USD)...",
     )
-    if allow_third_party_providers:
-        # D-20261222-233 (4): the last gate, on the exact bytes create_deployment sends (after
-        # the charter stamp). The retry and the stale-order redeploy send these same bytes.
-        _gate_opt_out_content(sdl_content, gpu)
     # Stamped BEFORE the request so a deployment created by THIS call can be told from
     # one that already existed. See _report_suspected_orphans.
     _create_started = time.time()
@@ -3415,8 +3230,8 @@ def deploy_main():
         action="store_true",
         dest="allow_third_party_providers",
         help=(
-            "Admit the CI runner registry's ci_only third-party providers (non-GPU only; "
-            "refused for Flynn or unresolved wallets). Default: our own providers only."
+            "Disabled until just-akash-at3: refused before anything is created. Deploys "
+            "take bids only from our own providers."
         ),
     )
     parser.add_argument("--receipt-path")

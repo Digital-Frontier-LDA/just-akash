@@ -399,8 +399,8 @@ def main():
         action="store_true",
         dest="allow_third_party_providers",
         help=(
-            "Admit the CI runner registry's ci_only third-party providers (non-GPU only; "
-            "refused for Flynn or unresolved wallets). Default: our own providers only."
+            "Disabled until just-akash-at3: refused before anything is created. Deploys "
+            "take bids only from our own providers."
         ),
     )
     deploy_p.add_argument(

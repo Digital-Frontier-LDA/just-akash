@@ -72,12 +72,11 @@ Tiers come from env (`AKASH_PROVIDERS`) or repeatable CLI flags (`--provider`,
 default**: before anything is created, `_enforce_owned_providers` refuses any
 named provider that is not one of `just_akash/owned_providers.OWNED_PROVIDERS`,
 and with no allowlist at all the auction is restricted to `OWNED_PROVIDERS`
-(cheapest owned bid wins; any other bid is FOREIGN and rejected). The one
-opt-out, `--allow-third-party-providers`, does not widen the auction: it only
-lets a deploy NAME one of the CI runner registry's `ci_only` providers
-(`CI_ONLY_PROVIDERS`), for a non-GPU SDL only, and is refused outright for a
-Flynn wallet, an account that cannot be resolved, or a GPU SDL. See `README.md`
-§ Bid Selection.
+(cheapest owned bid wins; any other bid is FOREIGN and rejected). There is no
+opt-out: `--allow-third-party-providers` is refused before anything is created
+until just-akash-at3 (GA D-20261222-244), so the CI runner registry's `ci_only`
+providers are refused like any other third party. See `README.md` § Bid
+Selection.
 
 ### Failure/recovery paths
 

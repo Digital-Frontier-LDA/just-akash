@@ -308,7 +308,7 @@ proxy in front if this becomes a long-running node).
 | Variable | Required | Description |
 |---|---|---|
 | `AKASH_API_KEY` | Yes | Console API key |
-| `AKASH_PROVIDERS` | No | Comma-separated allowlist of **preferred** provider addresses. Every address must be one of our own providers (`OWNED_PROVIDERS`); empty = our own providers only, never any bid. `--allow-third-party-providers` admits only the CI registry's `ci_only` providers, for non-GPU deploys |
+| `AKASH_PROVIDERS` | No | Comma-separated allowlist of **preferred** provider addresses. Every address must be one of our own providers (`OWNED_PROVIDERS`); empty = our own providers only, never any bid. `--allow-third-party-providers` is disabled (refused) until just-akash-at3 |
 | `AKASH_PROVIDERS_BACKUP` | No | No longer read: ignored with a warning, refused when it is the only allowlist set. Name backups with `--backup-provider` |
 | `SSH_PUBKEY` | For SSH SDL | SSH public key (injected into container) |
 | `AKASH_CONSOLE_URL` | No | Console API base URL (default: `https://console-api.akash.network`) |
@@ -382,9 +382,9 @@ uv run just-akash deploy \
 it is the only allowlist set. Every named provider must be one of our own
 (`just_akash/owned_providers.OWNED_PROVIDERS`), or the deploy is refused before anything is
 created. With no allowlist named, the auction is restricted to `OWNED_PROVIDERS`, so any
-other bid is FOREIGN and rejected. `--allow-third-party-providers` only lets a non-GPU deploy
-from a resolved, non-Flynn account NAME one of the CI runner registry's `ci_only` providers;
-it does not widen the auction by itself.
+other bid is FOREIGN and rejected. `--allow-third-party-providers` is disabled: it is
+refused before anything is created, until just-akash-at3 counts and submits the same canonical
+SDL text, so a CI runner registry `ci_only` provider is refused like any other third party.
 
 Each bid is tagged in the log as `[PREFERRED]`, `[BACKUP]`, or `[FOREIGN]`,
 and the selection log line records the shared policy version and decision reason.
