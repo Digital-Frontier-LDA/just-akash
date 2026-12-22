@@ -143,11 +143,13 @@ def _require_safe_url(url: str) -> str:
         raise UnsafeProviderURL(f"refusing scheme {parsed.scheme!r} (allowed: {_ALLOWED_SCHEMES})")
     if not parsed.hostname:
         raise UnsafeProviderURL("refusing a URL with no host")
-    # urlparse(...).hostname drops "user@", but urllib connects to the netloc with it,
-    # so an approval must describe the real connect target: no provider URL needs
-    # credentials in it, so refuse any userinfo outright.
-    if "@" in parsed.netloc:
-        raise UnsafeProviderURL("refusing a URL that carries userinfo")
+    # The guard must check the host urllib will actually connect to. urlparse's
+    # hostname drops "user@", and urllib.request.Request percent-decodes the
+    # authority before connecting (so "%31%30%30.99.2.139" is dialled as
+    # 100.99.2.139, and "x%40host" as "x@host"). No provider URL needs userinfo or
+    # percent-encoding in its authority, so refuse both outright.
+    if "@" in parsed.netloc or "%" in parsed.netloc:
+        raise UnsafeProviderURL("refusing a URL whose authority carries userinfo or %-encoding")
     if not _is_public_host(parsed.hostname):
         raise UnsafeProviderURL(
             f"refusing non-public host {parsed.hostname!r} — a provider-advertised URL "
