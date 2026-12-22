@@ -1194,9 +1194,15 @@ def main():
             client, dseq = _resolve_deployment_client(args.dseq)
 
             env_lines: list[str] = []
-            for pair in args.env_vars:
+            for position, pair in enumerate(args.env_vars, start=1):
                 if "=" not in pair:
-                    print(f"Error: Invalid --env format: {pair!r} (expected KEY=VALUE)")
+                    # Name the position and the expected shape only, never the value or a
+                    # piece of it: a bare secret passed without '=' would otherwise reach
+                    # stdout and CI logs.
+                    print(
+                        f"Error: Invalid --env format: --env #{position} "
+                        "(expected KEY=VALUE)"
+                    )
                     sys.exit(1)
                 env_lines.append(pair)
 

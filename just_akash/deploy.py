@@ -1087,10 +1087,15 @@ def _prepare_sdl_content(
     if env_vars:
         # Reject malformed entries before they become a broken SDL env line
         # (mirrors the `inject` command's validation).
-        for var in env_vars:
+        for position, var in enumerate(env_vars, start=1):
             key, sep, _ = var.partition("=")
             if not sep or not key:
-                raise RuntimeError(f"Invalid --env {var!r}: expected KEY=VALUE")
+                # Name the position and the expected shape only, never the value or a
+                # piece of it: a bare secret (or an empty-key pair) passed on the CLI
+                # would otherwise reach the exception and any traceback.
+                raise RuntimeError(
+                    f"Invalid --env #{position}: expected KEY=VALUE"
+                )
         sdl_content = _inject_env_into_sdl(sdl_content, env_vars)
         _log(logging.INFO, f"Injected {len(env_vars)} env var(s) into SDL (provider-visible)")
 
