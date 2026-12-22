@@ -109,6 +109,9 @@ def test_the_parser_reads_only_the_one_of_list() -> None:
     assert _declared_names(planted) == {"ALPHA_BIRD", "GAMMA_FISH", "DELTA_LION"}
     lone = "Nothing useful. One of MEGA_ALPHA_BIRD, GAMMA_FISH — or empty on success."
     assert _declared_names(lone) == {"MEGA_ALPHA_BIRD", "GAMMA_FISH"}
+    # A lowercase or digit prefix garbles a name; it must not still count as declared.
+    garbled = "Nothing useful. One of xALPHA_BIRD, 9DELTA_LION, GAMMA_FISH — or empty on success."
+    assert _declared_names(garbled) == {"GAMMA_FISH"}
 
 
 @pytest.mark.parametrize(
@@ -134,6 +137,25 @@ def test_the_comparison_reports_missing_members_and_stale_names() -> None:
     )
     assert undeclared == ["GAMMA_FISH"]
     assert stale == ["STALE_REASON"]
+
+
+def test_own_reasons_count_only_writes_that_reach_the_output() -> None:
+    """A literal counts only on a line that writes GITHUB_OUTPUT, and a
+    REASON= assignment only when the workflow emits failure_reason=${REASON}.
+
+    Otherwise a declared name the workflow no longer emits would survive the
+    stale check because its literal lingers on some other line.
+    """
+    members: set[str] = set()
+    emitted = 'echo "failure_reason=EMITTED_ONE" >> "$GITHUB_OUTPUT"\n'
+    lingering = 'MSG="failure_reason=LINGERING_ONE is retired"\n'
+    commented = '# echo "failure_reason=COMMENTED_ONE" >> "$GITHUB_OUTPUT"\n'
+    assigned = "REASON=VIA_VAR\n"
+    assert _workflow_own_reasons(emitted + lingering + commented + assigned, members) == {
+        "EMITTED_ONE"
+    }
+    via = 'echo "failure_reason=${REASON}" >> "$GITHUB_OUTPUT"\n'
+    assert _workflow_own_reasons(assigned + via, members) == {"VIA_VAR"}
 
 
 # --------------------------------------------------------------------------- #
