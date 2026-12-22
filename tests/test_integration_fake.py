@@ -106,3 +106,28 @@ class TestInjectEndToEnd:
             _run_cli(["just-akash", "exec", "--dseq", "1234", "cat /run/secrets/.env"])
         assert exc.value.code == 0
         assert "s3cret" in capsys.readouterr().out
+
+    def test_inject_does_not_log_the_payload_at_debug(self, fake_akash, caplog):
+        """AKASH_DEBUG=1 turns on DEBUG logging, and the websockets library logs every
+        outgoing frame at DEBUG. The stdin frame carries the payload, so the real
+        library (not a stub) must not log it (#67)."""
+        import base64
+        import logging
+
+        caplog.set_level(logging.DEBUG)
+        probe = "LOGPROBE_" + "q7" * 20
+        rc = _run_cli(["just-akash", "inject", "--dseq", "1234", "--env", f"S={probe}"])
+        assert rc is None
+        frame = bytes([104]) + f"S={probe}\n".encode()
+        b64 = base64.b64encode(frame).decode()
+        # The fake provider's own websockets server logs what it RECEIVES; that is the
+        # stand-in for the provider's side, not this process's client, so skip it.
+        text = "\n".join(
+            r.getMessage() for r in caplog.records if not r.name.startswith("websockets.server")
+        )
+        assert any(r.name.startswith("websockets.server") for r in caplog.records), (
+            "DEBUG frame logging was not active, so this test would prove nothing"
+        )
+        assert probe not in text
+        for i in range(0, len(b64) - 12, 6):
+            assert b64[i : i + 12] not in text, "the stdin frame was logged"

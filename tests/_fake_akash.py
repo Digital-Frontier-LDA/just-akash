@@ -24,7 +24,9 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shlex
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -214,6 +216,7 @@ class FakeProviderProxy:
 
         if self.shell.failure_message is None and not self.shell.close_without_result:
             m = self._STDIN_WRITE.search(script or "")
+            self._script = script or ""
             if m:  # #67: the inject write is fed over stdin, after the ready marker
                 self._stdin_write(conn, m.group(1), int(m.group(2)), m.group(3))
                 return
@@ -232,10 +235,22 @@ class FakeProviderProxy:
         # Returning closes the connection — the normal terminator.
 
     _STDIN_WRITE = re.compile(
-        r"printf '%s\\n' (JA_STDIN_READY_[0-9a-f]+);.*?head -c (\d+) > (\S+)"
+        r"printf '%s\\n' (JA_STDIN_READY_[0-9a-f]+);.*?head -c (\d+) > ('(?:[^']|'\"'\"')*'|\S+)"
     )
+    _DONE = re.compile(r"(JA_STDIN_DONE_[0-9a-f]+)")
+    # Like a real provider, stdin that arrives before the exec stream is attached is
+    # lost: the fake attaches (and prints the ready marker) only after this delay.
+    ATTACH_DELAY_S = 0.3
 
     def _stdin_write(self, conn, token: str, want: int, path: str) -> None:  # noqa: ANN001
+        deadline = time.monotonic() + self.ATTACH_DELAY_S
+        while (left := deadline - time.monotonic()) > 0:  # not attached yet: drop it
+            try:
+                conn.recv(timeout=left)
+            except TimeoutError:
+                break
+            except Exception:
+                return
         conn.send(_envelope(bytes([_STDOUT]) + (token + "\n").encode()))
         data = b""
         while len(data) < want:
@@ -246,8 +261,11 @@ class FakeProviderProxy:
             frame = base64.b64decode(json.loads(raw).get("data", ""))
             if frame[:1] == bytes([_STDIN]):
                 data += frame[1:]
-        self.shell.fs[path.strip("'")] = data[:want]
+        self.shell.fs[shlex.split(path)[0]] = data[:want]
         rc = 0 if len(data) == want else 1
+        done = self._DONE.search(self._script)
+        if rc == 0 and done:
+            conn.send(_envelope(bytes([_STDOUT]) + (done.group(1) + "\n").encode()))
         conn.send(_envelope(bytes([_RESULT]) + json.dumps({"exit_code": rc}).encode()))
 
     def start(self) -> None:

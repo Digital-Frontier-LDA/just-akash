@@ -237,10 +237,11 @@ class TestLeaseShellTransportInject:
             t.inject("/tmp/test.env", "KEY=val")
         mock_prepare.assert_called_once()
 
-    def test_inject_with_empty_content_writes_zero_bytes(self):
-        _, w = self._run(_make_transport(), "/tmp/empty.env", "")
-        cmd, data = w.call_args[0]
-        assert data == b"" and "head -c 0" in cmd
+    def test_inject_with_empty_content_needs_no_stdin(self):
+        sh, w = self._run(_make_transport(), "/tmp/empty.env", "")
+        assert w.call_count == 0
+        cmd = sh.call_args_list[-1][0][0]
+        assert ": > /tmp/empty.env" in cmd and "chmod 600 /tmp/empty.env" in cmd
 
     def test_inject_no_mkdir_for_top_level_path(self):
         sh, w = self._run(_make_transport(), "file.txt", "content")

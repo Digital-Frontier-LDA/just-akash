@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import base64
 import json
-import logging
 import re
 import urllib.parse
 from unittest.mock import patch
@@ -63,9 +62,18 @@ def _want(command: str | None) -> int:
 class FakeProvider:
     """One websocket session per connect(); see the module docstring."""
 
-    def __init__(self, *, deliver_stdin: bool = True, size_check_rc: int | None = None):
+    def __init__(
+        self,
+        *,
+        deliver_stdin: bool = True,
+        size_check_rc: int | None = None,
+        unknown_result: bool = False,
+    ):
         self.deliver_stdin = deliver_stdin
         self.size_check_rc = size_check_rc
+        # The #85 shim: a result frame whose exit code is null reads as exit 0.
+        self.unknown_result = unknown_result
+        self.stdin_frames = 0  # 104 frames that carried data
         self.urls: list[str] = []  # every URL the client sent, connect and frames
         self.delivered: dict[str, bytes] = {}  # command -> stdin bytes the container saw
 
@@ -81,6 +89,7 @@ class _Session:
         self.ready_emitted = False
         self.stdin = b""
         self.done = False
+        self.done_token: str | None = None
 
     def __enter__(self):
         return self
@@ -96,6 +105,8 @@ class _Session:
             m = re.search(r"(JA_STDIN_READY_[0-9a-f]+)", self.command)
             if m:  # the command prints its ready marker as soon as it runs
                 self.queue.append(bytes([_FRAME_STDOUT]) + (m.group(1) + "\n").encode())
+            d = re.search(r"(JA_STDIN_DONE_[0-9a-f]+)", self.command)
+            self.done_token = d.group(1) if d else None
             if "head -c" not in self.command:
                 self.queue.append(bytes([_FRAME_RESULT]) + (0).to_bytes(4, "little"))
             return
@@ -104,13 +115,22 @@ class _Session:
             return
         if not self.ready_emitted or not self.p.deliver_stdin:
             return  # the live bug: stdin before the exec stream is attached is lost
+        if len(frame) > 1:
+            self.p.stdin_frames += 1
         self.stdin += frame[1:]
         want = _want(self.command)
         if len(self.stdin) >= want and not self.done:
             self.done = True
             self.p.delivered[self.command or ""] = self.stdin
             rc = 0 if self.p.size_check_rc is None else self.p.size_check_rc
-            self.queue.append(bytes([_FRAME_RESULT]) + rc.to_bytes(4, "little"))
+            if rc == 0 and self.done_token:
+                self.queue.append(bytes([_FRAME_STDOUT]) + (self.done_token + "\n").encode())
+            if self.p.unknown_result:
+                self.queue.append(
+                    bytes([_FRAME_RESULT]) + json.dumps({"exit_code": None}).encode()
+                )
+            else:
+                self.queue.append(bytes([_FRAME_RESULT]) + rc.to_bytes(4, "little"))
 
     def recv(self, timeout=None):
         if self.queue:
@@ -170,7 +190,32 @@ def test_the_write_command_is_private_and_size_checked():
     _inject(p, "/tmp/x.env", "K=v\n")
     cmd = next(c for c in (_command_of(u) for u in p.urls) if "head -c" in c)
     assert cmd.index("umask 077") < cmd.index("head -c 4")
-    assert "chmod 600" in cmd and "wc -c" in cmd
+    assert "wc -c" in cmd
+
+
+def test_a_preexisting_file_is_made_private_before_any_byte_is_written():
+    # `>` keeps an existing file's mode, so chmod must come BEFORE the write, on an
+    # emptied file: otherwise a pre-existing 0644 file holds the secret readable.
+    p = FakeProvider()
+    _inject(p, "/tmp/x.env", "K=v\n")
+    cmd = next(c for c in (_command_of(u) for u in p.urls) if "head -c" in c)
+    assert ": > /tmp/x.env" in cmd
+    assert cmd.index(": > /tmp/x.env") < cmd.index("chmod 600") < cmd.index("head -c 4")
+
+
+def test_an_unknown_exit_code_is_not_taken_as_success():
+    # The #85 shim reports a null exit code as 0; a short write must still raise.
+    p = FakeProvider(size_check_rc=1, unknown_result=True)
+    with pytest.raises(RuntimeError, match="/tmp/x.env"):
+        _inject(p, "/tmp/x.env", "K=v\n")
+
+
+def test_a_payload_over_one_chunk_arrives_whole_in_several_frames():
+    big = ("X" * 1000 + "\n") * 80  # 80 080 bytes: three 32 KiB stdin frames
+    p = FakeProvider()
+    _inject(p, "/tmp/big.env", big)
+    assert [v for k, v in p.delivered.items() if "head -c" in k] == [big.encode()]
+    assert p.stdin_frames == 3
 
 
 def test_a_channel_that_never_delivers_fails_loudly_not_empty():
@@ -186,15 +231,10 @@ def test_a_failed_size_check_raises():
 
 
 def test_empty_content_writes_an_empty_file_without_stdin():
+    # `head -c 0` is not portable (BSD head refuses it): empty content needs no stdin.
     p = FakeProvider()
     _inject(p, "/tmp/empty.env", "")
-    assert [v for k, v in p.delivered.items() if "head -c 0" in k] == [b""]
-
-
-def test_the_secret_never_reaches_logs_or_stdout(caplog, capsys):
-    caplog.set_level(logging.DEBUG)
-    _inject(FakeProvider(), "/tmp/x.env", PAYLOAD)
-    out = capsys.readouterr()
-    blob = caplog.text + out.out + out.err
-    assert fake_secret("inject") not in blob
-    assert base64.b64encode(PAYLOAD.encode()).decode()[:24] not in blob
+    cmds = [_command_of(u) for u in p.urls if u]
+    assert not any("head -c" in c for c in cmds), cmds
+    assert any(": > /tmp/empty.env" in c and "chmod 600" in c for c in cmds), cmds
+    assert p.stdin_frames == 0
