@@ -220,6 +220,17 @@ class FakeProviderProxy:
             if m:  # #67: the inject write is fed over stdin, after the ready marker
                 self._stdin_write(conn, m.group(1), int(m.group(2)), m.group(3))
                 return
+            r = self._READY.search(self._script)
+            if r:  # a marker-wrapped command with no stdin (the empty write)
+                e = re.search(r": > ('(?:[^']|'\"'\"')*'|\S+)", self._script)
+                if e:
+                    self.shell.fs[shlex.split(e.group(1))[0]] = b""
+                conn.send(_envelope(bytes([_STDOUT]) + (r.group(1) + "\n").encode()))
+                done = self._DONE.search(self._script)
+                if done:
+                    conn.send(_envelope(bytes([_STDOUT]) + (done.group(1) + "\n").encode()))
+                conn.send(_envelope(bytes([_RESULT]) + json.dumps({"exit_code": 0}).encode()))
+                return
 
         if self.shell.failure_message is not None:
             conn.send(_envelope(bytes([_FAILURE]) + self.shell.failure_message.encode()))
@@ -238,6 +249,7 @@ class FakeProviderProxy:
         r"printf '%s\\n' (JA_STDIN_READY_[0-9a-f]+);.*?head -c (\d+) > ('(?:[^']|'\"'\"')*'|\S+)"
     )
     _DONE = re.compile(r"(JA_STDIN_DONE_[0-9a-f]+)")
+    _READY = re.compile(r"printf '%s\\n' (JA_STDIN_READY_[0-9a-f]+);")
     # Like a real provider, stdin that arrives before the exec stream is attached is
     # lost: the fake attaches (and prints the ready marker) only after this delay.
     ATTACH_DELAY_S = 0.3

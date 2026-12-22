@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 import urllib.parse
 from unittest.mock import patch
 
@@ -68,12 +69,20 @@ class FakeProvider:
         deliver_stdin: bool = True,
         size_check_rc: int | None = None,
         unknown_result: bool = False,
+        error_after_stdin: str | None = None,
+        chatter_s: float = 0.0,
     ):
         self.deliver_stdin = deliver_stdin
         self.size_check_rc = size_check_rc
         # The #85 shim: a result frame whose exit code is null reads as exit 0.
         self.unknown_result = unknown_result
         self.stdin_frames = 0  # 104 frames that carried data
+        # After the payload: a proxy error frame with this text (e.g. one that reads
+        # like an auth expiry), or chatter (stdout frames, never a completion) for
+        # this many seconds before a bare exit-0 result.
+        self.error_after_stdin = error_after_stdin
+        self.chatter_s = chatter_s
+        self.payload_commands = 0  # connects whose command reads stdin (head -c)
         self.urls: list[str] = []  # every URL the client sent, connect and frames
         self.delivered: dict[str, bytes] = {}  # command -> stdin bytes the container saw
 
@@ -107,8 +116,19 @@ class _Session:
                 self.queue.append(bytes([_FRAME_STDOUT]) + (m.group(1) + "\n").encode())
             d = re.search(r"(JA_STDIN_DONE_[0-9a-f]+)", self.command)
             self.done_token = d.group(1) if d else None
-            if "head -c" not in self.command:
-                self.queue.append(bytes([_FRAME_RESULT]) + (0).to_bytes(4, "little"))
+            if "head -c" in self.command:
+                self.p.payload_commands += 1
+            else:  # a command with no stdin (mkdir, the empty write): it just runs
+                rc = 0 if self.p.size_check_rc is None else self.p.size_check_rc
+                d0 = re.search(r"(JA_STDIN_DONE_[0-9a-f]+)", self.command)
+                if rc == 0 and d0:
+                    self.queue.append(bytes([_FRAME_STDOUT]) + (d0.group(1) + "\n").encode())
+                if self.p.unknown_result:
+                    self.queue.append(
+                        bytes([_FRAME_RESULT]) + json.dumps({"exit_code": None}).encode()
+                    )
+                else:
+                    self.queue.append(bytes([_FRAME_RESULT]) + rc.to_bytes(4, "little"))
             return
         frame = base64.b64decode(msg["data"])
         if frame[:1] != bytes([_FRAME_STDIN]):
@@ -123,6 +143,12 @@ class _Session:
             self.done = True
             self.p.delivered[self.command or ""] = self.stdin
             rc = 0 if self.p.size_check_rc is None else self.p.size_check_rc
+            if self.p.error_after_stdin is not None:
+                self.queue.append(self.p.error_after_stdin)  # type: ignore[arg-type]
+                return
+            if self.p.chatter_s:
+                self.chatter_until = time.monotonic() + self.p.chatter_s
+                return
             if rc == 0 and self.done_token:
                 self.queue.append(bytes([_FRAME_STDOUT]) + (self.done_token + "\n").encode())
             if self.p.unknown_result:
@@ -132,9 +158,19 @@ class _Session:
             else:
                 self.queue.append(bytes([_FRAME_RESULT]) + rc.to_bytes(4, "little"))
 
+    chatter_until = 0.0
+
     def recv(self, timeout=None):
+        if self.chatter_until:
+            if time.monotonic() < self.chatter_until:
+                time.sleep(0.02)
+                return bytes([_FRAME_STDOUT]) + b"."
+            self.chatter_until = 0.0
+            return bytes([_FRAME_RESULT]) + (0).to_bytes(4, "little")
         if self.queue:
             frame = self.queue.pop(0)
+            if isinstance(frame, str):  # a proxy error envelope
+                return frame
             if frame[0] == _FRAME_STDOUT:
                 self.ready_emitted = True
             return frame
@@ -238,3 +274,30 @@ def test_empty_content_writes_an_empty_file_without_stdin():
     assert not any("head -c" in c for c in cmds), cmds
     assert any(": > /tmp/empty.env" in c and "chmod 600" in c for c in cmds), cmds
     assert p.stdin_frames == 0
+
+
+def test_a_post_payload_error_that_reads_like_auth_expiry_never_resends():
+    # The proxy's error prose is provider-controlled; "jwt expired" after the payload
+    # went out must end the inject, not reconnect and send the secret again.
+    err = json.dumps({"type": "websocket", "error": "jwt expired", "message": "jwt expired"})
+    p = FakeProvider(error_after_stdin=err)
+    with pytest.raises(RuntimeError):
+        _inject(p, "/tmp/x.env", "K=v\n")
+    assert p.payload_commands == 1, "the payload was sent more than once"
+
+
+def test_the_empty_write_needs_its_completion_marker_too():
+    # The #85 shim reads a null exit code as 0; the empty path must not trust it.
+    p = FakeProvider(size_check_rc=1, unknown_result=True)
+    with pytest.raises(RuntimeError, match="/tmp/empty.env"):
+        _inject(p, "/tmp/empty.env", "")
+
+
+def test_the_post_payload_wait_has_a_total_deadline():
+    # A provider that keeps sending output and never completes must not hold the
+    # client past its budget (recv_timeout, 2 s here), however chatty it is.
+    p = FakeProvider(chatter_s=8.0)
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError):
+        _inject(p, "/tmp/x.env", "K=v\n")
+    assert time.monotonic() - t0 < 6.0

@@ -107,6 +107,12 @@ class TestInjectEndToEnd:
         assert exc.value.code == 0
         assert "s3cret" in capsys.readouterr().out
 
+    def test_inject_empty_content_round_trip(self, fake_akash, capsys):
+        """Empty content: no stdin, but the same ready/completion markers (#67)."""
+        rc = _run_cli(["just-akash", "inject", "--dseq", "1234", "--env", "EMPTY="])
+        assert rc is None
+        assert "Injected 1 secret" in capsys.readouterr().out
+
     def test_inject_does_not_log_the_payload_at_debug(self, fake_akash, caplog):
         """AKASH_DEBUG=1 turns on DEBUG logging, and the websockets library logs every
         outgoing frame at DEBUG. The stdin frame carries the payload, so the real
