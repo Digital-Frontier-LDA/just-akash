@@ -3526,6 +3526,11 @@ class TestE2eConcurrentOperations:
         assert len(results) > 0 or len(errors) > 0  # At least some activity
         # No crashes should occur
         assert not any("AttributeError" in err or "TypeError" in err for err in errors)
+        # just-akash-o69: the test must leave the real client bound behind it.
+        import just_akash.api as _api
+        import just_akash.deploy as _deploy
+
+        assert _deploy.AkashConsoleAPI is _api.AkashConsoleAPI, _deploy.AkashConsoleAPI
 
 
 class TestE2eLargeScaleDataHandling:
