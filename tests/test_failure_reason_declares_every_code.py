@@ -22,11 +22,11 @@ REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github" / "workflows" / "runner-pool.yml"
 
 # One whole UPPER_SNAKE name: a token, never a substring of a longer token.
-_NAME = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*")
+_NAME = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*(?![A-Za-z0-9_])")
 # The single declarative sentence; everything after it is prose.
 _DECLARED = re.compile(r"One of (.*?)(?:[—–-])\s*or empty on success", re.DOTALL)
-_LITERAL = re.compile(r"failure_reason=([A-Z][A-Z0-9_]*)")
-_REASON_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])REASON=([A-Z][A-Z0-9_]*)")
+_LITERAL = re.compile(r"failure_reason=([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])")
+_REASON_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])REASON=([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])")
 # The one way a REASON= assignment reaches the caller.
 _EMITS_REASON_VAR = re.compile(r"failure_reason=\$\{?REASON\}?\b.*GITHUB_OUTPUT")
 

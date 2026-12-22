@@ -1682,9 +1682,10 @@ jobs:
             # ci_only third parties, which the nke owned-only default (just-akash-nke) refuses
             # before create. --allow-third-party-providers lets this deploy NAME one. It never
             # widens the auction: deploy.py still admits only CI_ONLY_PROVIDERS, never a GPU SDL,
-            # and refuses a Flynn or unresolvable wallet. So passing it always is safe — when
-            # every candidate is ours it is a no-op, and it enables the ci_only candidates
-            # otherwise (just-akash-szc).
+            # and refuses a Flynn or unresolvable wallet. So passing it always is safe. It is not
+            # a no-op when every candidate is ours: the wallet's account must then resolve to a
+            # non-Flynn one, or the attempt is refused before create (fail closed). It enables
+            # the ci_only candidates otherwise (just-akash-szc).
             AKASH_PROVIDERS='' AKASH_PROVIDERS_BACKUP='' "${JA[@]}" deploy --sdl /tmp/runner-sdl.minted.yaml --deposit "$REQUIRED_DEPOSIT_USD" --bid-wait 60 \
               --allow-third-party-providers --bid-wait-retry 120 "${SELECT_ARGS[@]}" "${PROV_ARGS[@]}" 2>&1 | tee /tmp/ja.log || DEPLOY_RC=${PIPESTATUS[0]}
             rm -f /tmp/runner-sdl.minted.yaml

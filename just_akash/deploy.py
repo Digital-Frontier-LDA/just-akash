@@ -1002,7 +1002,11 @@ def _sdl_gpu_units(path: str | None = None, *, text: str | None = None) -> int:
         raise ValueError("profiles.compute is not a mapping")
     total = 0
     for profile in compute.values():
-        resources = (profile or {}).get("resources") if isinstance(profile, dict) else None
+        if profile is None:
+            continue
+        if not isinstance(profile, dict):
+            raise ValueError("a compute profile is not a mapping")
+        resources = profile.get("resources")
         if resources is None:
             continue
         if not isinstance(resources, dict):
@@ -1013,7 +1017,11 @@ def _sdl_gpu_units(path: str | None = None, *, text: str | None = None) -> int:
         units = gpu.get("units") if isinstance(gpu, dict) else None
         if isinstance(units, bool) or not isinstance(units, (int, str)):
             raise ValueError("gpu.units is not a number")
-        total += int(units)
+        count = int(units)
+        if count < 0:
+            # A negative count could net another profile's GPUs to zero.
+            raise ValueError("gpu.units is negative")
+        total += count
     return total
 
 
@@ -3370,14 +3378,14 @@ def deploy_main():
         )
         sys.exit(2)
     # Without a preferred tier this flag inverts its own promise: has_allowlist becomes False
-    # and deploy() accepts a bid from ANY provider. Same guard as cli.py -- both entry points
+    # and deploy() accepts a bid from any of our providers. Same guard as cli.py -- both entry points
     # reach the same deploy(). Raised by Copilot on #145.
     if args.no_backup_fallback and not _resolve_tier(args.preferred_providers, "AKASH_PROVIDERS"):
         print(
             "Error: --no-backup-fallback requires a preferred provider, and none is "
             "configured. Pass --provider or set AKASH_PROVIDERS. Without one there is no "
-            "allowlist at all, so the deploy would accept a bid from ANY provider -- the "
-            "opposite of what this flag promises.",
+            "allowlist at all, so the deploy would accept a bid from any of our providers -- "
+            "the opposite of what this flag promises.",
             file=sys.stderr,
         )
         sys.exit(2)
