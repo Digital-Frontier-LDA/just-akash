@@ -196,6 +196,24 @@ class TestNonPublicTargetsAreRefused:
         for text, public in table.items():
             assert is_public_address(a(text)) is public, text
 
+    def test_the_other_v4_embeddings_of_a_mesh_host_stay_blocked(self):
+        """GA D-20261222-018, Sentinel's residual note on #255: the IPv4-COMPATIBLE
+        form (::100.99.2.139, deprecated) and the NAT64 well-known prefix
+        (64:ff9b::6463:28b = 100.99.2.139 embedded) are not unwrapped like
+        ::ffff:. Today they are refused anyway, because the stdlib reports both
+        prefixes as reserved (and so their public embeddings are refused too,
+        which fails closed). This pins the CGNAT ones as BLOCKED in both guards,
+        so a stdlib or predicate change that re-opens them fails here."""
+        import ipaddress
+
+        from just_akash.ip_smoke import is_curlable
+        from just_akash.provider_capacity import _is_public_host, is_public_address
+
+        for text in ["::100.99.2.139", "64:ff9b::6463:28b"]:
+            assert is_public_address(ipaddress.ip_address(text)) is False, text
+            assert is_curlable(text) is False, text
+            assert _is_public_host(text) is False, text
+
     def test_a_genuinely_public_url_is_still_allowed(self, monkeypatch):
         """The control. A guard that refuses everything would pass every test above
         while making the feature useless. Resolution stubbed — see the note on
