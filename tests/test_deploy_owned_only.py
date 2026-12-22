@@ -429,7 +429,6 @@ def test_the_gpu_count_refuses_duplicate_and_repeated_merge_keys(sdl_text):
         deploy_mod._sdl_gpu_units(text=sdl_text)
 
 
-
 # --- claude delta read of d29d8a56 (BLOCK B1): keys equal in Python but not as text -------------
 # PyYAML (YAML 1.1) reads yes/on/true as the same bool, 1/0x1 as the same int, null/~ as None,
 # so two such profile names collapse and the GPU one can vanish; js-yaml (YAML 1.2) keeps
@@ -498,8 +497,8 @@ def test_the_gpu_count_refuses_breaks_the_parsers_disagree_on(brk):
     sdl_text = (
         "profiles:\n  compute:\n    web:\n      resources:\n"
         "        cpu: {units: 1}\n"
-        f"        #{brk}        note: \"\n"
-        "        gpu:\n          units: 1\n        # \"\n"
+        f'        #{brk}        note: "\n'
+        '        gpu:\n          units: 1\n        # "\n'
     )
     with pytest.raises(ValueError):
         deploy_mod._sdl_gpu_units(text=sdl_text)
@@ -517,8 +516,15 @@ def test_the_gpu_count_refuses_breaks_the_parsers_disagree_on(brk):
         "profiles:\n  compute:\n    a:\n      resources:\n        <<: *g\n",
         "profiles:\n  compute:\n    a:\n      resources:\n        __proto__: {gpu: {units: 1}}\n",
     ],
-    ids=["bang_merge_flow", "bang_merge_block", "explicit_tag", "directive", "alias", "merge",
-         "proto"],
+    ids=[
+        "bang_merge_flow",
+        "bang_merge_block",
+        "explicit_tag",
+        "directive",
+        "alias",
+        "merge",
+        "proto",
+    ],
 )
 def test_the_gpu_count_refuses_tags_anchors_merges_and_proto(sdl_text):
     with pytest.raises(ValueError):
@@ -567,8 +573,18 @@ def test_the_gpu_count_refuses_more_than_one_document():
 @pytest.mark.parametrize(
     "units",
     ["010", '"1"', "'1'", "1_0", "0x1", "+1", "1.0", "\uff11", "1e0", "00"],
-    ids=["octal", "dquoted", "squoted", "underscore", "hex", "plus", "float", "fullwidth",
-         "exp", "double_zero"],
+    ids=[
+        "octal",
+        "dquoted",
+        "squoted",
+        "underscore",
+        "hex",
+        "plus",
+        "float",
+        "fullwidth",
+        "exp",
+        "double_zero",
+    ],
 )
 def test_gpu_units_must_be_a_plain_ascii_decimal(units):
     sdl_text = (
