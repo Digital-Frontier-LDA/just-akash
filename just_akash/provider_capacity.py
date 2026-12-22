@@ -76,6 +76,23 @@ def _is_cgnat(addr: ipaddress._BaseAddress) -> bool:
     return addr in ipaddress.ip_network("100.64.0.0/10")
 
 
+def is_public_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether one resolved address is public: the ONE answer for every guard on a
+    provider-controlled target (#255). `_is_public_host` applies it to each address a
+    provider-advertised hostname resolves to; `ip_smoke.is_curlable` applies it to the
+    address a provider's lease-status names. Two predicates on one trust boundary
+    drifted once (CGNAT was added here only), so there is now only this one."""
+    return not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+        or _is_cgnat(addr)  # RFC 6598 100.64.0.0/10: is_private=False, but our mesh lives here
+    )
+
+
 def _is_public_host(host: str) -> bool:
     """Whether ``host`` resolves ONLY to public addresses.
 
@@ -104,15 +121,7 @@ def _is_public_host(host: str) -> bool:
             addr = ipaddress.ip_address(info[4][0])
         except ValueError:
             return False
-        if (
-            addr.is_private
-            or addr.is_loopback
-            or addr.is_link_local
-            or addr.is_reserved
-            or addr.is_multicast
-            or addr.is_unspecified
-            or _is_cgnat(addr)  # RFC 6598 100.64.0.0/10: is_private=False, but our mesh lives here
-        ):
+        if not is_public_address(addr):
             return False
     return True
 
