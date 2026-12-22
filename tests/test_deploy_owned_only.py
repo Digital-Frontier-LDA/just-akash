@@ -429,18 +429,6 @@ def test_the_gpu_count_refuses_duplicate_and_repeated_merge_keys(sdl_text):
         deploy_mod._sdl_gpu_units(text=sdl_text)
 
 
-def test_the_gpu_count_still_reads_one_merge_key_and_a_merge_list():
-    one = (
-        "g: &g\n  gpu:\n    units: 2\n"
-        "profiles:\n  compute:\n    a:\n      resources:\n        <<: *g\n"
-    )
-    assert deploy_mod._sdl_gpu_units(text=one) == 2
-    merge_list = (
-        "g: &g\n  gpu:\n    units: 1\nc: &c\n  cpu:\n    units: 1\n"
-        "profiles:\n  compute:\n    a:\n      resources:\n        <<: [*g, *c]\n"
-    )
-    assert deploy_mod._sdl_gpu_units(text=merge_list) == 1
-
 
 # --- claude delta read of d29d8a56 (BLOCK B1): keys equal in Python but not as text -------------
 # PyYAML (YAML 1.1) reads yes/on/true as the same bool, 1/0x1 as the same int, null/~ as None,
@@ -496,3 +484,51 @@ def test_the_repo_sdls_still_count(tmp_path):
         assert deploy_mod._sdl_gpu_units(text=text) >= 0, f.name
     quoted = "profiles:\n  compute:\n    'yes':\n      resources:\n        cpu: {}\n"
     assert deploy_mod._sdl_gpu_units(text=quoted) == 0
+
+
+# --- claude read of 3662b0fc (BLOCK B1, B2): the opt-out counts only a YAML subset -------------
+# PyYAML and js-yaml disagree on U+0085/U+2028/U+2029 (a line break to one, text to the
+# other), on a non-specific '!' tag on '<<', and on '__proto__'. GA option (a): refuse every
+# explicit tag, directive, anchor, alias, merge key and those breaks, so what is counted and
+# what the Console reads are the same document by construction.
+
+
+@pytest.mark.parametrize("brk", ["\u0085", "\u2028", "\u2029"], ids=["nel", "ls", "ps"])
+def test_the_gpu_count_refuses_breaks_the_parsers_disagree_on(brk):
+    sdl_text = (
+        "profiles:\n  compute:\n    web:\n      resources:\n"
+        "        cpu: {units: 1}\n"
+        f"        #{brk}        note: \"\n"
+        "        gpu:\n          units: 1\n        # \"\n"
+    )
+    with pytest.raises(ValueError):
+        deploy_mod._sdl_gpu_units(text=sdl_text)
+
+
+@pytest.mark.parametrize(
+    "sdl_text",
+    [
+        'profiles:\n  compute:\n    {! "<<": {resources: {gpu: {units: 1}}}}\n',
+        "profiles:\n  compute:\n    ! <<: {resources: {gpu: {units: 1}}}\n",
+        "profiles:\n  compute:\n    a:\n      resources: !!map {}\n",
+        "%YAML 1.1\n---\nprofiles: {}\n",
+        "g: &g {units: 1}\nprofiles:\n  compute:\n    a:\n      resources:\n        gpu: *g\n",
+        "g: &g\n  gpu: {units: 1}\n"
+        "profiles:\n  compute:\n    a:\n      resources:\n        <<: *g\n",
+        "profiles:\n  compute:\n    a:\n      resources:\n        __proto__: {gpu: {units: 1}}\n",
+    ],
+    ids=["bang_merge_flow", "bang_merge_block", "explicit_tag", "directive", "alias", "merge",
+         "proto"],
+)
+def test_the_gpu_count_refuses_tags_anchors_merges_and_proto(sdl_text):
+    with pytest.raises(ValueError):
+        deploy_mod._sdl_gpu_units(text=sdl_text)
+
+
+def test_the_gpu_count_still_reads_unicode_in_comments_and_quoted_keys():
+    sdl_text = (
+        "# a note \u2014 with \u26a0 in a comment\n"
+        "profiles:\n  compute:\n    'web':\n      resources:\n"
+        '        "gpu":\n          units: 1\n'
+    )
+    assert deploy_mod._sdl_gpu_units(text=sdl_text) == 1
