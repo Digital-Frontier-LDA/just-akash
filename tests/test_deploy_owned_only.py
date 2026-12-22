@@ -344,6 +344,7 @@ def test_szc_runner_pool_deploy_carries_the_opt_out_flag():
     # so a ci_only candidate is nameable. deploy.py still admits only CI_ONLY_PROVIDERS, never a
     # GPU SDL, and refuses a Flynn or unresolvable wallet, so passing it always is safe.
     import pathlib
+
     import yaml
 
     doc = yaml.safe_load(
