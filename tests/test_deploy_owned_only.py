@@ -371,3 +371,36 @@ def test_szc_runner_pool_deploy_carries_the_opt_out_flag():
         "candidates can be ci_only third parties, which the nke owned-only default would "
         "refuse before create (just-akash-szc)"
     )
+
+
+# --- claude read of 75638a75, N1: the GPU count must not net to zero or skip a profile -----------
+
+
+def _gpu_sdl(compute_yaml: str) -> str:
+    return "profiles:\n  compute:\n" + compute_yaml
+
+
+@pytest.mark.parametrize(
+    "compute_yaml",
+    [
+        # 1 + -1 nets to 0 and would pass the opt-out's no-GPU check.
+        "    a:\n      resources:\n        gpu:\n          units: 1\n"
+        "    b:\n      resources:\n        gpu:\n          units: -1\n",
+        # A negative count alone, and as a string.
+        "    a:\n      resources:\n        gpu:\n          units: -2\n",
+        '    a:\n      resources:\n        gpu:\n          units: "-1"\n',
+        # A compute profile written as a list was skipped, i.e. counted 0.
+        "    a:\n      - resources:\n          gpu:\n            units: 1\n",
+    ],
+    ids=["nets_to_zero", "negative", "negative_string", "list_profile"],
+)
+def test_the_gpu_count_refuses_negative_units_and_non_mapping_profiles(compute_yaml):
+    with pytest.raises(ValueError):
+        deploy_mod._sdl_gpu_units(text=_gpu_sdl(compute_yaml))
+
+
+def test_the_gpu_count_still_reads_a_plain_cpu_and_gpu_sdl():
+    cpu_only = "    a:\n      resources:\n        cpu:\n          units: 1\n"
+    assert deploy_mod._sdl_gpu_units(text=_gpu_sdl(cpu_only)) == 0
+    two = "    a:\n      resources:\n        gpu:\n          units: 2\n"
+    assert deploy_mod._sdl_gpu_units(text=_gpu_sdl(two)) == 2

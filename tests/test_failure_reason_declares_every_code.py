@@ -121,6 +121,9 @@ def test_the_parser_reads_only_the_one_of_list() -> None:
     # A lowercase or digit prefix garbles a name; it must not still count as declared.
     garbled = "Nothing useful. One of xALPHA_BIRD, 9DELTA_LION, GAMMA_FISH — or empty on success."
     assert _declared_names(garbled) == {"GAMMA_FISH"}
+    # A garbled END must not yield a shorter name by backtracking either.
+    tail = "Nothing useful. One of ALPHA_BIRDx, DELTA_LION9x, GAMMA_FISH — or empty on success."
+    assert _declared_names(tail) == {"GAMMA_FISH"}
 
 
 @pytest.mark.parametrize(
@@ -165,6 +168,9 @@ def test_own_reasons_count_only_writes_that_reach_the_output() -> None:
     }
     via = 'echo "failure_reason=${REASON}" >> "$GITHUB_OUTPUT"\n'
     assert _workflow_own_reasons(assigned + via, members) == {"VIA_VAR"}
+    # Garbled ends yield nothing, not a shorter name.
+    garbled = 'echo "failure_reason=EMITTED_ONEx" >> "$GITHUB_OUTPUT"\nREASON=VIA_VARx\n'
+    assert _workflow_own_reasons(garbled + via, members) == set()
 
 
 # --------------------------------------------------------------------------- #
