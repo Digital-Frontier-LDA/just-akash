@@ -476,7 +476,7 @@ class TestSSHTransportRegression:
         ):
             assert t.exec("bad-command") == 127
 
-    def test_ssh_transport_inject_writes_then_chmods(self):
+    def test_ssh_transport_inject_makes_private_before_writing(self):
         from just_akash.transport import SSHTransport, TransportConfig
 
         config = TransportConfig(dseq="123", api_key=_KEY)
@@ -498,11 +498,21 @@ class TestSSHTransportRegression:
         ):
             t.inject("/home/user/.env", "KEY=val\n")
 
-        # Expect: mkdir, cat >, chmod 600
-        assert len(calls) == 3
-        assert any("mkdir" in " ".join(c) for c in calls)
-        assert any("cat >" in " ".join(c) for c in calls)
-        assert any("chmod 600" in " ".join(c) for c in calls)
+        # Expect: mkdir, then one command that makes the target private
+        # (`umask 077; : > path && chmod 600 path`) before it writes (just-akash-lll),
+        # never a chmod AFTER the write.
+        assert len(calls) == 2
+        assert "mkdir" in " ".join(calls[0])
+        final = " ".join(calls[1])
+        assert "umask 077" in final
+        assert ": >" in final
+        assert "chmod 600" in final
+        assert "head -c" in final
+        assert final.index("chmod 600") < final.index("head -c")
+        # The write is byte-count-checked: head -c N > path, then wc -c == N.
+        n = len(b"KEY=val\n")
+        assert f"head -c {n} >" in final
+        assert "wc -c" in final and f'= "{n}" ]' in final
 
 
 # ---------------------------------------------------------------------------
