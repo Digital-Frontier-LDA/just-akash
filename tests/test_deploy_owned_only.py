@@ -335,3 +335,38 @@ def test_n6_both_emptiest_capacity_probes_go_through_the_eligible_filter():
     bids = [_make_bid(STRANGER, 1), _make_bid(H4I, 2), _make_bid(HURRICANE, 3)]
     assert deploy_mod._eligible_bidders(bids, [H4I], []) == [H4I]
     assert deploy_mod._eligible_bidders(bids, [H4I], [HURRICANE]) == [H4I, HURRICANE]
+
+
+def test_szc_runner_pool_deploy_carries_the_opt_out_flag():
+    # just-akash-szc: the pool's candidate list (PREFERRED_CANDIDATES / FALLBACK_CANDIDATES) can
+    # carry the CI runner registry's ci_only third parties, which the nke owned-only default
+    # refuses before create. The pool's deploy must therefore pass --allow-third-party-providers,
+    # so a ci_only candidate is nameable. deploy.py still admits only CI_ONLY_PROVIDERS, never a
+    # GPU SDL, and refuses a Flynn or unresolvable wallet, so passing it always is safe.
+    import pathlib
+    import yaml
+
+    doc = yaml.safe_load(
+        (pathlib.Path(__file__).parents[1] / ".github/workflows" / "runner-pool.yml").read_text()
+    )
+    steps = doc["jobs"]["pool"]["steps"]
+    provision = next(s for s in steps if s.get("id") == "provision")
+    body = provision["run"]
+
+    # This is the candidate-built deploy: PROV_ARGS is assembled from the two candidate lists.
+    assert "for p in $PREFERRED_CANDIDATES" in body
+    assert "for p in $FALLBACK_CANDIDATES" in body
+    assert "PROV_ARGS+=(--provider" in body
+    assert "PROV_ARGS+=(--backup-provider" in body
+
+    # The pool has exactly one deploy call; it expands the candidate-built PROV_ARGS.
+    assert body.count('"${JA[@]}" deploy') == 1
+    start = body.index('"${JA[@]}" deploy')
+    end = body.index(" 2>&1", start)
+    invocation = body[start:end]
+    assert "${PROV_ARGS[@]}" in invocation, "the deploy must use the candidate-built PROV_ARGS"
+    assert "--allow-third-party-providers" in invocation, (
+        "the pool deploy must pass --allow-third-party-providers: its PREFERRED/FALLBACK "
+        "candidates can be ci_only third parties, which the nke owned-only default would "
+        "refuse before create (just-akash-szc)"
+    )
