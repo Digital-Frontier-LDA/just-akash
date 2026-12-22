@@ -128,7 +128,12 @@ records (see `docs/exec-reliability-investigation.md`).
 ## `transport/ssh.py` — SSH fallback
 
 `SSHTransport` wraps `api._build_ssh_cmd` / `_extract_ssh_info` / `_find_ssh_key`.
-`inject` does `mkdir -p` + `cat > path` + `chmod 600` (fail-closed if chmod fails).
+`inject` does `mkdir -p`, then one command — `umask 077; : > path && chmod 600 path &&
+head -c <n> > path && [ "$(wc -c < path | tr -d " ")" = "<n>" ]` — fed by the content's
+UTF-8 bytes on ssh's stdin (never argv), exactly mirroring the lease-shell command
+(just-akash-lll): the target is private before any secret byte, any error of those
+steps fails the inject, and success needs the byte-count check, not an exit code alone.
+Empty content runs only the private step (no stdin).
 
 ## `smoke_providers.py` — provider capability smoke
 

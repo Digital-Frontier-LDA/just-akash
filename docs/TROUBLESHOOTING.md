@@ -42,9 +42,11 @@ causes apart. Cross-references `exec-reliability-investigation.md` for the deep 
   If you still see a base64 payload in a logged URL, you're on an old version — upgrade.
 - **`inject` fails with "the stdin channel never became ready"** — the write command
   never printed its ready marker, so no secret byte was sent (the target file may
-  already have been emptied). Retry. Don't fall back to `--transport ssh` for
-  secrets yet: its write lands before its `chmod 600` and ignores a failed chmod, so
-  a pre-existing readable file can expose the secret (fix tracked in just-akash-lll).
+  already have been emptied). Retry. The `--transport ssh` path is private-before-write
+  now (just-akash-lll): `umask 077; : > path && chmod 600 path` runs before any secret
+  byte, the write is byte-count-checked, and any failure of those steps is an error,
+  so it no longer leaves a pre-existing readable file exposed. It is still the fallback
+  of last resort — the lease-shell transport needs no sshd in the container.
 - **`inject` fails with "the write was never confirmed"** — the payload was sent but
   the command's completion marker never came back. The file's state is unknown;
   retry (inject overwrites the whole file).
