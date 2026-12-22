@@ -1500,6 +1500,13 @@ def _ingress_uri(dseq: str) -> str | None:
     return None
 
 
+# The ingress fetch keeps urllib's default VERIFYING HTTPS context (an ingress may
+# redirect to https), with n6p's redirect check. It must not reuse
+# provider_capacity._OPENER, whose context skips certificate checks on purpose
+# (capacity endpoints are self-signed and carry no secret). #559, CodeRabbit.
+_SMOKE_OPENER = urllib.request.build_opener(provider_capacity._CheckedRedirects())
+
+
 def _fetch(uri: str, timeout: int = 10) -> str:
     # `uri` is the provider-assigned ingress hostname from lease status; require it to
     # be a bare host[:port] so a surprising value can't smuggle a scheme or path into
@@ -1508,11 +1515,11 @@ def _fetch(uri: str, timeout: int = 10) -> str:
         raise ValueError(f"unexpected ingress host: {uri!r}")
     # The host is still provider-controlled, so it must resolve public (not our CGNAT
     # mesh, private, loopback or link-local space) and every redirect is re-checked
-    # (just-akash-817; same guard and opener as provider_capacity, #255 and n6p). A
+    # (just-akash-817; same guard and redirect check as provider_capacity, #255, n6p). A
     # refusal is a ValueError, which callers treat as unreachable: the check FAILs.
     url = provider_capacity._require_safe_url(f"http://{uri}/")
     req = provider_capacity._require_safe_request(urllib.request.Request(url))  # noqa: S310
-    with provider_capacity._OPENER.open(req, timeout=timeout) as r:  # plain-http ingress
+    with _SMOKE_OPENER.open(req, timeout=timeout) as r:  # plain-http ingress, verified https
         return r.read().decode("utf-8", "replace")
 
 
