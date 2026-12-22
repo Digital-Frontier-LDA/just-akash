@@ -113,6 +113,8 @@ class TestNonPublicTargetsAreRefused:
             "http://100.99.100.246:9091/status",  # RFC6598 CGNAT — Tron on the mesh (issue #255)
             "http://100.64.0.0/status",  # CGNAT /10 base
             "http://100.127.255.255/status",  # CGNAT /10 upper edge
+            "http://[::ffff:100.99.2.139]/status",  # IPv4-mapped CGNAT (issue #255, 4 Sep)
+            "http://[::ffff:100.64.0.1]/status",  # IPv4-mapped CGNAT, inside the /10
         ],
     )
     def test_a_provider_cannot_point_us_at_our_own_network(self, url):
@@ -163,6 +165,36 @@ class TestNonPublicTargetsAreRefused:
         assert not _is_cgnat(a("99.255.255.255"))
         # v6 is not in the CGNAT v4 range:
         assert not _is_cgnat(a("::1"))
+        # ...unless it IS a v4 address, written IPv4-mapped (#255, 4 Sep):
+        assert _is_cgnat(a("::ffff:100.99.2.139"))
+        assert not _is_cgnat(a("::ffff:100.128.0.0"))
+
+    def test_the_ipv4_mapped_form_is_unwrapped_before_the_cgnat_test(self):
+        """#255, 4 Sep: `is_private` unwraps an IPv4-mapped address and defers to the
+        v4, which works for RFC 1918 only because that v4 IS private. CGNAT is not, so
+        `::ffff:100.99.2.139` (oni_dc's akash-node RPC, written another way) passes
+        every stdlib predicate, and an IPv6Address is never `in` an IPv4Network. The
+        shared predicate must unwrap FIRST. This is the issue's own table, plus the
+        dotted /10 edges."""
+        import ipaddress
+
+        from just_akash.provider_capacity import is_public_address
+
+        a = ipaddress.ip_address
+        assert not a("::ffff:100.99.2.139").is_private  # the trap
+        table = {
+            "100.99.2.139": False,
+            "::ffff:100.99.2.139": False,
+            "::ffff:100.64.0.1": False,
+            "8.8.8.8": True,
+            "::ffff:8.8.8.8": True,
+            "100.63.255.255": True,
+            "100.64.0.0": False,
+            "100.127.255.255": False,
+            "100.128.0.0": True,
+        }
+        for text, public in table.items():
+            assert is_public_address(a(text)) is public, text
 
     def test_a_genuinely_public_url_is_still_allowed(self, monkeypatch):
         """The control. A guard that refuses everything would pass every test above

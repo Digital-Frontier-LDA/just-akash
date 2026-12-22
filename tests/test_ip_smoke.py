@@ -524,7 +524,14 @@ class TestCurlSafety:
         yet df-net NetBird addresses (100.99.x.x, Tron included) live there. A
         provider whose lease-status names one would have the runner curl our
         own network."""
-        for ip in ["100.99.100.246", "100.99.2.139", "100.64.0.0", "100.127.255.255"]:
+        for ip in [
+            "100.99.100.246",
+            "100.99.2.139",
+            "100.64.0.0",
+            "100.127.255.255",
+            "::ffff:100.99.2.139",  # the same mesh host, IPv4-mapped (#255, 4 Sep)
+            "::ffff:100.64.0.1",
+        ]:
             assert is_curlable(ip) is False, f"{ip} is CGNAT and must not be curled"
 
     def test_the_public_neighbours_of_cgnat_stay_curlable(self):
@@ -532,6 +539,7 @@ class TestCurlSafety:
         would refuse real public providers."""
         assert is_curlable("100.63.255.255") is True
         assert is_curlable("100.128.0.0") is True
+        assert is_curlable("::ffff:8.8.8.8") is True
 
     def test_refuses_garbage(self):
         assert is_curlable("not-an-ip") is False
@@ -553,6 +561,9 @@ class TestCurlSafety:
             "100.63.255.255",
             "100.128.0.0",
             "::1",
+            "::ffff:100.99.2.139",
+            "::ffff:100.64.0.1",
+            "::ffff:8.8.8.8",
         ]:
             assert is_curlable(ip) == _is_public_host(ip), ip
 
