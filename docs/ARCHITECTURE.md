@@ -113,8 +113,9 @@ exec(cmd)
 ```
 
 The proxy envelope is JSON: `{"type":"websocket","message":"<base64 of frame>"}`.
-The provider-proxy logs the connect URL, which is why injected secrets currently
-ride it as base64 (issue #39 — see SECURITY.md).
+The provider-proxy logs the connect URL, so `inject` never puts the payload there:
+the command only names the path and byte count, and the bytes travel in 104 stdin
+frames sent after the command's ready marker (#67 — see SECURITY.md).
 
 ### Frame protocol (codes)
 
