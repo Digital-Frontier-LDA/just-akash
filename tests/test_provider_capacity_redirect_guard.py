@@ -46,6 +46,29 @@ def test_a_redirect_to_a_non_public_target_is_refused(target: str) -> None:
         _redirect(target)
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://127.0.0.1@provider2.example.com/",  # guard would read the public host
+        "http://user@provider2.example.com/",
+        "https://provider2.example.com@100.99.2.139/",
+    ],
+)
+def test_a_url_carrying_userinfo_is_refused(target: str, monkeypatch) -> None:
+    # urlparse(...).hostname drops userinfo but urllib connects to the netloc with it,
+    # so the guard's approval would not describe the real connect target. A provider
+    # URL never needs credentials in it: refuse any userinfo outright.
+    monkeypatch.setattr(
+        pc.socket,
+        "getaddrinfo",
+        lambda host, *a, **k: [(2, 1, 6, "", ("8.8.8.8", 0))],
+    )
+    with pytest.raises(pc.UnsafeProviderURL):
+        pc._require_safe_url(target)
+    with pytest.raises(pc.UnsafeProviderURL):
+        _redirect(target)
+
+
 def test_a_redirect_to_a_public_target_is_followed(monkeypatch) -> None:
     monkeypatch.setattr(
         pc.socket,
