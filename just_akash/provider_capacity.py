@@ -137,18 +137,87 @@ def _is_public_host(host: str) -> bool:
     return True
 
 
+def _authority_is_plain(netloc: str) -> bool:
+    """First layer (a denylist): no userinfo and no %-encoding in the authority.
+
+    urlparse's hostname drops "user@", and urllib.request.Request percent-decodes
+    the authority before connecting ("%31%30%30.99.2.139" is dialled as 100.99.2.139),
+    so either would let the parsed host differ from the dialled one. No provider URL
+    needs them. The second layer, _require_safe_request, checks what is dialled.
+    """
+    return "@" not in netloc and "%" not in netloc
+
+
+def _dial_host(req: urllib.request.Request) -> str:
+    """The host http.client will connect to for `req`: its percent-decoded
+    `.host`, userinfo included, with a trailing :port and IPv6 brackets removed."""
+    host = req.host or ""
+    # Mirrors http.client.HTTPConnection._get_hostport: a ":" after any "]" ends the host.
+    colon, bracket = host.rfind(":"), host.rfind("]")
+    if colon > bracket:
+        host = host[:colon]
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host
+
+
+def _require_safe_request(req: urllib.request.Request) -> urllib.request.Request:
+    """Second layer: check what urllib will dial, not what urlparse parsed
+    (D-20261222-059). Runs on every Request _get_json opens and on every redirect."""
+    if req.type not in _ALLOWED_SCHEMES:
+        raise UnsafeProviderURL(f"refusing scheme {req.type!r} (allowed: {_ALLOWED_SCHEMES})")
+    host = _dial_host(req)
+    if not host or not _is_public_host(host):
+        raise UnsafeProviderURL(
+            f"refusing to dial non-public host {host!r}: a provider-advertised URL must "
+            "not reach loopback, private, CGNAT (100.64/10), link-local or reserved space"
+        )
+    return req
+
+
 def _require_safe_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in _ALLOWED_SCHEMES:
         raise UnsafeProviderURL(f"refusing scheme {parsed.scheme!r} (allowed: {_ALLOWED_SCHEMES})")
     if not parsed.hostname:
         raise UnsafeProviderURL("refusing a URL with no host")
+    # The guard must check the host urllib will actually connect to. urlparse's
+    # hostname drops "user@", and urllib.request.Request percent-decodes the
+    # authority before connecting (so "%31%30%30.99.2.139" is dialled as
+    # 100.99.2.139, and "x%40host" as "x@host"). No provider URL needs userinfo or
+    # percent-encoding in its authority, so refuse both outright.
+    if not _authority_is_plain(parsed.netloc):
+        raise UnsafeProviderURL("refusing a URL whose authority carries userinfo or %-encoding")
     if not _is_public_host(parsed.hostname):
         raise UnsafeProviderURL(
             f"refusing non-public host {parsed.hostname!r} — a provider-advertised URL "
             "must not point at loopback, private, CGNAT (100.64/10), link-local or reserved space"
         )
     return url
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a provider's 30x only to a target that passes the same guard.
+
+    urllib's default handler follows http/https redirects without re-checking the
+    new URL, so a provider could answer `302 Location: http://100.99.2.139/` and
+    send the fetch into our mesh, private, loopback or link-local space after
+    `_require_safe_url` had passed the original URL (just-akash-n6p). Raising
+    here aborts the fetch before the new connection is opened.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        _require_safe_url(newurl)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            _require_safe_request(new)  # what will actually be dialled
+        return new
+
+
+# Built once: the same _TLS context as before, and every redirect re-checked.
+_OPENER = urllib.request.build_opener(
+    urllib.request.HTTPSHandler(context=_TLS), _CheckedRedirects()
+)
 
 
 def _get_json(url: str, timeout: int) -> dict:
@@ -161,7 +230,9 @@ def _get_json(url: str, timeout: int) -> dict:
     #   guard is pinned by `tests/test_provider_capacity_url_guard.py`, which fails if
     #   this function ever dereferences a non-http(s) URL.
     req = urllib.request.Request(_require_safe_url(url), headers=_HEADERS)  # noqa: S310
-    with urllib.request.urlopen(req, timeout=timeout, context=_TLS) as resp:  # noqa: S310
+    _require_safe_request(req)  # check what is dialled, not only what was parsed
+    # Every redirect target passes _require_safe_url too (_CheckedRedirects).
+    with _OPENER.open(req, timeout=timeout) as resp:
         return json.load(resp)
 
 
