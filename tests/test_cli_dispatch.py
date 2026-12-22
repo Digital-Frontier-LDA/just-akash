@@ -277,7 +277,7 @@ class TestCliInject:
         # The write is byte-count-checked: head -c N > path, then wc -c == N.
         n = len(b"SECRET=value\n")
         assert f"head -c {n} > {quoted}" in write_cmd
-        assert f'wc -c < {quoted}' in write_cmd and f'= "{n}" ]' in write_cmd
+        assert f"wc -c < {quoted}" in write_cmd and f'= "{n}" ]' in write_cmd
         assert "Injected 1 secret" in capsys.readouterr().out
 
 

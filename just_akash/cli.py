@@ -1276,15 +1276,11 @@ def main():
                         f"head -c {len(data)} > {quoted_path} && "
                         f'[ "$(wc -c < {quoted_path} | tr -d " ")" = "{len(data)}" ]'
                     )
-                result = subprocess.run(
-                    ssh_cmd + [shell_cmd], input=data, capture_output=True
-                )
+                result = subprocess.run(ssh_cmd + [shell_cmd], input=data, capture_output=True)
                 if result.returncode != 0:
                     stderr = result.stderr
                     stderr = (
-                        stderr.decode("utf-8", "replace")
-                        if isinstance(stderr, bytes)
-                        else stderr
+                        stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else stderr
                     ).strip()
                     print(
                         f"Error writing secrets to {remote_path}: exit {result.returncode} "

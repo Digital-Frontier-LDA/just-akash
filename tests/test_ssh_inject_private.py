@@ -82,7 +82,7 @@ class TestPrivateBeforeWrite:
         assert first_write > cmd.find(private), (
             f"the write runs before the private step in: {cmd!r}"
         )
-        assert f'wc -c < {quoted}' in cmd and f'= "{n}" ]' in cmd[cmd.find(write):], (
+        assert f"wc -c < {quoted}" in cmd and f'= "{n}" ]' in cmd[cmd.find(write) :], (
             f"no byte-count check after the write in: {cmd!r}"
         )
 
@@ -164,9 +164,9 @@ class TestWriteIsByteCounted:
         def _as_bytes(value) -> bytes:
             return value if isinstance(value, bytes) else value.encode("utf-8")
 
-        assert any(
-            secret.encode("utf-8") in _as_bytes(c.kwargs["input"]) for c in stdin_calls
-        ), "the secret never reached ssh's stdin"
+        assert any(secret.encode("utf-8") in _as_bytes(c.kwargs["input"]) for c in stdin_calls), (
+            "the secret never reached ssh's stdin"
+        )
 
 
 class TestCLISSHInjectFailsClosed:
