@@ -48,3 +48,27 @@ OWNED_PROVIDERS: Mapping[str, tuple[str, str]] = MappingProxyType(
 def is_owned_provider(address: str | None) -> bool:
     """True only for an exact OWNED_PROVIDERS address."""
     return bool(address) and address in OWNED_PROVIDERS
+
+
+#: The CI runner registry's third-party providers, tagged ci_only (df-cicd
+#: templates/akash-runner-ci.yml, the providers input of just-akash's runner-pool workflow, read
+#: 2026-12-22). NOT ours. A deploy may name one ONLY with --allow-third-party-providers, ONLY
+#: for a non-GPU SDL, and never from a Flynn or unresolved account (just-akash-nke, GA
+#: D-20261222-113). Tighten to owned-only once CI runs on owned runners (df-cicd d229).
+_CI_FALLBACK_1 = "akash1s3hq36mpas4nmkqasn7fgwhs9968cgl3u5esnw"  # pragma: allowlist secret
+_CI_FALLBACK_2 = "akash1ggfvyhr9sar4uxjs4hth3p4kzrwk7lysnenj3g"  # pragma: allowlist secret
+_HURRICANE = "akash15tl6v6gd0nte0syyxnv57zmmspgju4c3xfmdhk"  # pragma: allowlist secret
+_RUNNER_TRAP = "akash19zzh7whjt4vfwxd5wtj3tjtyatnpntfhldshd8"  # pragma: allowlist secret
+CI_ONLY_PROVIDERS: Mapping[str, str] = MappingProxyType(
+    {
+        _CI_FALLBACK_1: "Qualified CI fallback 1",
+        _CI_FALLBACK_2: "Qualified CI fallback 2",
+        _HURRICANE: "Hurricane Electric (last-resort fallback)",
+        _RUNNER_TRAP: "Standing runner trap (runner_deny)",
+    }
+)
+
+
+def is_ci_only_provider(address: object) -> bool:
+    """True only for an exact address in CI_ONLY_PROVIDERS."""
+    return isinstance(address, str) and address in CI_ONLY_PROVIDERS

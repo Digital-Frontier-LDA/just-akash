@@ -1113,6 +1113,14 @@ def _report_receipt_failure(
     )
 
 
+def _owned_policy_flags(provider: str) -> list[str]:
+    """The opt-out deploy needs to NAME a CI runner registry `ci_only` provider (just-akash-nke);
+    nothing for one of our own providers, and nothing for any other address (refused)."""
+    from .owned_providers import is_ci_only_provider
+
+    return ["--allow-third-party-providers"] if is_ci_only_provider(provider) else []
+
+
 def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, str]:
     """Deploy the probe pinned to ``provider``. Returns (dseq, note).
 
@@ -1142,6 +1150,7 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         provider,
         "--backup-provider",
         "",
+        *_owned_policy_flags(provider),
         # deploy() maps these onto AuctionPolicy, which bounds BOTH windows:
         #   collection_window_seconds = bid_wait                 must be 0..60
         #   fallback_window_seconds   = bid_wait_retry - bid_wait must be 0..120

@@ -351,6 +351,14 @@ def render_sdl(
     return dest
 
 
+def _owned_policy_flags(provider: str) -> list[str]:
+    """The opt-out deploy needs to NAME a CI runner registry `ci_only` provider (just-akash-nke);
+    nothing for one of our own providers, and nothing for any other address (refused)."""
+    from .owned_providers import is_ci_only_provider
+
+    return ["--allow-third-party-providers"] if is_ci_only_provider(provider) else []
+
+
 def _deploy(sdl: Path, provider: str, bid_wait: int) -> tuple[str | None, str]:
     rc, out = _run(
         [
@@ -362,6 +370,7 @@ def _deploy(sdl: Path, provider: str, bid_wait: int) -> tuple[str | None, str]:
             provider,
             "--bid-wait",
             str(bid_wait),
+            *_owned_policy_flags(provider),
         ]
     )
     m = re.search(r"^\s*DSEQ:\s*(\d+)", out, re.M)

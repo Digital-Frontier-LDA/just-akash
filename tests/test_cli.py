@@ -336,6 +336,7 @@ class TestCliDeployPassesArgs:
             env_vars=[],
             preferred_providers=None,
             backup_providers=None,
+            allow_third_party_providers=False,
             deposit=5.0,
             select="cheapest",
             # Anti-affinity: the CLI always forwards the (possibly empty) list of

@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed — BREAKING (provider policy)
+
+- **Deploy is owned-only by default (just-akash-nke).** Before anything is created, a deploy refuses any `--provider` / `AKASH_PROVIDERS` / `--backup-provider` address that is not one of our own providers (`just_akash/owned_providers.OWNED_PROVIDERS`). With no allowlist the auction is restricted to those providers, so any other bid is FOREIGN and rejected; it used to accept any bid. The one opt-out, `--allow-third-party-providers`, does not widen the auction: it only lets a deploy NAME one of the CI runner registry's `ci_only` third parties (`CI_ONLY_PROVIDERS`), only for an SDL with no GPU units (counted on the file and again on the content submitted), is logged as a WARNING, and is refused for a Flynn wallet, an account that cannot be resolved (checked again for the wallet a quiet-recheck swaps to), a GPU SDL, and an SDL whose GPU count cannot be read. The post-swap Flynn refusal (#477) now keys on whether an allowlist was NAMED. `--select emptiest` probes only eligible providers, in the first fetch and in the fallback window. The provider smoke and the runner probe pass the flag only for a `ci_only` provider. Still to pass it: `.github/workflows/runner-pool.yml` (a workflow edit, just-akash-szc) and df-cicd's CI backup tier (df-cicd-g7cf). `provider-canary.yml` deploys only the providers in `AKASH_PROVIDERS`, which are all ours, so it needs no flag; tighten to owned-only once CI runs on owned runners (df-cicd d229).
+
 ### Security (e2e provider check)
 
 - **The e2e bidder check fails closed unless the lease is on one of our providers (just-akash-5d5).** `assert_provider_in_tiers` took its allowlist only from env (a secret), passed when both tiers were empty, and accepted any backup-tier address. It now fails on an empty allowlist and on any provider not in the new in-repo `just_akash/owned_providers.OWNED_PROVIDERS`: our five providers, each with its on-chain hostUri under our domain as public evidence.

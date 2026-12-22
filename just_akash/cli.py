@@ -395,6 +395,15 @@ def main():
     # call site, and anything that later exports AKASH_PROVIDERS_BACKUP silently re-arms the
     # fallback. The intent belongs in the command, where it can be read and tested.
     deploy_p.add_argument(
+        "--allow-third-party-providers",
+        action="store_true",
+        dest="allow_third_party_providers",
+        help=(
+            "Admit the CI runner registry's ci_only third-party providers (non-GPU only; "
+            "refused for Flynn or unresolved wallets). Default: our own providers only."
+        ),
+    )
+    deploy_p.add_argument(
         "--no-backup-fallback",
         action="store_true",
         dest="no_backup_fallback",
@@ -999,6 +1008,7 @@ def main():
                 # The flag has to produce the former, which is why it cannot just leave the
                 # argument unset.
                 backup_providers=[] if args.no_backup_fallback else args.backup_providers,
+                allow_third_party_providers=getattr(args, "allow_third_party_providers", False),
                 deposit=args.deposit,
                 select=args.select,
                 already_selected=args.already_selected,

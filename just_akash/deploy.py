@@ -64,6 +64,7 @@ from .deployment_receipt import (
     outcome_complete_line,
     prepare_receipt,
 )
+from .owned_providers import OWNED_PROVIDERS, is_ci_only_provider, is_owned_provider
 from .provenance import (
     CHARTER_ID_RE,
     CHARTER_SEPARATOR,
@@ -984,6 +985,131 @@ def _refuse_open_auction(wallet, client) -> None:
     )
 
 
+def _sdl_gpu_units(path: str | None = None, *, text: str | None = None) -> int:
+    """Total GPU units over every compute profile of the SDL (a file, or the prepared text).
+    Raises on anything it cannot read: the caller treats that as a GPU deploy (fail closed)."""
+    if text is None:
+        with open(str(path), encoding="utf-8") as fh:
+            text = fh.read()
+    doc = yaml.safe_load(text)
+    if not isinstance(doc, dict):
+        raise ValueError("the SDL is not a mapping")
+    profiles = doc.get("profiles") or {}
+    if not isinstance(profiles, dict):
+        raise ValueError("profiles is not a mapping")
+    compute = profiles.get("compute") or {}
+    if not isinstance(compute, dict):
+        raise ValueError("profiles.compute is not a mapping")
+    total = 0
+    for profile in compute.values():
+        resources = (profile or {}).get("resources") if isinstance(profile, dict) else None
+        if resources is None:
+            continue
+        if not isinstance(resources, dict):
+            raise ValueError("a compute profile's resources is not a mapping")
+        gpu = resources.get("gpu")
+        if gpu is None:
+            continue
+        units = gpu.get("units") if isinstance(gpu, dict) else None
+        if isinstance(units, bool) or not isinstance(units, (int, str)):
+            raise ValueError("gpu.units is not a number")
+        total += int(units)
+    return total
+
+
+def _refuse_opt_out_account(wallet, client) -> None:
+    """The opt-out is never for a Flynn wallet or an account we cannot resolve. Run for the
+    wallet that CREATES: again after a quiet-recheck swap (just-akash-nke, MiniMax B1)."""
+    account = _wallet_account(wallet, client)
+    if account is None or account in FLYNN_WALLETS:
+        who = "could not be determined" if account is None else f"{account} is Flynn's"
+        raise RuntimeError(
+            f"--allow-third-party-providers is refused: the wallet ({who}). Our own "
+            "workloads take bids only from our own providers (OWNED_PROVIDERS)."
+        )
+
+
+def _refuse_gpu_opt_out(units: int, gpu: bool) -> None:
+    if gpu or units > 0:
+        raise RuntimeError(
+            "--allow-third-party-providers is refused for a GPU deploy: every GPU "
+            "workload runs on our own providers only (OWNED_PROVIDERS)"
+        )
+
+
+def _eligible_bidders(bids: list, preferred: list[str], backup: list[str]) -> list[str]:
+    """Distinct providers among `bids` (bid dicts or addresses) that the allowlist admits, in
+    first-seen order. Every capacity probe goes through this, so a provider the policy
+    excluded (FOREIGN) is never contacted (just-akash-nke, N6)."""
+    seen: list[str] = []
+    for b in bids:
+        pr = _extract_provider(b) if isinstance(b, dict) else b
+        if pr and pr not in seen and _classify_bid(pr, preferred, backup) != "FOREIGN":
+            seen.append(pr)
+    return seen
+
+
+def _enforce_owned_providers(
+    preferred: list[str],
+    backup: list[str],
+    allow_third_party: bool,
+    wallet,
+    client,
+    sdl_path: str,
+    gpu: bool,
+) -> tuple[list[str], list[str]]:
+    """Owned-only by default (just-akash-nke, GA D-20261222-111/113), checked BEFORE create.
+
+    Every preferred and backup provider must be one of OWNED_PROVIDERS. The only opt-out,
+    --allow-third-party-providers, admits CI_ONLY_PROVIDERS (the CI runner registry's ci_only
+    third parties) and nothing else, for a non-GPU SDL only, and is refused outright for a
+    Flynn wallet or an account that cannot be resolved. With no allowlist the auction is
+    restricted to OWNED_PROVIDERS.
+    """
+    if allow_third_party:
+        _refuse_opt_out_account(wallet, client)
+        try:
+            units = _sdl_gpu_units(_resolve_sdl_path(sdl_path, gpu))
+        except Exception as exc:
+            raise RuntimeError(
+                f"--allow-third-party-providers is refused: could not parse the SDL's GPU "
+                f"count ({type(exc).__name__}), so it counts as a GPU deploy"
+            ) from None
+        _refuse_gpu_opt_out(units, gpu)
+    named = list(dict.fromkeys(preferred + backup))
+    bad = [
+        p
+        for p in named
+        if not is_owned_provider(p) and not (allow_third_party and is_ci_only_provider(p))
+    ]
+    if bad:
+        if allow_third_party:
+            why = (
+                "outside both OWNED_PROVIDERS and the CI runner registry's ci_only set "
+                "(CI_ONLY_PROVIDERS), the only third parties --allow-third-party-providers admits"
+            )
+        else:
+            why = (
+                "not one of our own providers (just_akash/owned_providers.OWNED_PROVIDERS); "
+                "refusing before anything is created"
+            )
+        raise RuntimeError(f"Provider(s) {', '.join(bad)} {why}.")
+    third = [p for p in named if not is_owned_provider(p)]
+    if third:
+        _log(
+            logging.WARNING,
+            "THIRD-PARTY provider(s) admitted by --allow-third-party-providers "
+            f"(ci_only, non-GPU): {', '.join(third)}",
+        )
+    if not named:
+        _log(
+            logging.INFO,
+            "No provider allowlist: restricted to our own providers (OWNED_PROVIDERS)",
+        )
+        return list(OWNED_PROVIDERS), []
+    return preferred, backup
+
+
 def _resolve_tier(arg_value: list[str] | None, env_name: str) -> list[str]:
     """CLI args (when not None) override env var; trim & drop empties."""
     if arg_value is not None:
@@ -1360,6 +1486,7 @@ def deploy(
     quiet_wallet: bool | None = None,
     charter: Charter | None = None,
     recover_stale_on_conflict: bool = False,
+    allow_third_party_providers: bool = False,
 ) -> dict:
     # deposit is user-controlled (--deposit); reject non-finite/non-positive
     # values before they reach json.dumps (which would emit invalid NaN/Infinity).
@@ -1501,7 +1628,7 @@ def deploy(
             # anything is created; the caller names the tier it wants.
             raise RuntimeError(
                 "AKASH_PROVIDERS_BACKUP is set but no longer read, and no preferred provider is "
-                "set: refusing to deploy with no allowlist. Name the providers with --provider "
+                "set: refusing rather than guess the tier. Name the providers with --provider "
                 "(or AKASH_PROVIDERS) and/or --backup-provider."
             )
         _log(
@@ -1509,9 +1636,15 @@ def deploy(
             "AKASH_PROVIDERS_BACKUP is set in the environment and ignored: the backup tier is "
             "only what --backup-provider names",
         )
-    has_allowlist = bool(preferred or backup)
-    if not has_allowlist:
+    named_allowlist = bool(preferred or backup)
+    if not named_allowlist:
         _refuse_open_auction(wallet, client)
+    # Owned-only (just-akash-nke): refuses before anything is created, and with no allowlist
+    # restricts the auction to our own providers, so any other bid is FOREIGN and rejected.
+    preferred, backup = _enforce_owned_providers(
+        preferred, backup, allow_third_party_providers, wallet, client, sdl_path, gpu
+    )
+    has_allowlist = bool(preferred or backup)
 
     _log(
         logging.INFO,
@@ -1525,14 +1658,25 @@ def deploy(
         )
     if backup:
         _log(logging.INFO, f"BACKUP_PROVIDERS ({len(backup)}): {display(backup, 'address_list')}")
-    if not has_allowlist:
-        _log(logging.INFO, "ALLOWED_PROVIDERS: (any — no allowlist set)")
+    if not named_allowlist:
+        _log(logging.INFO, "ALLOWED_PROVIDERS: our own providers only (no allowlist named)")
 
     # Step 1: Read + validate + transform SDL (resolve GPU variant first)
     sdl_path = _resolve_sdl_path(sdl_path, gpu)
     _log(logging.INFO, "STEP 1: Preparing SDL")
     sdl_content = _prepare_sdl_content(sdl_path, image=image, env_vars=env_vars)
     protect_content(sdl_content)
+    if allow_third_party_providers:
+        # Count GPUs on the content that will be SUBMITTED, not only the file read earlier
+        # (MiniMax N3: the file can change between the two reads).
+        try:
+            _gpu_units = _sdl_gpu_units(text=sdl_content)
+        except Exception as exc:
+            raise RuntimeError(
+                f"--allow-third-party-providers is refused: could not parse the SDL's GPU "
+                f"count ({type(exc).__name__}), so it counts as a GPU deploy"
+            ) from None
+        _refuse_gpu_opt_out(_gpu_units, gpu)
     charter_id = flynn = charter_wallet_label = None
     if charter is not None:
         # The label is resolved BEFORE the charter is written: a lease that cannot be bound
@@ -1571,10 +1715,13 @@ def deploy(
             )
             wallet = rechecked
             client = wallet.client
-            # The guard holds for the wallet that CREATES: a swap onto a Flynn wallet with no
-            # allowlist is refused here, before the receipt (CodeRabbit, #477).
-            if not has_allowlist:
+            # The guards hold for the wallet that CREATES: a swap onto a Flynn wallet with no
+            # named allowlist is refused here, before the receipt (CodeRabbit, #477), and so
+            # is the third-party opt-out on a Flynn or unresolved account (nke, MiniMax B1).
+            if not named_allowlist:
                 _refuse_open_auction(wallet, client)
+            if allow_third_party_providers:
+                _refuse_opt_out_account(wallet, client)
             _check_wallet_credit(client, budget)  # the probe described the OLD wallet
             if charter is not None:
                 charter_wallet_label = _charter_wallet_label(charter, wallet, client)
@@ -1953,10 +2100,7 @@ def deploy(
     #   the same question.
     _capacity: dict[str, ProviderCapacity] | None = None
     if _selection is PreferredSelection.EMPTIEST:
-        providers_bidding = [
-            pr for pr in (_extract_provider(b) for b in bids if isinstance(b, dict)) if pr
-        ]
-        _capacity = capacity_by_provider(providers_bidding)
+        _capacity = capacity_by_provider(_eligible_bidders(bids, preferred, backup))
         _readable = sum(1 for c in _capacity.values() if c.available_fraction() is not None)
         # ⚠ SAY WHAT WAS MEASURED. If no provider's /status is readable the auction
         #   silently degrades to cheapest — correct behaviour, but invisible unless the
@@ -2047,11 +2191,7 @@ def deploy(
         #   EMPTIEST would silently ignore precisely the bid it was asked to consider.
         #   Fetch only the ADDITIONS, so the common case costs nothing.
         if _selection is PreferredSelection.EMPTIEST and _capacity is not None:
-            late = [
-                pr
-                for pr in {_extract_provider(b) for b in bids if isinstance(b, dict)}
-                if pr and pr not in _capacity
-            ]
+            late = [pr for pr in _eligible_bidders(bids, preferred, backup) if pr not in _capacity]
             if late:
                 _capacity.update(capacity_by_provider(late))
                 _log(
@@ -3180,6 +3320,15 @@ def deploy_main():
         default=None,
         help="Backup provider address (repeatable; overrides AKASH_PROVIDERS_BACKUP)",
     )
+    parser.add_argument(
+        "--allow-third-party-providers",
+        action="store_true",
+        dest="allow_third_party_providers",
+        help=(
+            "Admit the CI runner registry's ci_only third-party providers (non-GPU only; "
+            "refused for Flynn or unresolved wallets). Default: our own providers only."
+        ),
+    )
     parser.add_argument("--receipt-path")
     parser.add_argument("--receipt-operation-id")
     # Mirrors `just-akash deploy --recover-stale-on-conflict` (cli.py), #545.
@@ -3250,6 +3399,7 @@ def deploy_main():
             # [] means "no backups, ignore the environment"; None means "read
             # AKASH_PROVIDERS_BACKUP". See _resolve_tier.
             backup_providers=[] if args.no_backup_fallback else args.backup_providers,
+            allow_third_party_providers=args.allow_third_party_providers,
             receipt_path=args.receipt_path,
             receipt_operation_id=args.receipt_operation_id,
             charter=charter_mod.load_charter(args.charter),
