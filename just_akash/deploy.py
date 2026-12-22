@@ -3378,8 +3378,8 @@ def deploy_main():
         )
         sys.exit(2)
     # Without a preferred tier this flag inverts its own promise: has_allowlist becomes False
-    # and deploy() accepts a bid from any of our providers. Same guard as cli.py -- both entry points
-    # reach the same deploy(). Raised by Copilot on #145.
+    # and deploy() accepts a bid from any of our providers. Same guard as cli.py -- both entry
+    # points reach the same deploy(). Raised by Copilot on #145.
     if args.no_backup_fallback and not _resolve_tier(args.preferred_providers, "AKASH_PROVIDERS"):
         print(
             "Error: --no-backup-fallback requires a preferred provider, and none is "
