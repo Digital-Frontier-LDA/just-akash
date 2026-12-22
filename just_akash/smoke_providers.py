@@ -270,7 +270,7 @@ _TELEMETRY_FEATURES = [*FEATURES, "ready"]
 # then terminated on-chain (state failed/closed), a fulfillment failure rather than
 # a broken feature — but it is still a genuine reliability failure, unlike the
 # pre-commitment NO-BID / NO-ROOM / NO-CREDIT skips. (Quorum-designed, unanimous.)
-LEASE_DOWN = "LEASE-DOWN"
+LEASE_DOWN = Code.LEASE_DOWN
 _FAILING_OUTCOMES = ("FAIL", LEASE_DOWN)
 
 

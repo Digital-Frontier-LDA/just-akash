@@ -12,6 +12,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 from just_akash import prometheus_exporter as px
+from just_akash._diagnostics import Code
 
 
 def _rec(provider, feature, outcome, latency=None, ts=None):
@@ -81,6 +82,42 @@ class TestOutcomeCounters:
         lines = [ln for ln in px.render_outcome_counters(recs) if ln.startswith(px.OUTCOME_METRIC)]
         assert lines == [
             'just_akash_smoke_outcome_total{provider="p",feature="deploy",outcome="pass"} 1'
+        ]
+
+
+class TestLeaseDownLabel:
+    """The exported label stays "lease-down" whatever the record spells (#394): live
+    Grafana alert rules match outcome="lease-down", so a changed label silently
+    stops them firing."""
+
+    def test_new_spelling_exports_the_lease_down_label(self):
+        assert px._outcome_label(Code.LEASE_DOWN) == "lease-down"
+
+    def test_old_spelling_exports_the_lease_down_label(self):
+        assert px._outcome_label("LEASE-DOWN") == "lease-down"
+
+    def test_counter_sums_both_spellings_into_one_series(self):
+        recs = [_rec("p", "exec", "LEASE-DOWN") for _ in range(3)] + [
+            _rec("p", "exec", Code.LEASE_DOWN) for _ in range(2)
+        ]
+        samples = [
+            ln for ln in px.render_outcome_counters(recs) if ln.startswith(px.OUTCOME_METRIC)
+        ]
+        assert samples == [
+            'just_akash_smoke_outcome_total{provider="p",feature="exec",outcome="lease-down"} 5'
+        ]
+
+    def test_latest_outcome_series_keeps_the_label_for_a_new_record(self):
+        recs = [
+            _rec("p", "exec", "LEASE-DOWN", ts="2026-12-21T07:00:00+00:00"),
+            _rec("p", "exec", Code.LEASE_DOWN, ts="2026-12-22T07:00:00+00:00"),
+        ]
+        samples = [
+            ln for ln in px.render_latest_outcomes(recs) if ln.startswith(px.LATEST_OUTCOME_METRIC)
+        ]
+        assert samples == [
+            'just_akash_smoke_latest_outcome_info{provider="p",feature="exec",'
+            'outcome="lease-down"} 1'
         ]
 
 
