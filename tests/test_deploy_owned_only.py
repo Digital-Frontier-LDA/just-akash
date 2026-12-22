@@ -471,13 +471,28 @@ def test_the_gpu_count_refuses_a_lone_non_string_key(key):
         deploy_mod._sdl_gpu_units(text=sdl_text)
 
 
-def test_the_repo_sdls_still_count():
+def test_the_repo_sdls_still_count(tmp_path):
     import pathlib
+
+    from just_akash import runner_probe
 
     root = pathlib.Path(__file__).resolve().parent.parent / "sdl"
     files = sorted(root.glob("*.yaml"))
     assert files, "no SDL under sdl/"
     for f in files:
-        assert deploy_mod._sdl_gpu_units(text=f.read_text(encoding="utf-8")) >= 0, f.name
+        if f == runner_probe.SDL_TEMPLATE:
+            # A template ({{CPU}} ...), never deployed as is: count what render_sdl writes.
+            text = runner_probe.render_sdl(
+                tmp_path / "probe.yaml",
+                cpu="1",
+                memory="1Gi",
+                storage="1Gi",
+                org="org",
+                token="",
+                label="x",
+            ).read_text(encoding="utf-8")
+        else:
+            text = f.read_text(encoding="utf-8")
+        assert deploy_mod._sdl_gpu_units(text=text) >= 0, f.name
     quoted = "profiles:\n  compute:\n    'yes':\n      resources:\n        cpu: {}\n"
     assert deploy_mod._sdl_gpu_units(text=quoted) == 0
