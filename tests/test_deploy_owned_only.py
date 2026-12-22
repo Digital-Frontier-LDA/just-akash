@@ -532,3 +532,70 @@ def test_the_gpu_count_still_reads_unicode_in_comments_and_quoted_keys():
         '        "gpu":\n          units: 1\n'
     )
     assert deploy_mod._sdl_gpu_units(text=sdl_text) == 1
+
+
+# --- GA ruling D-20261222-233 (option a): an allowlist of characters, tokens and unit text -----
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["a\rb", "\ufeff", "\x07", "\t", "\x00", "\x1b"],
+    ids=["lone_cr", "late_bom", "bel", "tab", "nul", "esc"],
+)
+def test_the_gpu_count_refuses_characters_outside_the_allowlist(bad):
+    sdl_text = (
+        f"# note {bad}\nprofiles:\n  compute:\n    a:\n      resources:\n        cpu: {{}}\n"
+    )
+    with pytest.raises(ValueError):
+        deploy_mod._sdl_gpu_units(text=sdl_text)
+
+
+def test_the_gpu_count_takes_crlf_and_a_leading_bom():
+    sdl_text = (
+        "profiles:\n  compute:\n    a:\n      resources:\n        gpu:\n          units: 1\n"
+    )
+    assert deploy_mod._sdl_gpu_units(text=sdl_text.replace("\n", "\r\n")) == 1
+    assert deploy_mod._sdl_gpu_units(text="\ufeff" + sdl_text) == 1
+
+
+def test_the_gpu_count_refuses_more_than_one_document():
+    one = "profiles:\n  compute:\n    a:\n      resources:\n        cpu: {}\n"
+    with pytest.raises(ValueError):
+        deploy_mod._sdl_gpu_units(text=one + "---\n" + one)
+
+
+@pytest.mark.parametrize(
+    "units",
+    ["010", '"1"', "'1'", "1_0", "0x1", "+1", "1.0", "\uff11", "1e0", "00"],
+    ids=["octal", "dquoted", "squoted", "underscore", "hex", "plus", "float", "fullwidth",
+         "exp", "double_zero"],
+)
+def test_gpu_units_must_be_a_plain_ascii_decimal(units):
+    sdl_text = (
+        "profiles:\n  compute:\n    a:\n      resources:\n"
+        f"        gpu:\n          units: {units}\n"
+    )
+    with pytest.raises(ValueError):
+        deploy_mod._sdl_gpu_units(text=sdl_text)
+
+
+@pytest.mark.parametrize("units,count", [("0", 0), ("1", 1), ("16", 16)])
+def test_gpu_units_plain_decimals_still_count(units, count):
+    sdl_text = (
+        "profiles:\n  compute:\n    a:\n      resources:\n"
+        f"        gpu:\n          units: {units}\n"
+    )
+    assert deploy_mod._sdl_gpu_units(text=sdl_text) == count
+
+
+def test_the_opt_out_gate_runs_on_the_bytes_submitted():
+    """D-233 (4): the last gate runs after the charter stamp, on the content create sends.
+    The run stamp and env injection happen inside _prepare_sdl_content, before both gates."""
+    import inspect
+
+    src = inspect.getsource(deploy_mod.deploy)
+    stamp = src.index("sdl_content, _stamped = _stamp_charter_or_refuse(")
+    final_gate = src.index("_gate_opt_out_content(sdl_content", stamp)
+    create = src.index("client.create_deployment(sdl_content", final_gate)
+    assert stamp < final_gate < create
+    assert src.count("sdl_content =") == src[:final_gate].count("sdl_content =")
