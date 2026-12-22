@@ -1,0 +1,337 @@
+"""Deploy is owned-only by default (just-akash-nke, GA D-20261222-111/113).
+
+Owner rule: our workloads take bids only from our own providers. Before anything is created,
+a deploy refuses any preferred or backup provider not in OWNED_PROVIDERS, and with no allowlist
+the auction is restricted to OWNED_PROVIDERS, so a non-owned bid is FOREIGN and rejected.
+The one opt-out, --allow-third-party-providers, admits ONLY the ci_only providers of the CI
+runner registry, ONLY for a non-GPU SDL, and NEVER for a Flynn wallet or an account that
+cannot be resolved (fail closed). An SDL whose GPU count cannot be read counts as GPU.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from just_akash import deploy as deploy_mod
+from just_akash import owned_providers as op
+from just_akash.deploy import deploy
+from tests.test_deploy import SDL_YAML, _make_bid, _time_mock
+
+H4I = "akash1hgulk6aekakqzc0v6wukrd3dy9n90f5gkl4ezk"
+H6I = "akash1aaul837r7en7hpk9wv2svg8u78fdq0t2j2e82z"
+HURRICANE = "akash15tl6v6gd0nte0syyxnv57zmmspgju4c3xfmdhk"  # pragma: allowlist secret
+FALLBACK_1 = "akash1s3hq36mpas4nmkqasn7fgwhs9968cgl3u5esnw"  # ci_only third party
+STRANGER = "akash16yr3wxt97ae045a06kr3ycde9srcgpg8syjxxm"  # third party, not ci_only
+CONSOLE_3 = "akash14n4rkmz64rn0tey0r5g07l8q5x0fh2h4hu44kt"  # Flynn
+OURS_CI = "akash1rja3y2ctj3tzmesvh0zfhzzx95rfjw405hwt8d"  # a resolved, non-Flynn account
+
+GPU_SDL = (
+    SDL_YAML
+    + """
+profiles:
+  compute:
+    web:
+      resources:
+        cpu:
+          units: 1
+        gpu:
+          units: 1
+          attributes:
+            vendor:
+              nvidia:
+"""
+)
+
+
+def _run(
+    MockAPI,
+    mock_time,
+    tmp_path,
+    monkeypatch,
+    *,
+    account=OURS_CI,
+    providers=None,
+    bids=(H4I,),
+    sdl_text=SDL_YAML,
+):
+    monkeypatch.setenv("AKASH_API_KEY", "test-key")
+    monkeypatch.delenv("AKASH_PROVIDERS_BACKUP", raising=False)
+    if providers is None:
+        monkeypatch.delenv("AKASH_PROVIDERS", raising=False)
+    else:
+        monkeypatch.setenv("AKASH_PROVIDERS", providers)
+    monkeypatch.setattr(deploy_mod, "_wallet_account", lambda wallet, client: account)
+    sdl = tmp_path / "sdl.yaml"
+    sdl.write_text(sdl_text)
+    client = MockAPI.return_value
+    client.create_deployment.return_value = {"dseq": "12345", "manifest": "abc"}
+    client.get_bids.return_value = [_make_bid(p, 50 + i) for i, p in enumerate(bids)]
+    client.create_lease.return_value = {"data": {"lease": "created"}}
+    mock_time.time.side_effect = _time_mock()
+    mock_time.sleep.return_value = None
+    return client, sdl
+
+
+def test_the_ci_only_set_is_the_runner_registrys_third_parties():
+    assert {
+        "akash1s3hq36mpas4nmkqasn7fgwhs9968cgl3u5esnw",
+        "akash1ggfvyhr9sar4uxjs4hth3p4kzrwk7lysnenj3g",
+        HURRICANE,
+        "akash19zzh7whjt4vfwxd5wtj3tjtyatnpntfhldshd8",
+    } == set(op.CI_ONLY_PROVIDERS)
+    assert not set(op.CI_ONLY_PROVIDERS) & set(op.OWNED_PROVIDERS)
+
+
+@pytest.mark.parametrize("tier", ["preferred", "backup"])
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_a_non_owned_provider_in_either_tier_is_refused_before_create(
+    MockAPI, mock_time, tmp_path, monkeypatch, tier
+):
+    client, sdl = _run(
+        MockAPI,
+        mock_time,
+        tmp_path,
+        monkeypatch,
+        providers=H4I if tier == "backup" else f"{H4I},{STRANGER}",
+    )
+    kw: dict[str, Any] = {"backup_providers": [STRANGER]} if tier == "backup" else {}
+    with pytest.raises(RuntimeError, match="not one of our own providers") as err:
+        deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, **kw)
+    assert STRANGER in str(err.value)
+    client.create_deployment.assert_not_called()
+
+
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_with_no_allowlist_a_third_party_bid_is_rejected(
+    MockAPI, mock_time, tmp_path, monkeypatch
+):
+    # Only a stranger bids (cheaper than anyone): the auction must not lease it.
+    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, bids=(STRANGER,))
+    with pytest.raises((RuntimeError, SystemExit)):
+        deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10)
+    client.create_lease.assert_not_called()
+
+
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_with_no_allowlist_an_owned_bid_still_deploys(MockAPI, mock_time, tmp_path, monkeypatch):
+    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, bids=(STRANGER, H6I))
+    result = deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10)
+    assert result["provider"] == H6I
+
+
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_the_opt_out_admits_a_ci_only_provider_for_a_cpu_deploy_loudly(
+    MockAPI, mock_time, tmp_path, monkeypatch, caplog
+):
+    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I, bids=(HURRICANE,))
+    with caplog.at_level(logging.WARNING):
+        result = deploy(
+            sdl_path=str(sdl),
+            bid_wait=10,
+            bid_wait_retry=10,
+            backup_providers=[HURRICANE],
+            allow_third_party_providers=True,
+        )
+    assert result["provider"] == HURRICANE
+    assert any(
+        "THIRD-PARTY" in r.getMessage()
+        and HURRICANE in r.getMessage()
+        and r.levelno >= logging.WARNING
+        for r in caplog.records
+    )
+
+
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_the_opt_out_never_admits_a_provider_outside_the_ci_only_set(
+    MockAPI, mock_time, tmp_path, monkeypatch
+):
+    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I)
+    with pytest.raises(RuntimeError, match="ci_only") as err:
+        deploy(
+            sdl_path=str(sdl),
+            bid_wait=10,
+            bid_wait_retry=10,
+            backup_providers=[STRANGER],
+            allow_third_party_providers=True,
+        )
+    assert STRANGER in str(err.value)
+    client.create_deployment.assert_not_called()
+
+
+@pytest.mark.parametrize("account", [CONSOLE_3, None])
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_the_opt_out_is_refused_for_a_flynn_or_unresolved_account(
+    MockAPI, mock_time, tmp_path, monkeypatch, account
+):
+    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, account=account, providers=H4I)
+    with pytest.raises(RuntimeError, match="--allow-third-party-providers"):
+        deploy(
+            sdl_path=str(sdl),
+            bid_wait=10,
+            bid_wait_retry=10,
+            backup_providers=[FALLBACK_1],
+            allow_third_party_providers=True,
+        )
+    client.create_deployment.assert_not_called()
+
+
+@pytest.mark.parametrize("sdl_text", [GPU_SDL, "services: [unclosed"])
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_the_opt_out_is_refused_for_a_gpu_or_unreadable_sdl(
+    MockAPI, mock_time, tmp_path, monkeypatch, sdl_text
+):
+    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I, sdl_text=sdl_text)
+    with pytest.raises((RuntimeError, ValueError)) as err:
+        deploy(
+            sdl_path=str(sdl),
+            bid_wait=10,
+            bid_wait_retry=10,
+            backup_providers=[FALLBACK_1],
+            allow_third_party_providers=True,
+        )
+    if sdl_text == GPU_SDL:
+        assert "GPU" in str(err.value)
+    # An SDL that cannot be parsed makes the run confidential (_confidential), so the reason is
+    # withheld from the message; what matters is that nothing was created.
+    client.create_deployment.assert_not_called()
+
+
+def test_the_cli_takes_the_opt_out_flag():
+    import inspect
+
+    assert "allow_third_party_providers" in inspect.signature(deploy).parameters
+    src = inspect.getsource(deploy_mod.deploy_main)
+    assert "--allow-third-party-providers" in src
+
+
+# --- claude-minimax read of ac5b2a9e (BLOCK): B1, B2, N6, and the conftest footgun -------------
+
+from tests.test_flynn_wallets_require_allowlist import (  # noqa: E402
+    CONSOLE_2,
+    OTHER,
+    _QClient,
+    _Stop,
+    _swap,
+)
+
+
+def test_b1_the_opt_out_is_refused_when_the_quiet_recheck_swaps_onto_a_flynn_wallet(
+    monkeypatch, tmp_path
+):
+    created: list[str] = []
+    sdl = _swap(
+        monkeypatch,
+        tmp_path,
+        _QClient(OTHER, created),
+        _QClient(CONSOLE_2, created),
+        providers=H4I,
+    )
+    with pytest.raises(RuntimeError, match="--allow-third-party-providers"):
+        deploy(
+            sdl_path=sdl,
+            bid_wait=2,
+            bid_wait_retry=3,
+            backup_providers=[FALLBACK_1],
+            allow_third_party_providers=True,
+        )
+    assert created == []
+
+
+def test_b1_with_no_named_allowlist_a_swap_onto_a_flynn_wallet_is_still_refused(
+    monkeypatch, tmp_path
+):
+    created: list[str] = []
+    sdl = _swap(monkeypatch, tmp_path, _QClient(OTHER, created), _QClient(CONSOLE_2, created))
+    with pytest.raises(RuntimeError, match="No provider allowlist"):
+        deploy(sdl_path=sdl, bid_wait=2, bid_wait_retry=3)
+    assert created == []
+
+
+def test_b1_a_swap_between_non_flynn_wallets_still_creates_owned_only(monkeypatch, tmp_path):
+    created: list[str] = []
+    sdl = _swap(monkeypatch, tmp_path, _QClient(OTHER, created), _QClient(OURS_CI, created))
+    with pytest.raises(_Stop):
+        deploy(sdl_path=sdl, bid_wait=2, bid_wait_retry=3)
+    assert created == [OURS_CI]
+
+
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_n6_select_emptiest_never_probes_a_foreign_provider(
+    MockAPI, mock_time, tmp_path, monkeypatch
+):
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        deploy_mod,
+        "capacity_by_provider",
+        lambda providers, *a, **k: seen.append(list(providers)) or {},
+    )
+    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, bids=(STRANGER, H4I))
+    deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, select="emptiest")
+    assert seen and all(STRANGER not in s for s in seen), seen
+
+
+@pytest.mark.parametrize("module", ["smoke_providers", "runner_probe"])
+def test_b2_in_repo_callers_pass_the_opt_out_only_for_a_ci_only_provider(module):
+    import importlib
+    import inspect
+
+    mod = importlib.import_module(f"just_akash.{module}")
+    assert mod._owned_policy_flags(HURRICANE) == ["--allow-third-party-providers"]
+    assert mod._owned_policy_flags(H4I) == []
+    assert mod._owned_policy_flags(STRANGER) == []
+    assert "_owned_policy_flags(provider)" in inspect.getsource(mod._deploy)
+
+
+_POLICY_MARKERS = (
+    "_enforce_owned_providers",
+    "_refuse_opt_out_account",
+    "_refuse_gpu_opt_out",
+    "named_allowlist",
+    "allow_third_party_providers=True",
+    "allow_third_party_providers = True",
+    "--allow-third-party-providers",
+)
+
+
+def test_every_module_that_exercises_the_policy_runs_it_for_real():
+    # conftest passes the policy through for legacy auction tests; a module written to test
+    # the policy must be listed, or its assertions would pass vacuously.
+    import pathlib
+
+    from tests import conftest
+
+    here = pathlib.Path(__file__).parent
+    users = {
+        p.stem for p in here.rglob("test_*.py") if any(m in p.read_text() for m in _POLICY_MARKERS)
+    }
+    assert users <= set(conftest._OWNED_POLICY_MODULES), users - set(
+        conftest._OWNED_POLICY_MODULES
+    )
+
+
+def test_n6_both_emptiest_capacity_probes_go_through_the_eligible_filter():
+    # Round-2 delta read: the late-arrival probe (fallback window) still probed FOREIGN bidders.
+    import inspect
+
+    src = inspect.getsource(deploy_mod)
+    # Exactly two probes: the first fetch filters directly; the fallback window's "late" list is
+    # built from the same filter (its literal call is pinned by test_emptiest_coverage...).
+    assert src.count("capacity_by_provider(") == 2
+    assert "capacity_by_provider(_eligible_bidders(bids, preferred, backup))" in src
+    assert "for pr in _eligible_bidders(bids, preferred, backup) if pr not in _capacity" in src
+    assert "_capacity.update(capacity_by_provider(late))" in src
+    bids = [_make_bid(STRANGER, 1), _make_bid(H4I, 2), _make_bid(HURRICANE, 3)]
+    assert deploy_mod._eligible_bidders(bids, [H4I], []) == [H4I]
+    assert deploy_mod._eligible_bidders(bids, [H4I], [HURRICANE]) == [H4I, HURRICANE]
