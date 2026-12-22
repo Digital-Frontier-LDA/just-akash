@@ -31,12 +31,23 @@ causes apart. Cross-references `exec-reliability-investigation.md` for the deep 
 
 - **`Error: Invalid --env format`** — a `--env` value lacked `=`. Use `KEY=VALUE`.
 - **`Error: No secrets to inject`** — neither `--env` nor `--env-file` given.
-- **Inject reports success but the file is empty** — this was the v1.29.0 regression
-  (the `head -c` stdin-frame path wrote 0 bytes). The smoke `_inject_and_read`
-  readback catches it; if you hit it, you're on an old version — upgrade.
-- **Secret visible in provider-proxy logs** — expected today (issue #39): the base64
-  rides the connect URL. Use `--transport ssh` if the proxy URL log is in your threat
-  model. The stdin-frame re-fix is tracked.
+- **Inject reports success but the file is empty** — the v1.29.0 regression: its
+  `head -c` stdin path sent stdin before the provider attached the stream, which
+  drops it. Since #67 the client waits for the command's ready marker before sending
+  and treats the write as done only when the command prints its completion marker
+  after a byte-count check, so an empty or short file is an error, not a success.
+  The smoke `_inject_and_read` readback checks it too.
+- **Secret visible in provider-proxy logs** — fixed in #67: `inject` sends the bytes
+  in stdin frames; the URL carries only the path, the byte count and one-time markers.
+  If you still see a base64 payload in a logged URL, you're on an old version — upgrade.
+- **`inject` fails with "the stdin channel never became ready"** — the write command
+  never printed its ready marker, so no secret byte was sent (the target file may
+  already have been emptied). Retry. Don't fall back to `--transport ssh` for
+  secrets yet: its write lands before its `chmod 600` and ignores a failed chmod, so
+  a pre-existing readable file can expose the secret (fix tracked in just-akash-lll).
+- **`inject` fails with "the write was never confirmed"** — the payload was sent but
+  the command's completion marker never came back. The file's state is unknown;
+  retry (inject overwrites the whole file).
 
 ## `just connect` does nothing
 
