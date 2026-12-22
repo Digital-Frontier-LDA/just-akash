@@ -115,6 +115,13 @@ class TestPrivateBeforeWrite:
         assert write_cmd.index("chmod 600") < write_cmd.index("head -c"), (
             f"the write is not &&-chained after the (failed) chmod: {write_cmd!r}"
         )
+        # Order alone is not enough: with "; " instead of " && " a failed chmod still
+        # lets the write run (a real sh returns 0 with the bytes in a 0644 file). Pin
+        # the exact chain (the reader's N1 on e3eaf95e).
+        assert write_cmd.startswith(
+            "umask 077; : > /tmp/secrets.env && chmod 600 /tmp/secrets.env && "
+            "head -c 6 > /tmp/secrets.env && "
+        ), f"the private step and the write are not one && chain: {write_cmd!r}"
 
 
 class TestWriteIsByteCounted:
