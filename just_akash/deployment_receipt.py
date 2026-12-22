@@ -222,8 +222,13 @@ def _canonical_bytes(value: object) -> bytes:
 
 def artifact_identity(sdl_content: str) -> tuple[list[dict[str, object]], str, str]:
     """Derive ordered on-chain group identity and exact submitted-byte digest."""
-
-    document = yaml.compose(sdl_content)
+    try:
+        document = yaml.compose(sdl_content)
+    except yaml.YAMLError:
+        # A parser error quotes the offending source line, which for an --env SDL is
+        # the value itself: raise a fixed message instead. Nothing is written before
+        # this point, so the receipt file never sees the content.
+        raise RuntimeError("receipt SDL is not valid YAML") from None
     if not isinstance(document, MappingNode):
         raise RuntimeError("receipt SDL must be a YAML mapping")
 

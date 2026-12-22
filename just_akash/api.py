@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ._confidential import request_is_confidential, sanitize_exception, withheld_error
+from ._redact import redact
 
 logger = logging.getLogger("akash.api")
 
@@ -470,6 +471,10 @@ class AkashConsoleAPI:
                 )
                 raw_name = error_json.get("error_name")
                 error_name = raw_name if isinstance(raw_name, str) else ""
+            # The Console can echo the submitted SDL (and its --env values) anywhere in
+            # its error message: redact the known values before they enter the exception.
+            # A no-op outside a command that installed a redactor.
+            error_msg = redact(error_msg)
             if self._protect_runtime_payloads:
                 # The mediator can echo the submitted SDL anywhere in its error.
                 # CI callers must not expose it through logs, str/repr, body, or

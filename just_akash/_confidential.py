@@ -193,6 +193,16 @@ def error_text(error: object) -> str:
 def sanitize_exception(error: Exception) -> None:
     """Preserve the original exception class while removing echo-bearing fields."""
     error.args = (withheld_error(error),)
+    # PyYAML errors rebuild their text from these fields (args are ignored), and a mark
+    # re-quotes the offending source line: clear every echo-bearing field and leave one
+    # fixed note in the problem slot so str() stays a stable refusal.
+    if isinstance(error, yaml.YAMLError):
+        error.context = None
+        error.problem = "details withheld"
+        if hasattr(error, "context_mark"):  # MarkedYAMLError
+            error.context_mark = None
+            error.problem_mark = None
+            error.note = None
     if isinstance(error, OSError):
         # OSError.__str__ may use these slots instead of args. Keep errno, but not
         # untrusted strerror/filename echoes (including a socket exception's reason).

@@ -44,6 +44,7 @@ from ._confidential import (
 )
 from ._diagnostics import Code, enabled
 from ._diagnostics import emit as _raw_emit
+from ._redact import env_redacted
 from .address import is_canonical_akash_address
 from .api import (
     AkashAPIError,
@@ -1093,9 +1094,7 @@ def _prepare_sdl_content(
                 # Name the position and the expected shape only, never the value or a
                 # piece of it: a bare secret (or an empty-key pair) passed on the CLI
                 # would otherwise reach the exception and any traceback.
-                raise RuntimeError(
-                    f"Invalid --env #{position}: expected KEY=VALUE"
-                )
+                raise RuntimeError(f"Invalid --env #{position}: expected KEY=VALUE")
         sdl_content = _inject_env_into_sdl(sdl_content, env_vars)
         _log(logging.INFO, f"Injected {len(env_vars)} env var(s) into SDL (provider-visible)")
 
@@ -1347,6 +1346,7 @@ def _bind_charter(flynn, charter_id: str, charter: Charter, wallet_label: str, d
     return True
 
 
+@env_redacted
 @sdl_operation
 def deploy(
     sdl_path: str,
@@ -3063,6 +3063,7 @@ def _restamp_run_for_update(client, dseq: str, sdl_content: str) -> str:
     return sdl_content
 
 
+@env_redacted
 @sdl_operation
 def update(
     dseq: str,

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import yaml
 
+from ._redact import redact
+
 AUDIT_AUTHORITY_ADDRESS = "akash1365yvmc4s7awdyj3n2sav7xfx76adc6dnmlx63"
 
 _SIGNED_BY_CLAUSES = ("anyOf", "allOf")
@@ -32,7 +34,11 @@ def validate_sdl(sdl_content: str) -> None:
     try:
         data = yaml.safe_load(sdl_content)
     except yaml.YAMLError as e:
-        raise SDLValidationError(f"SDL is not valid YAML: {e}") from e
+        # Never format the parser error raw: its text quotes the offending source
+        # line, which for an --env SDL is the value itself. Redact it (a no-op
+        # outside the commands that install a redactor) and drop the cause, whose
+        # traceback text carries the same line.
+        raise SDLValidationError(redact(f"SDL is not valid YAML: {e}")) from None
 
     if not isinstance(data, dict):
         raise SDLValidationError("SDL root must be a YAML mapping")

@@ -934,6 +934,7 @@ def main():
     # ── deploy ─────────────────────────────────────────
     if args.command == "deploy":
         from .deploy import _resolve_tier, deploy
+        from .sdl_validate import SDLValidationError
 
         # Two flags that contradict each other must not resolve silently in favour of one.
         # Ignoring the explicit --backup-provider would do the safer thing while telling the
@@ -1014,6 +1015,15 @@ def main():
 
             report_outcome_complete(args.receipt_operation_id, 0)
             sys.exit(0)
+        except SDLValidationError as e:
+            # A post-injection SDL that fails validation (e.g. a value that breaks its
+            # YAML) is a ValueError, and a raw traceback would print it. Its message is
+            # already redacted at the raise site: report it like a RuntimeError.
+            print(f"Error: {e}", file=sys.stderr)
+            from .deploy import report_outcome_complete
+
+            report_outcome_complete(args.receipt_operation_id, 1)
+            sys.exit(1)
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
             from .deploy import report_outcome_complete
@@ -1024,6 +1034,7 @@ def main():
     # ── update ─────────────────────────────────────────
     elif args.command == "update":
         from .deploy import update
+        from .sdl_validate import SDLValidationError
 
         try:
             client, dseq = _resolve_deployment_client(args.dseq)
@@ -1036,6 +1047,10 @@ def main():
                 charter_id=args.charter_id,
             )
             sys.exit(0)
+        except SDLValidationError as e:
+            # Its message is already redacted at the raise site: report it, never a traceback.
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
@@ -1190,19 +1205,23 @@ def main():
             sys.exit(1)
 
     elif args.command == "inject":
+        from ._redact import install as _install_env_redaction
+        from ._redact import redact as _redact
+        from ._redact import reset as _reset_env_redaction
+
+        _redaction = None
         try:
             client, dseq = _resolve_deployment_client(args.dseq)
+            _redaction = _install_env_redaction(args.env_vars)
 
             env_lines: list[str] = []
             for position, pair in enumerate(args.env_vars, start=1):
-                if "=" not in pair:
+                key, sep, _value = pair.partition("=")
+                if not sep or not key:
                     # Name the position and the expected shape only, never the value or a
-                    # piece of it: a bare secret passed without '=' would otherwise reach
-                    # stdout and CI logs.
-                    print(
-                        f"Error: Invalid --env format: --env #{position} "
-                        "(expected KEY=VALUE)"
-                    )
+                    # piece of it: a bare secret (no '=') or an empty key ('=value')
+                    # would otherwise reach stdout and CI logs.
+                    print(f"Error: Invalid --env format: --env #{position} (expected KEY=VALUE)")
                     sys.exit(1)
                 env_lines.append(pair)
 
@@ -1211,12 +1230,20 @@ def main():
 
                 env_file_path = Path(args.env_file)
                 if not env_file_path.exists():
-                    print(f"Error: Env file not found: {args.env_file}")
+                    # The --env-file argument is a path the caller may have mistaken for
+                    # a KEY=VALUE value: name the option, never the argument.
+                    print("Error: Env file not found (--env-file)")
                     sys.exit(1)
                 for line in env_file_path.read_text().splitlines():
                     stripped = line.strip()
                     if stripped and not stripped.startswith("#"):
                         env_lines.append(stripped)
+                # The file's lines are values too: the redactor must know them before
+                # anything downstream can carry them. Reset the first install first: a
+                # reset only reverts to the value before THAT set, so the --env tokens
+                # would otherwise outlive the command.
+                _reset_env_redaction(_redaction)
+                _redaction = _install_env_redaction(env_lines)
 
             if not env_lines:
                 print("Error: No secrets to inject. Use --env KEY=VALUE or --env-file PATH")
@@ -1258,7 +1285,7 @@ def main():
                 mkdir_cmd = ssh_cmd + [f"mkdir -p $(dirname {quoted_path})"]
                 result = subprocess.run(mkdir_cmd, capture_output=True, text=True)
                 if result.returncode != 0:
-                    print(f"Error creating remote directory: {result.stderr.strip()}")
+                    print(f"Error creating remote directory: {_redact(result.stderr.strip())}")
                     sys.exit(1)
 
                 # Private before any secret byte (just-akash-lll), mirroring the
@@ -1290,7 +1317,7 @@ def main():
                     ).strip()
                     print(
                         f"Error writing secrets to {remote_path}: exit {result.returncode} "
-                        f"({stderr}) — the private step (chmod 600), "
+                        f"({_redact(stderr)}) — the private step (chmod 600), "
                         "the write or the byte-count check failed",
                         file=sys.stderr,
                     )
@@ -1298,8 +1325,10 @@ def main():
 
                 print(f"Injected {len(env_lines)} secret(s) into {dseq}:{remote_path}")
         except RuntimeError as e:
-            print(f"Error: {e}", file=sys.stderr)
+            print(f"Error: {_redact(str(e))}", file=sys.stderr)
             sys.exit(1)
+        finally:
+            _reset_env_redaction(_redaction)
 
     # ── list ───────────────────────────────────────────
     elif args.command == "list":
