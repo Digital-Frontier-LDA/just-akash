@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -985,29 +986,59 @@ def _refuse_open_auction(wallet, client) -> None:
     )
 
 
-_YAML_KEY_TAGS = frozenset({"tag:yaml.org,2002:str", "tag:yaml.org,2002:merge"})
+_YAML_STR = "tag:yaml.org,2002:str"
+_YAML_NULL = "tag:yaml.org,2002:null"
+# Keys a parser gives a meaning of its own: a merge in PyYAML, the prototype in js-yaml.
+_YAML_SPECIAL_KEYS = frozenset({"<<", "__proto__"})
+# Tokens whose meaning PyYAML and js-yaml do not share (a '!' tag on '<<' merges in one only).
+_YAML_REFUSED_TOKENS = (yaml.TagToken, yaml.DirectiveToken, yaml.AnchorToken, yaml.AliasToken)
+_GPU_UNITS_TEXT = re.compile(r"(?:0|[1-9][0-9]*)")
+
+
+def _refuse_unagreed_text(text: str) -> None:
+    """GA ruling D-20261222-233 (a): the opt-out counts GPUs only on a YAML subset that
+    PyYAML and js-yaml read alike. Line breaks are LF or CRLF only; U+0085, U+2028 and
+    U+2029 end a line in PyYAML but not js-yaml (Claude read of 3662b0fc, B1)."""
+    for i, ch in enumerate(text):
+        if ch == "\n":
+            continue
+        if ch == "\r":
+            if text[i + 1 : i + 2] != "\n":
+                raise ValueError("the SDL has a carriage return that is not part of CRLF")
+            continue
+        if ch == "\ufeff":
+            if i:
+                raise ValueError("the SDL has a byte-order mark after its first character")
+            continue
+        if ch in "\u0085\u2028\u2029" or unicodedata.category(ch) == "Cc":
+            raise ValueError(f"the SDL has the control character U+{ord(ch):04X}")
+
+
+def _refuse_unagreed_tokens(text: str) -> None:
+    documents = 0
+    for token in yaml.scan(text, Loader=yaml.SafeLoader):
+        if isinstance(token, _YAML_REFUSED_TOKENS):
+            raise ValueError(f"the SDL uses a YAML {type(token).__name__[:-5].lower()}")
+        if isinstance(token, yaml.DocumentStartToken):
+            documents += 1
+    if documents > 1:
+        raise ValueError("the SDL has more than one YAML document")
 
 
 def _refuse_duplicate_keys(root) -> None:
-    """Refuse a mapping that repeats a key, a '<<' merge key included, or has a key that is
-    not a plain string (Claude delta read of d29d8a56). PyYAML keeps the LAST
-    of two (so gpu units 1 then 0 counts 0) while js-yaml keeps the first or throws: where
-    parsers disagree on what the SDL asks for, the GPU count must not pick a side
-    (just-akash-nke, Claude delta read F1)."""
-    seen: set[int] = set()
+    """Every mapping key must be a plain string that no parser reads specially, and none may
+    repeat. PyYAML folds yes/on/true, 1/0x1 and null/~ into one key and keeps the LAST of
+    two equal keys; js-yaml keeps them apart or throws (just-akash-nke reads F1, B1)."""
     stack = [root] if root is not None else []
     while stack:
         node = stack.pop()
-        if id(node) in seen:
-            continue
-        seen.add(id(node))
         if isinstance(node, yaml.MappingNode):
             keys = set()
             for key, value in node.value:
-                # Only a plain string (or a '<<' merge) is a key every parser reads alike:
-                # PyYAML folds yes/on/true, 1/0x1 and null/~ into one key, js-yaml does not.
-                if not isinstance(key, yaml.ScalarNode) or key.tag not in _YAML_KEY_TAGS:
+                if not isinstance(key, yaml.ScalarNode) or key.tag != _YAML_STR:
                     raise ValueError("the SDL has a mapping key that is not a plain string")
+                if key.value in _YAML_SPECIAL_KEYS:
+                    raise ValueError(f"the SDL uses the key {key.value!r}")
                 if key.value in keys:
                     raise ValueError(f"the SDL repeats the key {key.value!r} in one mapping")
                 keys.add(key.value)
@@ -1016,44 +1047,53 @@ def _refuse_duplicate_keys(root) -> None:
             stack.extend(node.value)
 
 
+def _is_null(node) -> bool:
+    return node is None or (isinstance(node, yaml.ScalarNode) and node.tag == _YAML_NULL)
+
+
+def _mapping(node, what: str) -> dict:
+    if _is_null(node):
+        return {}
+    if not isinstance(node, yaml.MappingNode):
+        raise ValueError(f"{what} is not a mapping")
+    return {key.value: value for key, value in node.value}
+
+
 def _sdl_gpu_units(path: str | None = None, *, text: str | None = None) -> int:
     """Total GPU units over every compute profile of the SDL (a file, or the prepared text).
-    Raises on anything it cannot read: the caller treats that as a GPU deploy (fail closed)."""
+    Raises ValueError on anything it cannot read, or on YAML outside the subset both parsers
+    agree on (D-20261222-233): the caller treats that as a GPU deploy (fail closed). Counted
+    on the composed nodes, so gpu.units is judged as WRITTEN: a plain ASCII decimal."""
     if text is None:
         with open(str(path), encoding="utf-8") as fh:
             text = fh.read()
-    _refuse_duplicate_keys(yaml.compose(text, Loader=yaml.SafeLoader))
-    doc = yaml.safe_load(text)
-    if not isinstance(doc, dict):
+    _refuse_unagreed_text(text)
+    try:
+        _refuse_unagreed_tokens(text)
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"the SDL is not readable YAML ({type(exc).__name__})") from None
+    _refuse_duplicate_keys(root)
+    if not isinstance(root, yaml.MappingNode):
         raise ValueError("the SDL is not a mapping")
-    profiles = doc.get("profiles") or {}
-    if not isinstance(profiles, dict):
-        raise ValueError("profiles is not a mapping")
-    compute = profiles.get("compute") or {}
-    if not isinstance(compute, dict):
-        raise ValueError("profiles.compute is not a mapping")
+    profiles = _mapping(_mapping(root, "the SDL").get("profiles"), "profiles")
+    compute = _mapping(profiles.get("compute"), "profiles.compute")
     total = 0
     for profile in compute.values():
-        if profile is None:
+        if _is_null(profile):
             continue
-        if not isinstance(profile, dict):
-            raise ValueError("a compute profile is not a mapping")
-        resources = profile.get("resources")
-        if resources is None:
+        resources = _mapping(profile, "a compute profile").get("resources")
+        gpu = _mapping(resources, "a compute profile's resources").get("gpu")
+        if _is_null(gpu):
             continue
-        if not isinstance(resources, dict):
-            raise ValueError("a compute profile's resources is not a mapping")
-        gpu = resources.get("gpu")
-        if gpu is None:
-            continue
-        units = gpu.get("units") if isinstance(gpu, dict) else None
-        if isinstance(units, bool) or not isinstance(units, (int, str)):
-            raise ValueError("gpu.units is not a number")
-        count = int(units)
-        if count < 0:
-            # A negative count could net another profile's GPUs to zero.
-            raise ValueError("gpu.units is negative")
-        total += count
+        units = _mapping(gpu, "gpu").get("units")
+        if (
+            not isinstance(units, yaml.ScalarNode)
+            or units.style is not None
+            or not _GPU_UNITS_TEXT.fullmatch(units.value)
+        ):
+            raise ValueError("gpu.units is not a plain decimal number")
+        total += int(units.value)
     return total
 
 
@@ -1067,6 +1107,18 @@ def _refuse_opt_out_account(wallet, client) -> None:
             f"--allow-third-party-providers is refused: the wallet ({who}). Our own "
             "workloads take bids only from our own providers (OWNED_PROVIDERS)."
         )
+
+
+def _gate_opt_out_content(sdl_content: str, gpu: bool) -> None:
+    """The opt-out's GPU check on prepared content; unreadable counts as a GPU deploy."""
+    try:
+        units = _sdl_gpu_units(text=sdl_content)
+    except Exception as exc:
+        raise RuntimeError(
+            f"--allow-third-party-providers is refused: could not read the SDL's GPU "
+            f"count ({type(exc).__name__}), so it counts as a GPU deploy"
+        ) from None
+    _refuse_gpu_opt_out(units, gpu)
 
 
 def _refuse_gpu_opt_out(units: int, gpu: bool) -> None:
@@ -1708,15 +1760,9 @@ def deploy(
     protect_content(sdl_content)
     if allow_third_party_providers:
         # Count GPUs on the content that will be SUBMITTED, not only the file read earlier
-        # (MiniMax N3: the file can change between the two reads).
-        try:
-            _gpu_units = _sdl_gpu_units(text=sdl_content)
-        except Exception as exc:
-            raise RuntimeError(
-                f"--allow-third-party-providers is refused: could not parse the SDL's GPU "
-                f"count ({type(exc).__name__}), so it counts as a GPU deploy"
-            ) from None
-        _refuse_gpu_opt_out(_gpu_units, gpu)
+        # (MiniMax N3: the file can change between the two reads). Env injection and the
+        # run stamp happened in _prepare_sdl_content; the charter stamp is gated again below.
+        _gate_opt_out_content(sdl_content, gpu)
     charter_id = flynn = charter_wallet_label = None
     if charter is not None:
         # The label is resolved BEFORE the charter is written: a lease that cannot be bound
@@ -1788,6 +1834,10 @@ def deploy(
         logging.INFO,
         f"STEP 2: Creating deployment via Console API (escrow deposit: {create_deposit} USD)...",
     )
+    if allow_third_party_providers:
+        # D-20261222-233 (4): the last gate, on the exact bytes create_deployment sends (after
+        # the charter stamp). The retry and the stale-order redeploy send these same bytes.
+        _gate_opt_out_content(sdl_content, gpu)
     # Stamped BEFORE the request so a deployment created by THIS call can be told from
     # one that already existed. See _report_suspected_orphans.
     _create_started = time.time()
