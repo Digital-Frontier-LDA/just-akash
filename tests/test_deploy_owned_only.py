@@ -440,3 +440,44 @@ def test_the_gpu_count_still_reads_one_merge_key_and_a_merge_list():
         "profiles:\n  compute:\n    a:\n      resources:\n        <<: [*g, *c]\n"
     )
     assert deploy_mod._sdl_gpu_units(text=merge_list) == 1
+
+
+# --- claude delta read of d29d8a56 (BLOCK B1): keys equal in Python but not as text -------------
+# PyYAML (YAML 1.1) reads yes/on/true as the same bool, 1/0x1 as the same int, null/~ as None,
+# so two such profile names collapse and the GPU one can vanish; js-yaml (YAML 1.2) keeps
+# yes and on as two strings. Fix the class: every mapping key must be a plain string.
+
+
+@pytest.mark.parametrize(
+    "names",
+    [("yes", "on"), ("yes", "true"), ("1", "0x1"), ("null", "~")],
+    ids=["yes_on", "yes_true", "int_spellings", "null_spellings"],
+)
+def test_the_gpu_count_refuses_keys_that_collapse_in_pyyaml(names):
+    first, second = names
+    sdl_text = (
+        "profiles:\n  compute:\n"
+        f"    {first}:\n      resources:\n        gpu:\n          units: 1\n"
+        f"    {second}:\n      resources:\n        cpu:\n          units: 1\n"
+    )
+    with pytest.raises(ValueError):
+        deploy_mod._sdl_gpu_units(text=sdl_text)
+
+
+@pytest.mark.parametrize("key", ["yes", "1", "null", "[a, b]"])
+def test_the_gpu_count_refuses_a_lone_non_string_key(key):
+    sdl_text = "profiles:\n  compute:\n" + f"    {key}:\n      resources:\n        cpu: {{}}\n"
+    with pytest.raises(ValueError):
+        deploy_mod._sdl_gpu_units(text=sdl_text)
+
+
+def test_the_repo_sdls_still_count():
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parent.parent / "sdl"
+    files = sorted(root.glob("*.yaml"))
+    assert files, "no SDL under sdl/"
+    for f in files:
+        assert deploy_mod._sdl_gpu_units(text=f.read_text(encoding="utf-8")) >= 0, f.name
+    quoted = "profiles:\n  compute:\n    'yes':\n      resources:\n        cpu: {}\n"
+    assert deploy_mod._sdl_gpu_units(text=quoted) == 0
