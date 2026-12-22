@@ -40,7 +40,8 @@ from just_akash.deployment_receipt import (
 )
 
 OWNER = "akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"
-PROVIDER = "akash1provider0000000000000000000000000000000"
+# One of our own providers: the e2e bidder check refuses any other (just-akash-5d5).
+PROVIDER = "akash1hgulk6aekakqzc0v6wukrd3dy9n90f5gkl4ezk"  # pragma: allowlist secret
 GROUP = "just-akash-secrets.abc123def456"
 GROUPS = [{"gseq": 1, "name": GROUP}]
 # deploy() writes the creating credential's position into the receipt (#363); every cleanup

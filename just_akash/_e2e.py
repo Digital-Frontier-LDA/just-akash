@@ -24,6 +24,7 @@ from ._lease_verification import DEFAULT_ENDPOINTS
 from ._lease_verification import verdict as closure_verdict
 from ._states import TERMINAL_DEPLOYMENT_STATES
 from .address import is_canonical_akash_address
+from .owned_providers import is_owned_provider
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -78,16 +79,27 @@ def classify_provider(provider: str, preferred: list[str], backup: list[str]) ->
 def assert_provider_in_tiers(
     provider: str | None, preferred: list[str], backup: list[str]
 ) -> bool:
-    """Log + return whether `provider` is in the configured tiered allowlist.
+    """Log + return whether `provider` is in the configured tiered allowlist AND ours.
 
-    Returns True on hit (preferred OR backup), False on miss.  Also returns True
-    when no allowlist is configured (preferred and backup both empty), since the
-    deploy.py state machine accepts any provider in that case.
+    Fails closed (just-akash-5d5): False when no allowlist is configured (an e2e
+    lease must be proven to sit on one of our providers, and an empty allowlist
+    lets deploy take any bid), False on a tier miss, and False for any provider
+    not in the in-repo OWNED_PROVIDERS, whichever tier listed it: the env tiers
+    come from a secret nobody reviews here, so they can't vouch for ownership.
     """
     if not preferred and not backup:
-        _info("No allowlist configured — any provider accepted (skip tier check)")
-        return True
+        _fail(
+            "No provider allowlist configured (AKASH_PROVIDERS and AKASH_PROVIDERS_BACKUP "
+            "are both empty) — refusing: an e2e lease must be proven to be on our provider"
+        )
+        return False
     tier = classify_provider(provider or "", preferred, backup)
+    if tier in ("preferred", "backup") and not is_owned_provider(provider):
+        _fail(
+            f"selected provider {provider!r} is in the {tier} tier but is NOT one of our "
+            "own providers (OWNED_PROVIDERS, just_akash/owned_providers.py) — refusing"
+        )
+        return False
     if tier == "preferred":
         _pass(f"selected provider {provider} is PREFERRED ({len(preferred)} configured)")
         return True
