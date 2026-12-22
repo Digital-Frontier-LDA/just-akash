@@ -34,9 +34,12 @@ causes apart. Cross-references `exec-reliability-investigation.md` for the deep 
 - **Inject reports success but the file is empty** — this was the v1.29.0 regression
   (the `head -c` stdin-frame path wrote 0 bytes). The smoke `_inject_and_read`
   readback catches it; if you hit it, you're on an old version — upgrade.
-- **Secret visible in provider-proxy logs** — expected today (issue #39): the base64
-  rides the connect URL. Use `--transport ssh` if the proxy URL log is in your threat
-  model. The stdin-frame re-fix is tracked.
+- **Secret visible in provider-proxy logs** — fixed in #67: `inject` sends the bytes
+  in stdin frames, and the URL carries only the path and byte count. If you still see
+  a base64 payload in a logged URL, you're on an old version — upgrade.
+- **`inject` fails with "the stdin channel never became ready"** — the provider never
+  ran the write command, so nothing was written. Retry; if it persists, use
+  `--transport ssh`.
 
 ## `just connect` does nothing
 

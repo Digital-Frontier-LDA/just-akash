@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Security (inject)
+
+- **`inject` no longer puts the secret in the provider-proxy-logged URL (#67).** It ran `echo <base64> | base64 -d > path`, so the trivially reversible payload rode `cmd2=` in every logged URL. Now the command only names the path and byte count, and the bytes travel in 104 stdin frames. Stdin is sent only after the command prints a per-call ready marker: stdin sent before the provider has attached the exec stream was silently dropped, which is why the earlier stdin attempt (#39) wrote empty files. The write is `umask 077` + `chmod 600`, and the remote command fails unless the file holds exactly the bytes sent, so a lost or short stdin raises instead of leaving an empty file.
+
 ### Security (provider-controlled targets)
 
 - **`ip_smoke.is_curlable` refuses RFC 6598 CGNAT (100.64.0.0/10) (#255).** #553 taught the provider-URL guard to refuse CGNAT, where the df-net NetBird mesh lives (Tron is 100.99.100.246), but the IP-lease smoke's guard on the same trust boundary kept its own copy of the predicate and still let a provider's lease-status address in that range be curled from a CI runner. Both now use one predicate, `provider_capacity.is_public_address`, which unwraps an IPv4-mapped address first: `::ffff:100.99.2.139` passed every stdlib predicate and the plain-v4 CGNAT test, in both guards, including after #553. The public neighbours 100.63.255.255, 100.128.0.0 and `::ffff:8.8.8.8` stay allowed.

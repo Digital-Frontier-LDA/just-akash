@@ -34,6 +34,7 @@ from websockets.sync.server import serve
 _STDOUT = 100
 _RESULT = 102
 _FAILURE = 103
+_STDIN = 104
 
 # A provider address of the shape the Console's JWT schema accepts (^akash1[a-z0-9]{38}$):
 # the strict JWT check below refuses any other, as the real one does.
@@ -138,9 +139,11 @@ class FakeShell:
 
     Enough to exercise exec / inject / readback round-trips: argv
     ``echo``/``cat``/``mkdir``/``chmod``/``true``/``false``, and ``sh -c`` scripts
-    covering the inject write pattern (``echo <b64> | base64 -d > path``) and a
-    bare ``cat <path>``. ``script_overrides`` returns canned stdout for any script
-    containing a known substring.
+    covering the inject write (the stdin form ``printf <ready>; umask 077; head -c N >
+    path && …``, fed by 104 frames, see FakeProviderProxy; and the legacy
+    ``echo <b64> | base64 -d > path``) and a bare ``cat <path>``.
+    ``script_overrides`` returns canned stdout for any script containing a known
+    substring.
     """
 
     def __init__(self) -> None:
@@ -209,6 +212,12 @@ class FakeProviderProxy:
             url = ""
         argv, script = _parse_connect_url(url)
 
+        if self.shell.failure_message is None and not self.shell.close_without_result:
+            m = self._STDIN_WRITE.search(script or "")
+            if m:  # #67: the inject write is fed over stdin, after the ready marker
+                self._stdin_write(conn, m.group(1), int(m.group(2)), m.group(3))
+                return
+
         if self.shell.failure_message is not None:
             conn.send(_envelope(bytes([_FAILURE]) + self.shell.failure_message.encode()))
             return
@@ -221,6 +230,25 @@ class FakeProviderProxy:
             conn.send(_envelope(bytes([_STDOUT]) + stdout))
         conn.send(_envelope(bytes([_RESULT]) + json.dumps({"exit_code": rc}).encode()))
         # Returning closes the connection — the normal terminator.
+
+    _STDIN_WRITE = re.compile(
+        r"printf '%s\\n' (JA_STDIN_READY_[0-9a-f]+);.*?head -c (\d+) > (\S+)"
+    )
+
+    def _stdin_write(self, conn, token: str, want: int, path: str) -> None:  # noqa: ANN001
+        conn.send(_envelope(bytes([_STDOUT]) + (token + "\n").encode()))
+        data = b""
+        while len(data) < want:
+            try:
+                raw = conn.recv(timeout=5)
+            except Exception:
+                return  # never fed: close with no result, which the client must surface
+            frame = base64.b64decode(json.loads(raw).get("data", ""))
+            if frame[:1] == bytes([_STDIN]):
+                data += frame[1:]
+        self.shell.fs[path.strip("'")] = data[:want]
+        rc = 0 if len(data) == want else 1
+        conn.send(_envelope(bytes([_RESULT]) + json.dumps({"exit_code": rc}).encode()))
 
     def start(self) -> None:
         self._server = serve(self._handle, "127.0.0.1", 0, close_timeout=2)
