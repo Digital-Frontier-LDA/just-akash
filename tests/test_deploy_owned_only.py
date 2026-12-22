@@ -266,6 +266,40 @@ def test_a_ci_only_provider_is_refused_like_any_third_party(
     client.create_deployment.assert_not_called()
 
 
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+@pytest.mark.parametrize("case", ["opt_out_flag", "ci_only_backup"])
+def test_a_policy_refusal_emits_config_error(
+    MockAPI, mock_time, tmp_path, monkeypatch, capsys, case
+):
+    # The reader's N5 on 27b39cd4: with no typed code, runner-pool.yml retried the refusal 3
+    # times as "unclassified" and reported PROVIDER_CAPACITY, a market cause. CONFIG_ERROR is
+    # in the workflow's list, so the run stops at once and names the right remedy.
+    import json
+
+    monkeypatch.setenv("AKASH_DIAGNOSTICS", "json")
+    _client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I)
+    capsys.readouterr()
+    kwargs = (
+        {"allow_third_party_providers": True}
+        if case == "opt_out_flag"
+        else {"backup_providers": [FALLBACK_1]}
+    )
+    with pytest.raises(RuntimeError):
+        deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, **kwargs)
+    events = []
+    for line in capsys.readouterr().err.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "akash-diag":
+            events.append(event)
+    codes = [e.get("code") for e in events]
+    assert codes == ["CONFIG_ERROR"], codes
+    assert events[0].get("level") == "error"
+
+
 def test_the_gpu_counting_code_is_gone():
     for name in ("_sdl_gpu_units", "_gate_opt_out_content", "_refuse_gpu_opt_out"):
         assert not hasattr(deploy_mod, name), name
