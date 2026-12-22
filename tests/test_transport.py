@@ -121,7 +121,7 @@ class TestSSHTransport:
 
     def test_inject_shlex_quotes_remote_path(self):
         """A remote path containing shell metacharacters must be shlex-quoted in
-        every command sent over SSH (mkdir/cat/chmod) — never interpolated raw."""
+        every command sent over SSH (mkdir/private/write) — never interpolated raw."""
         import shlex
 
         config = TransportConfig(dseq="123", api_key=_KEY)
@@ -152,8 +152,9 @@ class TestSSHTransport:
         assert f'"$(dirname {quoted})"' in mkdir_cmd
 
     def test_inject_fails_closed_when_chmod_fails(self):
-        """If `chmod 600` fails, inject() must raise — never report success with
-        secret material left at weaker-than-intended permissions."""
+        """If the pre-write private step's `chmod 600` fails, inject() must raise —
+        never report success with the secret about to be written to a file that
+        could not be made private."""
         config = TransportConfig(dseq="123", api_key=_KEY)
         t = SSHTransport(config)
         t._ssh_info = {"host": "h", "port": 22}
@@ -161,12 +162,12 @@ class TestSSHTransport:
 
         ok = MagicMock(returncode=0, stderr="")
         chmod_fail = MagicMock(returncode=1, stderr="chmod: Operation not permitted")
-        # mkdir, cat, chmod — in order.
+        # mkdir, then the private+write command — the chmod inside it fails.
         with (
             patch("just_akash.transport.ssh._build_ssh_cmd", return_value=["ssh"]),
             patch(
                 "just_akash.transport.ssh.subprocess.run",
-                side_effect=[ok, ok, chmod_fail],
+                side_effect=[ok, chmod_fail],
             ),
             pytest.raises(RuntimeError, match="chmod 600"),
         ):

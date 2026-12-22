@@ -224,8 +224,10 @@ class TestCliInject:
     def test_inject_ssh_fallback_quotes_remote_path_and_chmods(
         self, MockAPI, mock_require_ssh, mock_run, monkeypatch, capsys
     ):
-        """SSH transport path: mkdir/cat/chmod each get the path shlex-quoted, and
-        chmod 600 is always invoked (the permission hardening must not be skipped)."""
+        """SSH transport path: every command shlex-quotes the path, and the private
+        step (`umask 077; : > path && chmod 600 path`) runs before the write —
+        never a separate chmod after it (the permission hardening must not be
+        skipped or reordered, just-akash-lll)."""
         monkeypatch.setenv("AKASH_API_KEY", "test-key")
         # Force the SSH branch by making lease-shell unavailable.
         MockAPI.return_value.get_deployment.return_value = {"leases": []}
@@ -252,10 +254,9 @@ class TestCliInject:
             ],
         )
         assert rc is None
-        # Three subprocess.run calls: mkdir, cat (write), chmod. Each argv is the
-        # ssh_cmd list + a trailing remote command string; argv[-1] is that string.
+        # Each argv is the ssh_cmd list + a trailing remote command string;
+        # argv[-1] is that string.
         remote_cmds = [c.args[0][-1] for c in mock_run.call_args_list]
-        assert len(remote_cmds) == 3
         # The dangerous path is shlex-quoted everywhere it appears (single-quoted),
         # so its metacharacters are never interpreted by the remote /bin/sh.
         import shlex
@@ -263,8 +264,20 @@ class TestCliInject:
         quoted = shlex.quote("/tmp/foo;rm -rf /")
         for remote_cmd in remote_cmds:
             assert quoted in remote_cmd
-        # The chmod 600 permission hardening always runs (last command).
-        assert remote_cmds[-1].startswith("chmod 600")
+        # The permission hardening is a pre-write private step: umask 077, the
+        # truncate, and the chmod 600 all run BEFORE the write (the write is
+        # &&-chained behind them), never a separate chmod after it.
+        write_cmd = next(c for c in remote_cmds if "head -c" in c)
+        assert "umask 077" in write_cmd
+        assert f": > {quoted}" in write_cmd
+        assert f"chmod 600 {quoted}" in write_cmd
+        assert write_cmd.index("chmod 600") < write_cmd.index("head -c"), (
+            f"the chmod must run before the write: {write_cmd!r}"
+        )
+        # The write is byte-count-checked: head -c N > path, then wc -c == N.
+        n = len("SECRET=value\n".encode("utf-8"))
+        assert f"head -c {n} > {quoted}" in write_cmd
+        assert f'wc -c < {quoted}' in write_cmd and f'= "{n}" ]' in write_cmd
         assert "Injected 1 secret" in capsys.readouterr().out
 
 
