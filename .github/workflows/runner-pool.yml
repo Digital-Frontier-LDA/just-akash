@@ -184,7 +184,9 @@ on:
                        `preferred` treat this as preferred; explicit false keeps
                        a qualified third-party host in fallback.
           runner_deny  leases but NEVER schedules the runner pod — never tried.
-          ci_only      third-party; fine for a throwaway runner, not customers.
+          ci_only      third-party. REFUSED: just-akash deploys only on our own providers,
+                       and a deploy naming one fails before anything is created
+                       (CONFIG_ERROR). Set owned-providers to filter them out.
 
           A flat comma-separated list is accepted; every entry is then UNMARKED
           (unproven, but not denied). Empty falls back to just-akash's own defaults.

@@ -1009,10 +1009,14 @@ def _enforce_owned_providers(
     named = list(dict.fromkeys(preferred + backup))
     bad = [p for p in named if not is_owned_provider(p)]
     if bad:
-        raise RuntimeError(
+        why = (
             f"Provider(s) {', '.join(bad)} not one of our own providers "
             "(just_akash/owned_providers.OWNED_PROVIDERS); refusing before anything is created."
         )
+        # Typed, like the opt-out refusal above: a policy refusal is a config error, never a
+        # market/capacity condition (reader N5 on 27b39cd4).
+        emit(Code.CONFIG_ERROR, "error", why)
+        raise RuntimeError(why)
     if not named:
         _log(
             logging.INFO,
@@ -1404,10 +1408,14 @@ def deploy(
         # GA D-20261222-244: the D-233 stop rule. Four reads each found an SDL that PyYAML and
         # the Console's js-yaml read differently, so a GPU could pass a count of 0. The opt-out
         # stays off until just-akash-at3 counts and submits the same canonical text.
-        raise RuntimeError(
+        why = (
             "--allow-third-party-providers is disabled until just-akash-at3: our workloads take "
             "bids only from our own providers (OWNED_PROVIDERS). Nothing was created."
         )
+        # A typed code, so runner-pool.yml stops at once instead of retrying the refusal as an
+        # unclassified failure and reporting PROVIDER_CAPACITY (reader N5 on 27b39cd4).
+        emit(Code.CONFIG_ERROR, "error", why)
+        raise RuntimeError(why)
     # deposit is user-controlled (--deposit); reject non-finite/non-positive
     # values before they reach json.dumps (which would emit invalid NaN/Infinity).
     if not math.isfinite(deposit) or deposit <= 0:
