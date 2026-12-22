@@ -109,8 +109,10 @@ provider-proxy (`wss://…/provider-proxy-mainnet`), which relays to the provide
 - `exec(command)` — argv path (`cmd0`,`cmd1`,…).
 - `exec_shell_script(script)` — `sh -c` path (required for `$()`/pipes/`;`; the
   benchmark depends on it).
-- `inject(remote_path, content)` — `mkdir` + `umask 077; echo <b64> | base64 -d > path`
-  + `chmod 600`. **Security caveat:** the base64 rides the proxy-logged URL (#39).
+- `inject(remote_path, content)` — `mkdir`, then one stdin-fed command
+  `umask 077; : > path && chmod 600 path && head -c <n> > path && [ size = n ]`; the
+  bytes go in stdin frames after the command's ready marker, never in the proxy-logged
+  URL, and success needs its completion marker (#67). Empty content: no stdin.
 - `connect()` — interactive raw-TTY session (POSIX only).
 - `stream_logs` / `stream_events` — bounded streaming with auth-expiry reconnect.
 - `_pump_frames`, `_dispatch_frame`, `_recv_proxy_message`, `_decode_payload` — the

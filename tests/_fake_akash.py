@@ -24,7 +24,9 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shlex
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -34,6 +36,7 @@ from websockets.sync.server import serve
 _STDOUT = 100
 _RESULT = 102
 _FAILURE = 103
+_STDIN = 104
 
 # A provider address of the shape the Console's JWT schema accepts (^akash1[a-z0-9]{38}$):
 # the strict JWT check below refuses any other, as the real one does.
@@ -138,13 +141,18 @@ class FakeShell:
 
     Enough to exercise exec / inject / readback round-trips: argv
     ``echo``/``cat``/``mkdir``/``chmod``/``true``/``false``, and ``sh -c`` scripts
-    covering the inject write pattern (``echo <b64> | base64 -d > path``) and a
-    bare ``cat <path>``. ``script_overrides`` returns canned stdout for any script
-    containing a known substring.
+    covering the inject write (the stdin form ``printf <ready>; umask 077; head -c N >
+    path && …``, fed by 104 frames, see FakeProviderProxy; and the legacy
+    ``echo <b64> | base64 -d > path``) and a bare ``cat <path>``.
+    ``script_overrides`` returns canned stdout for any script containing a known
+    substring.
     """
 
     def __init__(self) -> None:
         self.fs: dict[str, bytes] = {}
+        # File modes the inject write left (#67): set to 0o600 only by a write that was
+        # made private (umask 077, then ": > path && chmod 600 path") before any byte.
+        self.modes: dict[str, int] = {}
         self.script_overrides: dict[str, bytes] = {}
         # Regression knobs (off by default):
         # close_without_result: proxy closes with NO result frame (the closed-lease
@@ -209,6 +217,28 @@ class FakeProviderProxy:
             url = ""
         argv, script = _parse_connect_url(url)
 
+        if self.shell.failure_message is None and not self.shell.close_without_result:
+            m = self._STDIN_WRITE.search(script or "")
+            self._script = script or ""
+            if m:  # #67: the inject write is fed over stdin, after the ready marker
+                self._stdin_write(conn, m.group(1), int(m.group(2)), m.group(3))
+                return
+            r = self._READY.search(self._script)
+            if r:  # a marker-wrapped command with no stdin (the empty write)
+                e = re.search(r": > ('(?:[^']|'\"'\"')*'|\S+)", self._script)
+                ok = e is not None and _private_write(self._script, e.group(1), 0)
+                if ok and e is not None:
+                    path = shlex.split(e.group(1))[0]
+                    self.shell.fs[path] = b""
+                    self.shell.modes[path] = 0o600
+                conn.send(_envelope(bytes([_STDOUT]) + (r.group(1) + "\n").encode()))
+                done = self._DONE.search(self._script)
+                if done and ok:
+                    conn.send(_envelope(bytes([_STDOUT]) + (done.group(1) + "\n").encode()))
+                rc = 0 if ok else 1
+                conn.send(_envelope(bytes([_RESULT]) + json.dumps({"exit_code": rc}).encode()))
+                return
+
         if self.shell.failure_message is not None:
             conn.send(_envelope(bytes([_FAILURE]) + self.shell.failure_message.encode()))
             return
@@ -222,6 +252,44 @@ class FakeProviderProxy:
         conn.send(_envelope(bytes([_RESULT]) + json.dumps({"exit_code": rc}).encode()))
         # Returning closes the connection — the normal terminator.
 
+    _STDIN_WRITE = re.compile(
+        r"printf '%s\\n' (JA_STDIN_READY_[0-9a-f]+);.*?head -c (\d+) > ('(?:[^']|'\"'\"')*'|\S+)"
+    )
+    _DONE = re.compile(r"(JA_STDIN_DONE_[0-9a-f]+)")
+    _READY = re.compile(r"printf '%s\\n' (JA_STDIN_READY_[0-9a-f]+);")
+    # Like a real provider, stdin that arrives before the exec stream is attached is
+    # lost: the fake attaches (and prints the ready marker) only after this delay.
+    ATTACH_DELAY_S = 0.3
+
+    def _stdin_write(self, conn, token: str, want: int, path: str) -> None:  # noqa: ANN001
+        deadline = time.monotonic() + self.ATTACH_DELAY_S
+        while (left := deadline - time.monotonic()) > 0:  # not attached yet: drop it
+            try:
+                conn.recv(timeout=left)
+            except TimeoutError:
+                break
+            except Exception:
+                return
+        conn.send(_envelope(bytes([_STDOUT]) + (token + "\n").encode()))
+        data = b""
+        while len(data) < want:
+            try:
+                raw = conn.recv(timeout=5)
+            except Exception:
+                return  # never fed: close with no result, which the client must surface
+            frame = base64.b64decode(json.loads(raw).get("data", ""))
+            if frame[:1] == bytes([_STDIN]):
+                data += frame[1:]
+        # Like the real command: refused unless made private first and size-checked.
+        rc = 0 if len(data) == want and _private_write(self._script, path, want) else 1
+        if rc == 0:
+            self.shell.fs[shlex.split(path)[0]] = data[:want]
+            self.shell.modes[shlex.split(path)[0]] = 0o600
+        done = self._DONE.search(self._script)
+        if rc == 0 and done:
+            conn.send(_envelope(bytes([_STDOUT]) + (done.group(1) + "\n").encode()))
+        conn.send(_envelope(bytes([_RESULT]) + json.dumps({"exit_code": rc}).encode()))
+
     def start(self) -> None:
         self._server = serve(self._handle, "127.0.0.1", 0, close_timeout=2)
         self.port = self._server.socket.getsockname()[1]
@@ -230,6 +298,24 @@ class FakeProviderProxy:
     def stop(self) -> None:
         if self._server is not None:
             self._server.shutdown()
+
+
+def _private_write(script: str, path: str, want: int) -> bool:
+    """Whether an inject write script makes ``path`` private before any byte and, for
+    a payload, checks the byte count: umask 077, then ": > path && chmod 600 path",
+    then (want > 0) "head -c want > path" and the wc -c check. Anything less is the
+    regression the fake must refuse, not quietly accept (#67)."""
+    empty, chmod = f": > {path}", f"chmod 600 {path}"
+    steps = ["umask 077", f"{empty} && {chmod}"]
+    if want:
+        steps += [f"head -c {want} > {path}", f"wc -c < {path}", f'= "{want}" ]']
+    at = 0
+    for step in steps:
+        i = script.find(step, at)
+        if i < 0:
+            return False
+        at = i + len(step)
+    return True
 
 
 def _envelope(frame: bytes) -> str:
