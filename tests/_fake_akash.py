@@ -226,8 +226,8 @@ class FakeProviderProxy:
             r = self._READY.search(self._script)
             if r:  # a marker-wrapped command with no stdin (the empty write)
                 e = re.search(r": > ('(?:[^']|'\"'\"')*'|\S+)", self._script)
-                ok = bool(e) and _private_write(self._script, e.group(1), 0)
-                if ok:
+                ok = e is not None and _private_write(self._script, e.group(1), 0)
+                if ok and e is not None:
                     path = shlex.split(e.group(1))[0]
                     self.shell.fs[path] = b""
                     self.shell.modes[path] = 0o600
