@@ -74,6 +74,56 @@ def test_a_url_carrying_userinfo_is_refused(target: str, monkeypatch) -> None:
         _redirect(target)
 
 
+def _resolver_like_the_real_one(host, *a, **k):
+    # IP literals resolve to themselves, valid DNS names to a public address, and
+    # anything else (a name holding "@", "%" or "/") fails as a real resolver does.
+    import ipaddress
+    import re
+    import socket
+
+    try:
+        ip = ipaddress.ip_address(host)
+        return [(10 if ip.version == 6 else 2, 1, 6, "", (str(ip), 0))]
+    except ValueError:
+        pass
+    if re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.?", host or ""):
+        return [(2, 1, 6, "", ("8.8.8.8", 0))]
+    raise socket.gaierror(f"cannot resolve {host!r}")
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://%31%30%30.99.2.139/",  # dialled as 100.99.2.139
+        "http://%31%30.0.0.5/",  # dialled as 10.0.0.5
+        "http://100.99.2.139@provider2.example.com/",  # dialled as "100.99.2.139@provider2..."
+        "http://x%40provider2.example.com/",  # dialled as "x@provider2.example.com"
+    ],
+)
+def test_the_dialled_host_is_checked_even_without_the_denylist(target: str, monkeypatch) -> None:
+    # Check what urllib dials, not what urlparse parsed: with the %/@ denylist
+    # switched off, the Request's own host must still be refused, directly and on
+    # a redirect (D-20261222-059).
+    monkeypatch.setattr(pc, "_authority_is_plain", lambda netloc: True)
+    monkeypatch.setattr(pc.socket, "getaddrinfo", _resolver_like_the_real_one)
+    with pytest.raises(pc.UnsafeProviderURL):
+        pc._require_safe_request(urllib.request.Request(target))
+    with pytest.raises(pc.UnsafeProviderURL):
+        _redirect(target)
+
+
+def test_get_json_checks_the_request_it_opens(monkeypatch) -> None:
+    monkeypatch.setattr(pc, "_authority_is_plain", lambda netloc: True)
+    monkeypatch.setattr(pc.socket, "getaddrinfo", _resolver_like_the_real_one)
+    opened: list[str] = []
+    monkeypatch.setattr(pc._OPENER, "open", lambda req, *a, **k: opened.append(req.full_url))
+    # The parsed host (provider2.example.com) is public, so only the dialled-host
+    # check ("100.99.2.139@provider2.example.com") can stop this one.
+    with pytest.raises(pc.UnsafeProviderURL):
+        pc._get_json("http://100.99.2.139@provider2.example.com/status", timeout=5)
+    assert opened == []
+
+
 def test_a_redirect_to_a_public_target_is_followed(monkeypatch) -> None:
     monkeypatch.setattr(
         pc.socket,
