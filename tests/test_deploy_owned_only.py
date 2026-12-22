@@ -404,3 +404,39 @@ def test_the_gpu_count_still_reads_a_plain_cpu_and_gpu_sdl():
     assert deploy_mod._sdl_gpu_units(text=_gpu_sdl(cpu_only)) == 0
     two = "    a:\n      resources:\n        gpu:\n          units: 2\n"
     assert deploy_mod._sdl_gpu_units(text=_gpu_sdl(two)) == 2
+
+
+# --- claude delta read of 21850003, F1: duplicate keys and repeated merge keys --------------------
+# PyYAML keeps the LAST of two duplicate keys (or two '<<' merges); js-yaml keeps the first or
+# throws. Where parsers disagree, the count must not pick a side: refuse.
+
+
+@pytest.mark.parametrize(
+    "sdl_text",
+    [
+        "profiles:\n  compute:\n    a:\n      resources:\n"
+        "        gpu:\n          units: 1\n        gpu:\n          units: 0\n",
+        "g: &g\n  gpu:\n    units: 1\nz: &z\n  gpu:\n    units: 0\n"
+        "profiles:\n  compute:\n    a:\n      resources:\n        <<: *g\n        <<: *z\n",
+        "profiles:\n  compute:\n    a:\n      resources:\n        gpu:\n"
+        "          units: 1\n          units: 0\n",
+        "profiles:\n  compute:\n    a:\n      resources: {}\n  compute:\n    b: {}\n",
+    ],
+    ids=["duplicate_gpu", "two_merge_keys", "duplicate_units", "duplicate_compute"],
+)
+def test_the_gpu_count_refuses_duplicate_and_repeated_merge_keys(sdl_text):
+    with pytest.raises(ValueError):
+        deploy_mod._sdl_gpu_units(text=sdl_text)
+
+
+def test_the_gpu_count_still_reads_one_merge_key_and_a_merge_list():
+    one = (
+        "g: &g\n  gpu:\n    units: 2\n"
+        "profiles:\n  compute:\n    a:\n      resources:\n        <<: *g\n"
+    )
+    assert deploy_mod._sdl_gpu_units(text=one) == 2
+    merge_list = (
+        "g: &g\n  gpu:\n    units: 1\nc: &c\n  cpu:\n    units: 1\n"
+        "profiles:\n  compute:\n    a:\n      resources:\n        <<: [*g, *c]\n"
+    )
+    assert deploy_mod._sdl_gpu_units(text=merge_list) == 1
