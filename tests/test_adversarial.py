@@ -3495,32 +3495,35 @@ class TestE2eConcurrentOperations:
                 sdl_file.write_text(
                     f'version: "2.0"\nservices:\n  web{instance_id}:\n    image: ubuntu\n'
                 )
-
-                with patch("just_akash.deploy.AkashConsoleAPI") as MockAPI:
-                    client = MockAPI.return_value
-                    client.create_deployment.return_value = {
-                        "dseq": f"{instance_id}000",
-                        "manifest": "abc",
-                    }
-                    client.get_bids.return_value = [
-                        {"id": {"provider": "p"}, "price": {"amount": 10}}
-                    ]
-                    client.create_lease.return_value = {}
-
-                    result = deploy(sdl_path=str(sdl_file), bid_wait=10, bid_wait_retry=10)
-                    results.append(result)
+                result = deploy(sdl_path=str(sdl_file), bid_wait=10, bid_wait_retry=10)
+                results.append(result)
             except Exception as e:
                 errors.append(str(e))
 
-        # Start multiple concurrent deployments
-        threads = []
-        for i in range(5):
-            t = threading.Thread(target=deploy_instance, args=(i,))
-            threads.append(t)
-            t.start()
+        # just-akash-o69: patch ONCE, around every thread. Entering and leaving the
+        # same patch from five threads is not LIFO: a thread that entered while
+        # another's mock was bound "restored" that mock on exit, leaving
+        # deploy.AkashConsoleAPI a MagicMock for the rest of the session. The
+        # deploy() calls themselves still run concurrently.
+        with patch("just_akash.deploy.AkashConsoleAPI") as MockAPI:
+            client = MockAPI.return_value
+            client.create_deployment.side_effect = lambda *a, **k: {
+                "dseq": "1000",
+                "manifest": "abc",
+            }
+            client.get_bids.return_value = [{"id": {"provider": "p"}, "price": {"amount": 10}}]
+            client.create_lease.return_value = {}
 
-        for t in threads:
-            t.join(timeout=30)  # 30 second timeout
+            # Start multiple concurrent deployments
+            threads = []
+            for i in range(5):
+                t = threading.Thread(target=deploy_instance, args=(i,))
+                threads.append(t)
+                t.start()
+
+            for t in threads:
+                t.join(timeout=30)  # 30 second timeout
+            assert not any(t.is_alive() for t in threads), "a deploy thread outlived the patch"
 
         # Should have some successful deployments
         assert len(results) > 0 or len(errors) > 0  # At least some activity
