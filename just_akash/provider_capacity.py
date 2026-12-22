@@ -151,6 +151,27 @@ def _require_safe_url(url: str) -> str:
     return url
 
 
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a provider's 30x only to a target that passes the same guard.
+
+    urllib's default handler follows http/https redirects without re-checking the
+    new URL, so a provider could answer `302 Location: http://100.99.2.139/` and
+    send the fetch into our mesh, private, loopback or link-local space after
+    `_require_safe_url` had passed the original URL (just-akash-n6p). Raising
+    here aborts the fetch before the new connection is opened.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        _require_safe_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# Built once: the same _TLS context as before, and every redirect re-checked.
+_OPENER = urllib.request.build_opener(
+    urllib.request.HTTPSHandler(context=_TLS), _CheckedRedirects()
+)
+
+
 def _get_json(url: str, timeout: int) -> dict:
     # ⚠ S310 is suppressed on the CONSTRUCTION, not the open — that is the line ruff
     #   flags. `_require_safe_url` allowlists {https, http} and requires a hostname
@@ -161,7 +182,8 @@ def _get_json(url: str, timeout: int) -> dict:
     #   guard is pinned by `tests/test_provider_capacity_url_guard.py`, which fails if
     #   this function ever dereferences a non-http(s) URL.
     req = urllib.request.Request(_require_safe_url(url), headers=_HEADERS)  # noqa: S310
-    with urllib.request.urlopen(req, timeout=timeout, context=_TLS) as resp:  # noqa: S310
+    # Every redirect target passes _require_safe_url too (_CheckedRedirects).
+    with _OPENER.open(req, timeout=timeout) as resp:
         return json.load(resp)
 
 
