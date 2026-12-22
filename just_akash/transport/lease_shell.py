@@ -71,7 +71,8 @@ _STDIN_READY = "JA_STDIN_READY_"
 # this marker, never by an exit code alone (the #85 shim can report a null one as 0).
 _STDIN_DONE = "JA_STDIN_DONE_"
 # websockets logs every outgoing frame at DEBUG (AKASH_DEBUG=1 turns DEBUG on), and a
-# stdin frame carries the payload, so the stdin path's connection logs only warnings.
+# stdin frame carries the payload, so the stdin path's connection logs only warnings
+# (they still propagate to the root logger; only its DEBUG lines are dropped).
 _QUIET_WS_LOGGER = logging.getLogger("just_akash.transport.lease_shell.stdin_ws")
 _QUIET_WS_LOGGER.setLevel(logging.WARNING)
 # Stdin chunk size per 104 frame (each frame is base64 in a JSON envelope).
@@ -873,7 +874,9 @@ class LeaseShellTransport(Transport):
         ``head -c <n>`` read 0 bytes). The file is private before any byte is
         written, and the write counts only once the command prints its completion
         marker after a byte-count check, so a lost or short stdin raises here
-        instead of leaving an empty file.
+        instead of leaving an empty file. Once a payload byte is sent nothing is
+        retried. The three shell steps resolve ``remote_path`` each time, following
+        a symlink the same way each time; the path is in our own container.
         ``_inject_and_read`` in the smoke reads the file back as a second check.
         """
         if self._service is None:
@@ -892,8 +895,10 @@ class LeaseShellTransport(Transport):
         data = content.encode("utf-8")
         path = shlex.quote(remote_path)
         private = f"umask 077; : > {path} && chmod 600 {path}"
-        if not data:  # no stdin needed; `head -c 0` is not portable (BSD head refuses it)
-            rc = self._exec_shell_command(private)
+        if not data:
+            # No stdin (`head -c 0` is not portable: BSD head refuses it), but the same
+            # ready/completion markers: an exit code alone is never success (#85 shim).
+            rc = self._exec_with_stdin_command(private, b"")
             if rc != 0:
                 raise RuntimeError(f"Failed to write {remote_path}: exit {rc}")
             return
@@ -994,12 +999,14 @@ class LeaseShellTransport(Transport):
         want = done.encode("ascii")
         rc: int | None = None
         deadline: float | None = None
+        # ONE budget for the whole wait: a provider that keeps sending output and
+        # never completes cannot hold the client past it.
+        budget = time.monotonic() + self._config.recv_timeout
         while True:
-            timeout = self._config.recv_timeout
-            if deadline is not None:
-                timeout = deadline - time.monotonic()
-                if timeout <= 0:
-                    break
+            end = budget if deadline is None else min(budget, deadline)
+            timeout = end - time.monotonic()
+            if timeout <= 0:
+                break
             try:
                 frame = self._recv_proxy_message(ws, timeout=timeout)
             except (ConnectionClosedOK, TimeoutError):
@@ -1039,6 +1046,7 @@ class LeaseShellTransport(Transport):
         after that marker comes back, in chunks, each in the full proxy envelope.
         """
         attempts = 0
+        payload_sent = False
 
         while attempts < MAX_RECONNECT_ATTEMPTS:
             jwt = self._fetch_jwt()
@@ -1065,6 +1073,9 @@ class LeaseShellTransport(Transport):
                         attempts += 1
                         continue
 
+                    # From the first payload byte on, every outcome is final: the
+                    # except below re-raises, so nothing reconnects and resends it.
+                    payload_sent = True
                     # Full envelope on every frame (see _proxy_frame_msg). The command
                     # reads exactly len(stdin_data) bytes, so no EOF frame is needed.
                     for i in range(0, len(stdin_data), _STDIN_CHUNK):
@@ -1072,12 +1083,12 @@ class LeaseShellTransport(Transport):
                         frame = bytes([_FRAME_STDIN]) + chunk
                         ws.send(self._proxy_frame_msg(shell_url, jwt, frame))
 
-                    # The payload is out: from here on, never reconnect and resend it.
                     return self._await_stdin_done(ws, done)
             except RuntimeError as exc:
-                if _is_auth_expiry_message(str(exc)):
-                    pass
-                else:
+                # Only a failure BEFORE any payload byte left may reconnect. After it,
+                # an error that reads like an auth expiry (proxy error text is
+                # provider-controlled) still ends here: never send the secret twice.
+                if payload_sent or not _is_auth_expiry_message(str(exc)):
                     raise
             attempts += 1
 
