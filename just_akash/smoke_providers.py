@@ -61,6 +61,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import provider_capacity
 from ._confidential import error_text
 from ._diagnostics import Code, emit
 from ._e2e import (
@@ -1505,7 +1506,12 @@ def _fetch(uri: str, timeout: int = 10) -> str:
     # the fetched URL. The scheme is hard-coded http://, so file:// is unreachable.
     if not re.fullmatch(r"[A-Za-z0-9.\-:]+", uri):
         raise ValueError(f"unexpected ingress host: {uri!r}")
-    with urllib.request.urlopen(f"http://{uri}/", timeout=timeout) as r:  # plain-http ingress
+    # The host is still provider-controlled, so it must resolve public (not our CGNAT
+    # mesh, private, loopback or link-local space) and every redirect is re-checked
+    # (just-akash-817; same guard and opener as provider_capacity, #255 and n6p). A
+    # refusal is a ValueError, which callers treat as unreachable: the check FAILs.
+    url = provider_capacity._require_safe_url(f"http://{uri}/")
+    with provider_capacity._OPENER.open(url, timeout=timeout) as r:  # plain-http ingress
         return r.read().decode("utf-8", "replace")
 
 
