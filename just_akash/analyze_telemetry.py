@@ -27,6 +27,8 @@ import math
 import sys
 from datetime import datetime, timezone
 
+from ._diagnostics import Code
+
 # Feature -> the configured cap (ms) it is bounded by, so the report can flag a
 # cap that is getting tight relative to observed p99. Imported lazily to avoid a
 # hard dependency when analyzing a file on a machine without the env set.
@@ -40,6 +42,10 @@ try:
     }
 except Exception:  # noqa: BLE001 — analysis must work standalone
     _FEATURE_CAP_MS = {}
+
+# Telemetry accrued before #394 spells this outcome "LEASE-DOWN"; new records carry
+# Code.LEASE_DOWN. Both are one outcome.
+_LEASE_DOWN_OUTCOMES = (Code.LEASE_DOWN, "LEASE-DOWN")
 
 DEFAULT_SLO = 0.95  # success-rate floor for --check
 _CAP_TIGHT_FRACTION = 0.7  # flag p99 within this fraction of the cap
@@ -129,7 +135,7 @@ def aggregate(records: list[dict]) -> dict[tuple[str, str], dict]:
             lat = r.get("latency_ms")
             if isinstance(lat, (int, float)):
                 g["latencies"].append(float(lat))
-        elif outcome == "LEASE-DOWN":
+        elif outcome in _LEASE_DOWN_OUTCOMES:
             # The provider accepted the bid, then the lease died on-chain. v1.22.0
             # decided this is NON-GATING **fleet-wide** — it is always provider infra,
             # never a just-akash bug (smoke_providers skips it in the gate). Counting

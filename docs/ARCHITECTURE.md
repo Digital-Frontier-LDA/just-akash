@@ -136,7 +136,7 @@ provider: deploy a throwaway probe, exercise every provider-facing feature
 (status/exec/inject/logs/events/ssh/connect/ingress/update), benchmark the hardware,
 destroy, emit one JSONL telemetry row per feature.
 
-- **Outcomes:** `PASS` / `FAIL` / `LEASE-DOWN` (+ non-failures `-`/`NO-BID`/`NO-ROOM`/`NO-CREDIT`).
+- **Outcomes:** `PASS` / `FAIL` / `LEASE_DOWN` (+ non-failures `-`/`NO-BID`/`NO-ROOM`/`NO-CREDIT`).
 - **Reliability vs tooling:** LEASE-DOWN (fleet-wide provider infra) and proven
   update-cutover stalls are demoted to non-gating; a tooling regression on a healthy
   lease still gates. A mass-lease-down safety valve re-gates when every leased

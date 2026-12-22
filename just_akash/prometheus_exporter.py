@@ -2,7 +2,7 @@
 """Render accrued smoke telemetry as Prometheus **textfile-collector** metrics.
 
 The daily provider smoke (``smoke_providers``) already writes one JSON line per
-(provider, feature, run) with the outcome (``PASS`` / ``FAIL`` / ``LEASE-DOWN`` /
+(provider, feature, run) with the outcome (``PASS`` / ``FAIL`` / ``LEASE_DOWN`` /
 ``NO-BID`` / ``NO-CREDIT`` / ``NO-ROOM`` / ``-``) and its latency. Today that data
 lives only as CI-log text and a ``telemetry`` git branch of JSONL — invisible to
 Grafana. This module turns the SAME JSONL into the plain-text exposition format a
@@ -56,7 +56,7 @@ from datetime import datetime
 # latency identically from the identical parse. Same for the benchmark verdicts:
 # resource_fidelity/stability ARE the honesty/stability logic — the exporter only
 # formats what they derive (_leading_number is their unit-string parser).
-from .analyze_telemetry import _percentile, load_records
+from .analyze_telemetry import _LEASE_DOWN_OUTCOMES, _percentile, load_records
 from .benchmark import _leading_number, is_complete, resource_fidelity, stability
 
 # Metric names (module constants so tests and any dashboard-as-code stay in sync).
@@ -86,7 +86,11 @@ _QUANTILES = ((50, "0.5"), (95, "0.95"), (99, "0.99"))
 
 # A never-reached feature is recorded with a bare "-" outcome; give it a readable
 # label so the series name means something in Grafana instead of an opaque dash.
-_OUTCOME_LABEL_OVERRIDE = {"-": "unreached"}
+# Every lease-down spelling keeps the "lease-down" label: live Grafana alert rules match it.
+_OUTCOME_LABEL_OVERRIDE = {
+    "-": "unreached",
+    **dict.fromkeys(_LEASE_DOWN_OUTCOMES, "lease-down"),
+}
 
 
 def _escape_label_value(value: str) -> str:
@@ -112,7 +116,7 @@ def _is_number(value: object) -> bool:
 
 def _outcome_label(outcome: object) -> str:
     """Normalize a raw telemetry outcome into a lowercase label value so
-    ``NO-CREDIT`` / ``NO-BID`` / ``LEASE-DOWN`` read as ``no-credit`` / ``no-bid`` /
+    ``NO-CREDIT`` / ``NO-BID`` / ``LEASE_DOWN`` read as ``no-credit`` / ``no-bid`` /
     ``lease-down``; the bare ``-`` (never reached) becomes ``unreached``."""
     raw = str(outcome) if outcome is not None else "-"
     return _OUTCOME_LABEL_OVERRIDE.get(raw, raw.lower())
