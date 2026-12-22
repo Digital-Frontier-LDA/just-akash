@@ -406,7 +406,7 @@ def test_the_gpu_count_still_reads_a_plain_cpu_and_gpu_sdl():
     assert deploy_mod._sdl_gpu_units(text=_gpu_sdl(two)) == 2
 
 
-# --- claude delta read of 21850003, F1: duplicate keys and repeated merge keys --------------------
+# --- claude delta read of 21850003, F1: duplicate keys and repeated merge keys ---------------
 # PyYAML keeps the LAST of two duplicate keys (or two '<<' merges); js-yaml keeps the first or
 # throws. Where parsers disagree, the count must not pick a side: refuse.
 
