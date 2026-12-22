@@ -8,6 +8,7 @@ CLI dispatch all run unmodified — see _fake_akash.py for the three TLS-bypass
 seams (the only things patched).
 """
 
+import re
 import sys
 from unittest.mock import patch
 
@@ -137,3 +138,51 @@ class TestInjectEndToEnd:
         assert probe not in text
         for i in range(0, len(b64) - 12, 6):
             assert b64[i : i + 12] not in text, "the stdin frame was logged"
+
+
+class TestFakeEnforcesThePrivateWrite:
+    """The fake provider must refuse an inject write that is not made private and
+    size-checked, so a transport regression there cannot pass these tests (#67)."""
+
+    @staticmethod
+    def _mutate(monkeypatch, drop: str):
+        import just_akash.transport.lease_shell as lease_shell
+
+        real = lease_shell.LeaseShellTransport._exec_with_stdin_command
+
+        def _wrapped(self, shell_command, stdin_data):
+            if drop == "chmod":
+                shell_command = re.sub(r" && chmod 600 \S+", "", shell_command)
+            elif drop == "umask":
+                shell_command = shell_command.replace("umask 077; ", "")
+            elif drop == "size check":
+                shell_command = re.sub(r' && \[ "\$\(wc -c[^\]]*\]', "", shell_command)
+            return real(self, shell_command, stdin_data)
+
+        monkeypatch.setattr(lease_shell.LeaseShellTransport, "_exec_with_stdin_command", _wrapped)
+
+    @pytest.mark.parametrize(
+        ("drop", "env"),
+        [
+            ("chmod", "S=v"),
+            ("umask", "S=v"),
+            ("size check", "S=v"),
+            ("chmod", "EMPTY="),
+            ("umask", "EMPTY="),
+        ],
+    )
+    def test_a_write_missing_a_step_is_refused(self, fake_akash, monkeypatch, drop, env):
+        self._mutate(monkeypatch, drop)
+        try:
+            rc = _run_cli(["just-akash", "inject", "--dseq", "1234", "--env", env])
+        except SystemExit as exc:
+            rc = exc.code
+        except RuntimeError:
+            rc = 1
+        assert rc not in (None, 0), f"the fake accepted a write with no {drop}"
+        assert fake_akash.shell.modes.get("/run/secrets/.env") != 0o600
+
+    def test_a_good_write_leaves_the_file_private(self, fake_akash):
+        rc = _run_cli(["just-akash", "inject", "--dseq", "1234", "--env", "S=v"])
+        assert rc is None
+        assert fake_akash.shell.modes["/run/secrets/.env"] == 0o600

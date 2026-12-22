@@ -71,6 +71,9 @@ class FakeProvider:
         unknown_result: bool = False,
         error_after_stdin: str | None = None,
         chatter_s: float = 0.0,
+        ready_chatter_s: float = 0.0,
+        combined_markers: bool = False,
+        result_first: bool = False,
     ):
         self.deliver_stdin = deliver_stdin
         self.size_check_rc = size_check_rc
@@ -82,6 +85,12 @@ class FakeProvider:
         # this many seconds before a bare exit-0 result.
         self.error_after_stdin = error_after_stdin
         self.chatter_s = chatter_s
+        # Before the ready marker: stdout chatter (no marker) for this many seconds.
+        self.ready_chatter_s = ready_chatter_s
+        # A command with no stdin (the empty write): both markers in ONE stdout frame,
+        # or its result frame ahead of its stdout (the cold-stdout race, #12).
+        self.combined_markers = combined_markers
+        self.result_first = result_first
         self.payload_commands = 0  # connects whose command reads stdin (head -c)
         self.urls: list[str] = []  # every URL the client sent, connect and frames
         self.delivered: dict[str, bytes] = {}  # command -> stdin bytes the container saw
@@ -114,6 +123,8 @@ class _Session:
             m = re.search(r"(JA_STDIN_READY_[0-9a-f]+)", self.command)
             if m:  # the command prints its ready marker as soon as it runs
                 self.queue.append(bytes([_FRAME_STDOUT]) + (m.group(1) + "\n").encode())
+                if self.p.ready_chatter_s:
+                    self.ready_chatter_until = time.monotonic() + self.p.ready_chatter_s
             d = re.search(r"(JA_STDIN_DONE_[0-9a-f]+)", self.command)
             self.done_token = d.group(1) if d else None
             if "head -c" in self.command:
@@ -129,6 +140,11 @@ class _Session:
                     )
                 else:
                     self.queue.append(bytes([_FRAME_RESULT]) + rc.to_bytes(4, "little"))
+                if self.p.combined_markers and len(self.queue) >= 3:
+                    a, b = self.queue[0], self.queue[1]
+                    self.queue[:2] = [a + b[1:]]
+                if self.p.result_first:
+                    self.queue.sort(key=lambda f: f[:1] != bytes([_FRAME_RESULT]))
             return
         frame = base64.b64decode(msg["data"])
         if frame[:1] != bytes([_FRAME_STDIN]):
@@ -159,8 +175,14 @@ class _Session:
                 self.queue.append(bytes([_FRAME_RESULT]) + rc.to_bytes(4, "little"))
 
     chatter_until = 0.0
+    ready_chatter_until = 0.0
 
     def recv(self, timeout=None):
+        if self.ready_chatter_until:
+            if time.monotonic() < self.ready_chatter_until:
+                time.sleep(0.02)
+                return bytes([_FRAME_STDOUT]) + b"."
+            self.ready_chatter_until = 0.0
         if self.chatter_until:
             if time.monotonic() < self.chatter_until:
                 time.sleep(0.02)
@@ -194,17 +216,33 @@ def _inject(provider: FakeProvider, path: str, content: str):
         t.inject(path, content)
 
 
-PAYLOAD = "APP_VALUE=" + fake_secret("inject") + "\nSECOND=two words; $(not run)\n"
+# ONE value: the URL check must look for the very secret the payload carries
+# (fake_secret() makes a new random value on every call).
+SECRET = fake_secret("inject")
+PAYLOAD = "APP_VALUE=" + SECRET + "\nSECOND=two words; $(not run)\n"
+
+
+def _assert_no_url_carries(urls: list[str], secret: str, payload: str) -> None:
+    b64 = base64.b64encode(payload.encode()).decode()
+    for url in urls:
+        cmd = urllib.parse.unquote(url)
+        assert secret not in cmd, "the plaintext secret rode the URL"
+        assert b64 not in cmd and b64[:24] not in cmd, "the base64 payload rode the URL"
 
 
 def test_no_url_carries_the_secret_or_its_base64():
     p = FakeProvider()
     _inject(p, "/run/secrets/app.env", PAYLOAD)
-    b64 = base64.b64encode(PAYLOAD.encode()).decode()
-    for url in p.urls:
-        cmd = urllib.parse.unquote(url)
-        assert fake_secret("inject") not in cmd
-        assert b64 not in cmd and b64[:24] not in cmd, "the base64 payload rode the URL"
+    _assert_no_url_carries(p.urls, SECRET, PAYLOAD)
+
+
+@pytest.mark.parametrize("leak", ["plaintext", "urlencoded"])
+def test_the_url_check_fails_when_the_plaintext_is_in_a_url(leak):
+    # The check above must go red on a real leak, or it proves nothing.
+    shown = SECRET if leak == "plaintext" else urllib.parse.quote(SECRET)
+    urls = ["wss://p/lease/123/1/1/shell?stdin=1&cmd0=sh&cmd1=-c&cmd2=echo%20" + shown]
+    with pytest.raises(AssertionError, match="plaintext secret"):
+        _assert_no_url_carries(urls, SECRET, PAYLOAD)
 
 
 def test_the_container_receives_exactly_the_content():
@@ -301,3 +339,28 @@ def test_the_post_payload_wait_has_a_total_deadline():
     with pytest.raises(RuntimeError):
         _inject(p, "/tmp/x.env", "K=v\n")
     assert time.monotonic() - t0 < 6.0
+
+
+def test_the_ready_wait_has_a_total_deadline():
+    # Before any payload byte: a provider that keeps printing output but never the
+    # ready marker must not hold the client past its budget (recv_timeout, 2 s here).
+    p = FakeProvider(ready_chatter_s=8.0)
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="never became ready"):
+        _inject(p, "/tmp/x.env", "K=v\n")
+    assert time.monotonic() - t0 < 6.0
+    assert p.stdin_frames == 0, "a payload byte was sent before the ready marker"
+
+
+def test_the_empty_write_accepts_both_markers_in_one_frame():
+    # Empty content: the command prints READY and DONE milliseconds apart, and a
+    # provider may relay both in one stdout frame. That is a good write.
+    p = FakeProvider(combined_markers=True)
+    _inject(p, "/tmp/empty.env", "")
+
+
+def test_the_empty_write_accepts_its_result_before_its_stdout():
+    # The cold-stdout race (#12): the result frame can arrive ahead of the stdout
+    # that carries the markers. With no stdin to gate, that is a good write too.
+    p = FakeProvider(result_first=True)
+    _inject(p, "/tmp/empty.env", "")
