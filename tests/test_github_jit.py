@@ -125,6 +125,26 @@ def test_only_reviewed_default_branch_names_are_accepted(branch):
         replace(master_policy(), source_workflow_branch=branch)
 
 
+@pytest.mark.parametrize("branch", ["feature", "ci-akash-qualification-v4", "release", "Main"])
+def test_an_unlisted_branch_is_refused_even_when_the_workflow_ref_agrees(branch):
+    """just-akash-3eu: the test above changes only the branch, so the workflow-ref
+    binding (`@refs/heads/<branch>`) refuses it first and the allowlist is never
+    reached; a mutant allowlist that admits any str survived. Here the workflow
+    ref names the SAME unlisted branch, so only the allowlist can refuse it."""
+    workflow = REPO + "/.github/workflows/ci-observability.yml@refs/heads/" + branch
+    with pytest.raises(jit.JitHold, match="invalid immutable JIT policy"):
+        replace(master_policy(), workflows=(workflow,), source_workflow_branch=branch)
+
+
+@pytest.mark.parametrize("branch", ["main", "master", "deploy-env"])
+def test_a_listed_branch_with_an_agreeing_workflow_ref_is_accepted(branch):
+    """The control for the test above: the same construction with a listed branch
+    builds, so that test's refusal comes from the allowlist and nothing else."""
+    workflow = REPO + "/.github/workflows/ci-observability.yml@refs/heads/" + branch
+    policy = replace(master_policy(), workflows=(workflow,), source_workflow_branch=branch)
+    assert policy.source_workflow_branch == branch
+
+
 def deploy_env_policy():
     return replace(
         branch_policy(),
