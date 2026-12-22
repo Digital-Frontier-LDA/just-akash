@@ -84,6 +84,9 @@ All three share `just_akash/_e2e.py`:
 - **`install_signal_cleanup`** — SIGINT/SIGTERM handler that destroys every registered
   dseq. Register the ref dict *before* deploying.
 - **`resolve_tiers` / `assert_provider_in_tiers`** — preferred ∪ backup allowlist check.
+  It fails closed: an empty allowlist fails, and so does any chosen provider that is not
+  in the in-repo `OWNED_PROVIDERS` (`just_akash/owned_providers.py`), even if an env tier
+  lists it. So a green e2e run proves its lease sat on one of our providers.
 
 They require `AKASH_API_KEY`, `AKASH_PROVIDERS`, `SSH_PUBKEY` (CI secrets). The e2e
 jobs serialize (same API key = same account; concurrent deploys collide).

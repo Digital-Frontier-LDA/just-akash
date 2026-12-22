@@ -188,5 +188,12 @@ constraint is silently a no-op. Raises `SDLValidationError`.
 
 `robust_destroy` (retry + audit, reads per-deployment status not the stale list),
 `install_signal_cleanup` (SIGINT/SIGTERM → destroy registered dseqs),
-`resolve_tiers` / `assert_provider_in_tiers`. 100% unit-covered by
-`tests/test_e2e_cleanup.py`.
+`resolve_tiers` / `assert_provider_in_tiers` (fails closed: an empty allowlist, a tier
+miss, or a provider not in `owned_providers.OWNED_PROVIDERS` all fail). 100% unit-covered
+by `tests/test_e2e_cleanup.py` and `tests/test_e2e_owned_providers.py`.
+
+## `owned_providers.py` — our own providers
+
+`OWNED_PROVIDERS` maps each provider address we own to its cluster and public evidence
+(the on-chain hostUri under our domain). Not a secret: provider addresses are public.
+The e2e bidder check refuses any provider not listed here, whichever env tier named it.

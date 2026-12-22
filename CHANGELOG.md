@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Security (e2e provider check)
+
+- **The e2e bidder check fails closed unless the lease is on one of our providers (just-akash-5d5).** `assert_provider_in_tiers` took its allowlist only from env (a secret), passed when both tiers were empty, and accepted any backup-tier address. It now fails on an empty allowlist and on any provider not in the new in-repo `just_akash/owned_providers.OWNED_PROVIDERS`: our five providers, each with its on-chain hostUri under our domain as public evidence.
+
 ### Security (provider-controlled targets)
 
 - **`ip_smoke.is_curlable` refuses RFC 6598 CGNAT (100.64.0.0/10) (#255).** #553 taught the provider-URL guard to refuse CGNAT, where the df-net NetBird mesh lives (Tron is 100.99.100.246), but the IP-lease smoke's guard on the same trust boundary kept its own copy of the predicate and still let a provider's lease-status address in that range be curled from a CI runner. Both now use one predicate, `provider_capacity.is_public_address`, which unwraps an IPv4-mapped address first: `::ffff:100.99.2.139` passed every stdlib predicate and the plain-v4 CGNAT test, in both guards, including after #553. The public neighbours 100.63.255.255, 100.128.0.0 and `::ffff:8.8.8.8` stay allowed.
