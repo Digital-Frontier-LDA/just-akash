@@ -510,9 +510,9 @@ class TestSSHTransportRegression:
         assert "head -c" in final
         assert final.index("chmod 600") < final.index("head -c")
         # The write is byte-count-checked: head -c N > path, then wc -c == N.
-        n = len("KEY=val\n".encode("utf-8"))
+        n = len(b"KEY=val\n")
         assert f"head -c {n} >" in final
-        assert f'wc -c' in final and f'= "{n}" ]' in final
+        assert "wc -c" in final and f'= "{n}" ]' in final
 
 
 # ---------------------------------------------------------------------------
