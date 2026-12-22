@@ -22,11 +22,13 @@ REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github" / "workflows" / "runner-pool.yml"
 
 # One whole UPPER_SNAKE name: a token, never a substring of a longer token.
-_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+_NAME = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*")
 # The single declarative sentence; everything after it is prose.
 _DECLARED = re.compile(r"One of (.*?)(?:[—–-])\s*or empty on success", re.DOTALL)
 _LITERAL = re.compile(r"failure_reason=([A-Z][A-Z0-9_]*)")
 _REASON_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])REASON=([A-Z][A-Z0-9_]*)")
+# The one way a REASON= assignment reaches the caller.
+_EMITS_REASON_VAR = re.compile(r"failure_reason=\$\{?REASON\}?\b.*GITHUB_OUTPUT")
 
 
 def _name_token(token: str) -> bool:
@@ -60,14 +62,21 @@ def _declared_names(description: str) -> set[str]:
 def _workflow_own_reasons(text: str, members: set[str]) -> set[str]:
     """Reasons the workflow writes itself, derived from its text.
 
-    A literal `failure_reason=NAME` or an assignment `REASON=NAME` on a line
-    that is not a comment, minus the Code members (those belong to the pin).
+    A literal `failure_reason=NAME` on a non-comment line that writes
+    GITHUB_OUTPUT, or an assignment `REASON=NAME` when the workflow emits
+    `failure_reason=${REASON}` to GITHUB_OUTPUT, minus the Code members
+    (those belong to the pin).
     """
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    emits_reason_var = any(_EMITS_REASON_VAR.search(line) for line in lines)
     found: set[str] = set()
-    for line in text.splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        for pattern in (_LITERAL, _REASON_ASSIGN):
+    for line in lines:
+        patterns = []
+        if "GITHUB_OUTPUT" in line:
+            patterns.append(_LITERAL)
+        if emits_reason_var:
+            patterns.append(_REASON_ASSIGN)
+        for pattern in patterns:
             for match in pattern.finditer(line):
                 if _name_token(match.group(1)):
                     found.add(match.group(1))
