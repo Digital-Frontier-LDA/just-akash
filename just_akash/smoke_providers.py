@@ -1511,7 +1511,8 @@ def _fetch(uri: str, timeout: int = 10) -> str:
     # (just-akash-817; same guard and opener as provider_capacity, #255 and n6p). A
     # refusal is a ValueError, which callers treat as unreachable: the check FAILs.
     url = provider_capacity._require_safe_url(f"http://{uri}/")
-    with provider_capacity._OPENER.open(url, timeout=timeout) as r:  # plain-http ingress
+    req = provider_capacity._require_safe_request(urllib.request.Request(url))  # noqa: S310
+    with provider_capacity._OPENER.open(req, timeout=timeout) as r:  # plain-http ingress
         return r.read().decode("utf-8", "replace")
 
 
