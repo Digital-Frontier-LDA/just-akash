@@ -219,7 +219,6 @@ def test_n6_both_emptiest_capacity_probes_go_through_the_eligible_filter():
     assert deploy_mod._eligible_bidders(bids, [H4I], [HURRICANE]) == [H4I, HURRICANE]
 
 
-
 # --- GA ruling D-20261222-244: the D-233 stop rule, the opt-out refuses always ----------------
 
 
