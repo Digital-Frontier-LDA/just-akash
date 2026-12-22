@@ -1261,16 +1261,40 @@ def main():
                     print(f"Error creating remote directory: {result.stderr.strip()}")
                     sys.exit(1)
 
-                write_cmd = ssh_cmd + [f"cat > {quoted_path}"]
-                result = subprocess.run(
-                    write_cmd, input=secrets_content, capture_output=True, text=True
-                )
+                # Private before any secret byte (just-akash-lll), mirroring the
+                # lease-shell transport: `umask 077` makes a NEW file 0600, and
+                # `: >` empties a PRE-EXISTING one (whose mode a bare `>` would
+                # keep) so the chmod runs on an empty file. `&&` makes the write
+                # run only when both succeeded — the old code wrote first and
+                # chmod'd after, ignoring a failed chmod, so a pre-existing
+                # world-readable or foreign-owned file left the secret readable
+                # while this command reported success. The write counts only once
+                # its own byte-count check (wc -c == N) passes, never an exit code
+                # alone. The bytes travel on ssh's stdin, never in argv — fed as
+                # bytes (not text mode) so the count is locale-independent and
+                # matches N.
+                data = secrets_content.encode("utf-8")
+                if not data:
+                    shell_cmd = f"umask 077; : > {quoted_path} && chmod 600 {quoted_path}"
+                else:
+                    shell_cmd = (
+                        f"umask 077; : > {quoted_path} && chmod 600 {quoted_path} && "
+                        f"head -c {len(data)} > {quoted_path} && "
+                        f'[ "$(wc -c < {quoted_path} | tr -d " ")" = "{len(data)}" ]'
+                    )
+                result = subprocess.run(ssh_cmd + [shell_cmd], input=data, capture_output=True)
                 if result.returncode != 0:
-                    print(f"Error writing secrets: {result.stderr.strip()}")
+                    stderr = result.stderr
+                    stderr = (
+                        stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else stderr
+                    ).strip()
+                    print(
+                        f"Error writing secrets to {remote_path}: exit {result.returncode} "
+                        f"({stderr}) — the private step (chmod 600), "
+                        "the write or the byte-count check failed",
+                        file=sys.stderr,
+                    )
                     sys.exit(1)
-
-                chmod_cmd = ssh_cmd + [f"chmod 600 {quoted_path}"]
-                subprocess.run(chmod_cmd, capture_output=True, text=True)
 
                 print(f"Injected {len(env_lines)} secret(s) into {dseq}:{remote_path}")
         except RuntimeError as e:
