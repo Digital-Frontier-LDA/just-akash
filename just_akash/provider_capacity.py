@@ -67,10 +67,16 @@ def _is_cgnat(addr: ipaddress._BaseAddress) -> bool:
     ``http://100.99.100.246/...`` would pass every other check and reach our own
     network. Treated as non-public, the same as private space.
 
+    IPv4-mapped (`::ffff:100.99.2.139`) IS the v4 address, written another way, and is
+    unwrapped first: `is_private` defers to the unwrapped v4, which is not private here,
+    and an IPv6Address is never `in` an IPv4Network, so without the unwrap the mapped
+    form of a mesh host passed (#255, 4 Sep comment).
+
     IPv6: the 6to4-embedded CGNAT v4 space is unreachable from here (no 6to4 gateway on
-    the mesh), so only the plain v4 range is rejected; a v6 address with a 100.64.x.x
-    6to4 embed is NOT flagged — noted rather than silently closed.
+    the mesh), so it is NOT flagged — noted rather than silently closed.
     """
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     if not isinstance(addr, ipaddress.IPv4Address):
         return False
     return addr in ipaddress.ip_network("100.64.0.0/10")
@@ -81,7 +87,12 @@ def is_public_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     provider-controlled target (#255). `_is_public_host` applies it to each address a
     provider-advertised hostname resolves to; `ip_smoke.is_curlable` applies it to the
     address a provider's lease-status names. Two predicates on one trust boundary
-    drifted once (CGNAT was added here only), so there is now only this one."""
+    drifted once (CGNAT was added here only), so there is now only this one.
+
+    An IPv4-mapped address is unwrapped FIRST, so `::ffff:100.99.2.139` is judged as
+    `100.99.2.139` by every test below, not only by the ones that unwrap themselves."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     return not (
         addr.is_private
         or addr.is_loopback

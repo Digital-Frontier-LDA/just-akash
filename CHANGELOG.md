@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Security (provider-controlled targets)
 
-- **`ip_smoke.is_curlable` refuses RFC 6598 CGNAT (100.64.0.0/10) (#255).** #553 taught the provider-URL guard to refuse CGNAT, where the df-net NetBird mesh lives (Tron is 100.99.100.246), but the IP-lease smoke's guard on the same trust boundary kept its own copy of the predicate and still let a provider's lease-status address in that range be curled from a CI runner. Both now use one predicate, `provider_capacity.is_public_address`. The public neighbours 100.63.255.255 and 100.128.0.0 stay curlable.
+- **`ip_smoke.is_curlable` refuses RFC 6598 CGNAT (100.64.0.0/10) (#255).** #553 taught the provider-URL guard to refuse CGNAT, where the df-net NetBird mesh lives (Tron is 100.99.100.246), but the IP-lease smoke's guard on the same trust boundary kept its own copy of the predicate and still let a provider's lease-status address in that range be curled from a CI runner. Both now use one predicate, `provider_capacity.is_public_address`, which unwraps an IPv4-mapped address first: `::ffff:100.99.2.139` passed every stdlib predicate and the plain-v4 CGNAT test, in both guards, including after #553. The public neighbours 100.63.255.255, 100.128.0.0 and `::ffff:8.8.8.8` stay allowed.
 
 ### Security (create recovery)
 
