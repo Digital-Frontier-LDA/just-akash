@@ -55,6 +55,7 @@ from typing import Any
 # BIDS on this shape; this module asks whether it can DELIVER it. They must be
 # the same order or the two answers are about different questions.
 from .bid_probe import _SDL_IP_LEASE
+from .provider_capacity import is_public_address
 
 IP_SDL = _SDL_IP_LEASE
 
@@ -132,10 +133,11 @@ def is_curlable(ip: str) -> bool:
     The address comes from a PROVIDER-CONTROLLED payload (`lease-status`), and
     this probe runs on a CI runner that can reach our own infrastructure. So a
     provider returning `127.0.0.1` or `10.0.0.5` would have the runner make a
-    request into its own network on the provider's say-so. Mirrors the same
-    predicate `provider_capacity._is_public_host` applies to provider-advertised
-    URLs — the trust boundary is identical and there should not be two answers
-    to the same question.
+    request into its own network on the provider's say-so. It uses the SAME
+    predicate, `provider_capacity.is_public_address`, that guards
+    provider-advertised URLs: the trust boundary is identical, and a second copy
+    is how CGNAT (100.64.0.0/10, where our NetBird mesh lives) got refused there
+    and not here (#255).
 
     Note the direction of the failure: refusing to curl leaves `reachable` as
     None, which classify() reports as "reachability was never established", i.e.
@@ -145,14 +147,7 @@ def is_curlable(ip: str) -> bool:
         addr = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    return not (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
-    )
+    return is_public_address(addr)
 
 
 # ── reading the assigned address off the lease ───────────────────────────
