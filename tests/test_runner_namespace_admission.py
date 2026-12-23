@@ -57,6 +57,8 @@ def probe_env(monkeypatch, tmp_path):
         "access_error": None,
         "exists": True,
         "exists_error": None,
+        "device_open_error": {},
+        "socket_connect_error": None,
         "mem": 1073741824,
         "disk": 20 * 1024**3,
     }
@@ -80,9 +82,46 @@ def probe_env(monkeypatch, tmp_path):
             raise state["exists_error"]
         return state["exists"]
 
+    # A device that exists but refuses open(O_RDWR), and a docker socket
+    # file with no listener: the direct checks must read them as absent.
+    real_open = os.open
+    real_close = os.close
+    fake_fds: set = set()
+
+    def fake_open(path, flags, *a, **k):
+        if path in state["device_open_error"]:
+            raise state["device_open_error"][path]
+        if path in (rna.KVM_DEVICE, rna.FUSE_DEVICE):
+            fake_fds.add(1000)
+            return 1000
+        return real_open(path, flags, *a, **k)
+
+    def fake_close(fd):
+        if fd in fake_fds:
+            return
+        real_close(fd)
+
+    class _fake_socket:
+        def __init__(self, family, type_):
+            pass
+
+        def settimeout(self, timeout):
+            pass
+
+        def connect(self, address):
+            if state["socket_connect_error"] is not None:
+                raise state["socket_connect_error"]
+
+        def close(self):
+            pass
+
     monkeypatch.setattr("subprocess.run", fake_run)
     monkeypatch.setattr("os.access", fake_access)
     monkeypatch.setattr("os.path.exists", fake_exists)
+    monkeypatch.setattr(rna.os, "open", fake_open)
+    monkeypatch.setattr(rna.os, "close", fake_close)
+    if hasattr(rna, "socket"):
+        monkeypatch.setattr(rna.socket, "socket", _fake_socket)
     monkeypatch.setattr(rna, "_free_memory_bytes", lambda: state["mem"])
     monkeypatch.setattr(rna, "_workspace_free_bytes", lambda: state["disk"], raising=False)
     monkeypatch.setenv("TMPDIR", str(tmp_path))
@@ -166,6 +205,13 @@ class TestParseAmount:
     def test_everything_else_is_none(self, bad):
         assert rna.parse_amount(bad) is None
 
+    def test_an_amount_longer_than_twelve_digits_is_malformed(self):
+        # Beyond twelve digits the amount cannot be a real lease size; an
+        # int() past the digit limit would crash, so this is malformed, not 0.
+        assert rna.parse_amount("9" * 13 + "G") is None
+        assert rna.parse_amount("1" + "0" * 4999 + "G") is None
+        assert rna.parse_amount("9" * 12 + "G") == int("9" * 12) * 1024**3
+
 
 # --------------------------------------------------------------------------
 # (b) probe_runner: which needs this runner really has
@@ -202,8 +248,11 @@ class TestProbe:
 
     def test_every_need_reported_absent(self, probe_env):
         probe_env.state["returncode"] = {"-m": 1, "-U": 1}
-        probe_env.state["access"] = False
-        probe_env.state["exists"] = False
+        probe_env.state["device_open_error"] = {
+            rna.KVM_DEVICE: PermissionError("device cgroup denies open"),
+            rna.FUSE_DEVICE: PermissionError("device cgroup denies open"),
+        }
+        probe_env.state["socket_connect_error"] = ConnectionRefusedError("no docker daemon")
         probe_env.state["mem"] = 0
         probe_env.state["disk"] = 0
         probe_env.state["raise"][os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)] = (
@@ -244,22 +293,24 @@ class TestProbe:
         assert result.needs["user-namespace"] is False
         assert result.needs["kvm"] is True  # the device checks still ran
 
-    def test_a_kvm_check_that_cannot_test_is_absent(self, probe_env):
+    def test_a_kvm_device_that_exists_but_will_not_open_is_absent(self, probe_env):
         # The rule for every probe check: if it could not test, it reports
-        # ABSENT (a failure), never present.
-        probe_env.state["access_error"] = OSError("cannot stat /dev/kvm")
+        # ABSENT (a failure), never present. A device that exists (a stat
+        # says so) but refuses open(O_RDWR) is absent.
+        probe_env.state["device_open_error"][rna.KVM_DEVICE] = PermissionError("device cgroup")
         result = rna.probe_runner()
         assert result.needs["kvm"] is False
         assert result.needs["docker-socket"] is True  # the other checks still ran
 
-    def test_a_fuse_check_that_cannot_test_is_absent(self, probe_env):
-        probe_env.state["exists_error"] = OSError("cannot stat /dev/fuse")
+    def test_a_fuse_device_that_exists_but_will_not_open_is_absent(self, probe_env):
+        probe_env.state["device_open_error"][rna.FUSE_DEVICE] = PermissionError("mode 000")
         result = rna.probe_runner()
         assert result.needs["fuse"] is False
         assert result.needs["kvm"] is True
 
-    def test_a_docker_socket_check_that_cannot_test_is_absent(self, probe_env):
-        probe_env.state["exists_error"] = OSError("cannot stat the socket")
+    def test_a_docker_socket_file_with_no_listener_is_absent(self, probe_env):
+        # The socket file exists (a leftover); the connect must be the test.
+        probe_env.state["socket_connect_error"] = ConnectionRefusedError("no docker daemon")
         result = rna.probe_runner()
         assert result.needs["docker-socket"] is False
         assert result.needs["kvm"] is True
@@ -287,6 +338,38 @@ class TestProbe:
         with pytest.raises(FileNotFoundError):
             os.stat(script)
 
+    def test_the_exec_tmp_script_is_executable_and_says_exit_zero(self, probe_env, monkeypatch):
+        # The pinned shape of the real exec test: the script that is run must
+        # be the one written, 0700 (never 0600), with a shebang and exit 0.
+        seen = {}
+        script = os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
+        inner = rna.subprocess.run
+
+        def spy_run(cmd, **kw):
+            if list(cmd) == [script]:
+                seen["mode"] = os.stat(script).st_mode & 0o777
+                with open(script, encoding="ascii") as fh:
+                    seen["content"] = fh.read()
+            return inner(cmd, **kw)
+
+        monkeypatch.setattr(rna.subprocess, "run", spy_run)
+        assert rna.probe_runner().tmpdir_executable is True
+        assert seen["mode"] == 0o700
+        assert seen["content"] == "#!/bin/sh\nexit 0\n"
+
+    def test_a_missing_tmpdir_is_absent_not_a_crash(self, probe_env, monkeypatch):
+        def no_tempdir():
+            raise OSError("no usable temp directory")
+
+        monkeypatch.delenv("TMPDIR", raising=False)
+        monkeypatch.setattr(rna.tempfile, "gettempdir", no_tempdir)
+        result = rna.probe_runner()
+        assert result.tmpdir_executable is False
+
+    def test_a_missing_tmpdir_is_absent(self, probe_env, monkeypatch, tmp_path):
+        monkeypatch.setenv("TMPDIR", str(tmp_path / "no-such-dir"))
+        assert rna.probe_runner().tmpdir_executable is False
+
     def test_a_planted_file_or_symlink_at_the_script_path_is_absent_and_untouched(
         self, probe_env, tmp_path
     ):
@@ -312,16 +395,104 @@ class TestProbe:
         probe_env.state["returncode"] = {script: 1}
         assert rna.probe_runner().tmpdir_executable is False
 
-    def test_a_missing_tmpdir_is_absent(self, probe_env, monkeypatch, tmp_path):
-        monkeypatch.setenv("TMPDIR", str(tmp_path / "no-such-dir"))
-        assert rna.probe_runner().tmpdir_executable is False
+
+class TestFreeMemoryBytes:
+    """The REAL _free_memory_bytes against fake /proc and cgroup files: the
+    host's free memory is NOT the lease's memory; the cgroup limit headroom
+    (v2 memory.max - memory.current, else v1) bounds it."""
+
+    def _fake_paths(self, monkeypatch, tmp_path, **contents):
+        for const in (
+            rna.MEMINFO_PATH,
+            rna.CGROUP_V2_MEMORY_MAX,
+            rna.CGROUP_V2_MEMORY_CURRENT,
+            rna.CGROUP_V1_MEMORY_LIMIT,
+            rna.CGROUP_V1_MEMORY_USAGE,
+        ):
+            path = tmp_path / const
+            if const in contents:
+                path.write_text(contents[const])
+            monkeypatch.setattr(rna, const, str(path))
+
+    def test_reads_meminfo_when_no_cgroup_limit_is_visible(self, monkeypatch, tmp_path):
+        self._fake_paths(
+            monkeypatch,
+            tmp_path,
+            MEMINFO_PATH="MemTotal: 1000000 kB\nMemAvailable: 12345 kB\n",
+        )
+        assert rna._free_memory_bytes() == 12345 * 1024
+
+    def test_a_cgroup_v2_limit_bounds_the_host_free_memory(self, monkeypatch, tmp_path):
+        # The host shows 97 GiB free; the lease cgroup allows 16 GiB and
+        # already uses 14 GiB: the probe may report at most 2 GiB.
+        self._fake_paths(
+            monkeypatch,
+            tmp_path,
+            MEMINFO_PATH="MemAvailable: 100000000 kB\n",
+            CGROUP_V2_MEMORY_MAX="17179869184\n",  # 16 GiB
+            CGROUP_V2_MEMORY_CURRENT="15155555328\n",  # 14 GiB used
+        )
+        assert rna._free_memory_bytes() == 17179869184 - 15155555328
+
+    def test_a_cgroup_max_means_no_limit(self, monkeypatch, tmp_path):
+        self._fake_paths(
+            monkeypatch,
+            tmp_path,
+            MEMINFO_PATH="MemAvailable: 12345 kB\n",
+            CGROUP_V2_MEMORY_MAX="max\n",
+            CGROUP_V2_MEMORY_CURRENT="1 kB\n",
+        )
+        assert rna._free_memory_bytes() == 12345 * 1024
+
+    def test_a_cgroup_v1_limit_bounds_the_host_free_memory(self, monkeypatch, tmp_path):
+        self._fake_paths(
+            monkeypatch,
+            tmp_path,
+            MEMINFO_PATH="MemAvailable: 100000000 kB\n",
+            CGROUP_V1_MEMORY_LIMIT="8589934592\n",  # 8 GiB
+            CGROUP_V1_MEMORY_USAGE="4294967296\n",  # 4 GiB used
+        )
+        assert rna._free_memory_bytes() == 8589934592 - 4294967296
+
+    def test_a_visible_but_unparseable_cgroup_limit_reads_as_zero(self, monkeypatch, tmp_path):
+        # A cgroup file that exists but cannot be parsed is 0, not unlimited.
+        self._fake_paths(
+            monkeypatch,
+            tmp_path,
+            MEMINFO_PATH="MemAvailable: 12345 kB\n",
+            CGROUP_V2_MEMORY_MAX="garbage\n",
+            CGROUP_V2_MEMORY_CURRENT="1 kB\n",
+        )
+        assert rna._free_memory_bytes() == 0
+
+    def test_a_limit_below_current_reads_as_zero(self, monkeypatch, tmp_path):
+        self._fake_paths(
+            monkeypatch,
+            tmp_path,
+            MEMINFO_PATH="MemAvailable: 12345 kB\n",
+            CGROUP_V2_MEMORY_MAX="1 kB\n",
+            CGROUP_V2_MEMORY_CURRENT="2 kB\n",
+        )
+        assert rna._free_memory_bytes() == 0
+
+    def test_a_malformed_meminfo_line_reads_as_zero(self, monkeypatch, tmp_path):
+        # 'MemAvailable:' with no number is a malformed line: 0, never a crash.
+        self._fake_paths(monkeypatch, tmp_path, MEMINFO_PATH="MemTotal: 1 kB\nMemAvailable:\n")
+        assert rna._free_memory_bytes() == 0
+
+    def test_a_meminfo_without_mem_available_reads_as_zero(self, monkeypatch, tmp_path):
+        self._fake_paths(monkeypatch, tmp_path, MEMINFO_PATH="MemTotal: 1 kB\n")
+        assert rna._free_memory_bytes() == 0
 
 
 class TestProbeCli:
     def test_require_names_every_missing_need(self, probe_env, capsys):
         probe_env.state["returncode"] = {"-m": 0, "-U": 1}
-        probe_env.state["access"] = False
-        probe_env.state["exists"] = False
+        probe_env.state["device_open_error"] = {
+            rna.KVM_DEVICE: PermissionError("device cgroup denies open"),
+            rna.FUSE_DEVICE: PermissionError("device cgroup denies open"),
+        }
+        probe_env.state["socket_connect_error"] = ConnectionRefusedError("no docker daemon")
         code = rna.main(["probe", "--require", "kvm,mount-namespace,fuse"])
         assert code == rna.REFUSAL_EXIT
         err = capsys.readouterr().err
@@ -368,17 +539,58 @@ class TestProbeCli:
 
     def test_require_disk_refuses_when_the_workspace_free_space_is_below(self, probe_env, capsys):
         probe_env.state["disk"] = 1024**3  # 1G free is below 20G
-        code = rna.main(["probe", "--require", "disk:20G"])
+        code = rna.main(["probe", "--require", "disk:20G", "--lease-storage", "500G"])
         assert code == rna.REFUSAL_EXIT
         assert "missing: disk:20G" in capsys.readouterr().err
 
     def test_require_disk_admits_when_the_workspace_free_space_is_above(self, probe_env, capsys):
         probe_env.state["disk"] = 21 * 1024**3
-        code = rna.main(["probe", "--require", "disk:20G"])
+        code = rna.main(["probe", "--require", "disk:20G", "--lease-storage", "500G"])
         assert code == 0
         out = capsys.readouterr().out
         assert "have disk:20G" in out
         assert "free disk on workspace:" in out
+
+
+class TestLeaseStorage:
+    """The disk probe is the SMALLER of the workspace free space and the
+    lease's storage size: the filesystem behind the workspace may be the
+    node's, not the lease's. No size given (or unreadable) = disk missing."""
+
+    def test_disk_is_bounded_by_the_lease_storage(self, probe_env, capsys, monkeypatch):
+        monkeypatch.delenv(rna.LEASE_STORAGE_ENV, raising=False)
+        probe_env.state["disk"] = 500 * 1024**3  # the node shows 500 GB free
+        code = rna.main(["probe", "--require", "disk:200G", "--lease-storage", "30G"])
+        assert code == rna.REFUSAL_EXIT
+        assert "missing: disk:200G" in capsys.readouterr().err
+
+    def test_disk_admits_when_workspace_and_lease_are_above(self, probe_env, capsys, monkeypatch):
+        monkeypatch.delenv(rna.LEASE_STORAGE_ENV, raising=False)
+        probe_env.state["disk"] = 500 * 1024**3
+        code = rna.main(["probe", "--require", "disk:200G", "--lease-storage", "300G"])
+        assert code == 0
+        assert "have disk:200G" in capsys.readouterr().out
+
+    def test_the_lease_storage_env_var_is_read(self, probe_env, capsys, monkeypatch):
+        monkeypatch.setenv(rna.LEASE_STORAGE_ENV, "30G")
+        probe_env.state["disk"] = 500 * 1024**3
+        code = rna.main(["probe", "--require", "disk:200G"])
+        assert code == rna.REFUSAL_EXIT
+        assert "missing: disk:200G" in capsys.readouterr().err
+
+    def test_disk_is_missing_without_a_lease_storage(self, probe_env, capsys, monkeypatch):
+        monkeypatch.delenv(rna.LEASE_STORAGE_ENV, raising=False)
+        probe_env.state["disk"] = 500 * 1024**3
+        code = rna.main(["probe", "--require", "disk:1M"])
+        assert code == rna.REFUSAL_EXIT
+        assert "missing: disk:1M" in capsys.readouterr().err
+
+    def test_a_malformed_lease_storage_reads_as_missing(self, probe_env, capsys, monkeypatch):
+        monkeypatch.setenv(rna.LEASE_STORAGE_ENV, "lots")
+        probe_env.state["disk"] = 500 * 1024**3
+        code = rna.main(["probe", "--require", "disk:1M"])
+        assert code == rna.REFUSAL_EXIT
+        assert "missing: disk:1M" in capsys.readouterr().err
 
     def test_require_exec_tmp_when_the_runner_can_run_a_script(self, probe_env, capsys):
         code = rna.main(["probe", "--require", "exec-tmp"])
@@ -420,6 +632,16 @@ class TestWorkspaceDisk:
     def test_a_workspace_that_cannot_be_measured_reads_as_zero(self, monkeypatch, tmp_path):
         # Fail closed: an unmeasurable workspace is 0 free bytes, never more.
         monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path / "no-such-dir"))
+        assert rna._workspace_free_bytes() == 0
+
+    def test_a_deleted_cwd_reads_as_zero_not_a_crash(self, monkeypatch):
+        # The working directory is gone: getcwd raises; the probe reads 0.
+        monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+
+        def no_cwd():
+            raise OSError("the working directory was deleted")
+
+        monkeypatch.setattr(rna.os, "getcwd", no_cwd)
         assert rna._workspace_free_bytes() == 0
 
 
@@ -508,6 +730,45 @@ class TestToolUses:
         ],
     )
     def test_only_a_first_word_tool_counts(self, text, tools):
+        assert rna.tool_uses(text) == tools
+
+    @pytest.mark.parametrize(
+        ("text", "tools"),
+        [
+            # a single '&' (not 2>&1, >&, &>) and '|&' start a new command
+            ("./server & docker build .", ("docker",)),
+            ("sleep 1 & unshare -m true", ("unshare",)),
+            ("echo hi |& docker build .", ("docker",)),
+            (">file & docker build .", ("docker",)),
+            # a quoted VAR=value may hold spaces; the command follows
+            ('BUILD_ARGS="a b" docker build .', ("docker",)),
+            ("BUILD_ARGS='a b' podman build .", ("podman",)),
+            # shell metachars and control words before the first word
+            ("( docker build .", ("docker",)),
+            ("{ docker build .", ("docker",)),
+            ("! docker build .", ("docker",)),
+            ("then docker build .", ("docker",)),
+            ("while true; do docker build .; done", ("docker",)),
+            # launcher option words (and, for env, VAR=value words) are skipped
+            ("sudo -E docker build .", ("docker",)),
+            ("env -i docker build .", ("docker",)),
+            ("env FOO=1 docker build .", ("docker",)),
+            ("env -i FOO=1 podman build .", ("podman",)),
+            ("time -p podman build .", ("podman",)),
+            ("nohup docker build .", ("docker",)),
+            ("exec docker run x", ("docker",)),
+            ("command docker run x", ("docker",)),
+            # the first word counts by its basename, leading backslash removed
+            ("/usr/bin/docker build .", ("docker",)),
+            ("/opt/podman/bin/podman build .", ("podman",)),
+            ("\\docker build .", ("docker",)),
+            # redirect forms containing '&' are not separators
+            ("ls >&all docker build .", ()),
+            ("echo x &> log && docker build .", ("docker",)),
+            ("2>&1 docker build .", ()),
+        ],
+    )
+    def test_command_starting_forms_count_their_tool(self, text, tools):
         assert rna.tool_uses(text) == tools
 
 
@@ -722,14 +983,91 @@ class TestNotChecked:
         assert not scan.checked
         assert "merge key" in scan.not_checked_reason
 
+    def test_an_explicit_merge_tag_is_refused_before_any_expansion(self):
+        # '!!merge' (and '? <<') carry no '<<' the text could spell out for a
+        # regex; the loader itself must refuse the merge key node.
+        scan = rna.scan_workflow("a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n")
+        assert not scan.checked
+        assert "merge key" in scan.not_checked_reason
+
+    def test_an_explicit_key_merge_key_is_refused(self):
+        scan = rna.scan_workflow("a: &x {b: 1}\nm:\n  ? <<\n  : [*x, *x]\n")
+        assert not scan.checked
+        assert "merge key" in scan.not_checked_reason
+
+    def test_alias_fan_out_is_bounded_and_not_checked(self):
+        # One aliased steps list, referenced by a thousand jobs: the
+        # (job, step, run-line) visits fan out past the cap and the scan
+        # stops as NOT CHECKED instead of spinning.
+        steps = "run_steps: &st\n" + "  - run: pytest -q\n" * 101
+        jobs = "jobs:\n" + "".join(f"  j{n:04d}:\n    steps: *st\n" for n in range(1000))
+        scan = rna.scan_workflow(steps + jobs)
+        assert not scan.checked
+        assert "too large" in scan.not_checked_reason
+
+    def test_a_non_string_job_id_is_kept_and_other_findings_survive(self):
+        # 4000 hex digits parse as a giant int; the id prints as str() cut to
+        # 80 chars (never repr, which would raise), and other jobs' findings
+        # are never dropped.
+        scan = rna.scan_workflow(
+            "jobs:\n"
+            f"  0x{'f' * 4000}:\n"
+            "    steps:\n"
+            "      - run: pytest -q\n"
+            "  work:\n"
+            "    steps:\n"
+            "      - run: docker build .\n"
+        )
+        assert scan.checked
+        assert [finding.job for finding in scan.findings] == ["work"]
+
+    def test_a_boolean_job_id_is_kept_and_other_findings_survive(self):
+        # 'no:' parses as the boolean False: the id is kept as 'False'.
+        scan = rna.scan_workflow(
+            "jobs:\n"
+            "  no:\n"
+            "    steps:\n"
+            "      - run: pytest -q\n"
+            "  work:\n"
+            "    steps:\n"
+            "      - run: docker build .\n"
+        )
+        assert scan.checked
+        assert [finding.job for finding in scan.findings] == ["work"]
+
+    def test_a_job_value_that_is_not_a_mapping_is_not_checked(self):
+        text = "jobs:\n  a: 42\n  work:\n    steps:\n      - run: docker build .\n"
+        scan = rna.scan_workflow(text)
+        assert not scan.checked
+        assert "not a mapping" in scan.not_checked_reason
+
+    def test_steps_that_are_not_a_list_is_not_checked(self):
+        scan = rna.scan_workflow("jobs:\n  work:\n    steps: docker build .\n")
+        assert not scan.checked
+        assert "steps" in scan.not_checked_reason
+
     def test_oversized_text_is_not_checked(self):
         scan = rna.scan_workflow("a: 1\n" + "# padding line\n" * 300_000)
         assert not scan.checked
         assert "too large" in scan.not_checked_reason
 
-    def test_deep_nesting_is_not_checked(self):
-        scan = rna.scan_workflow("x: " + "[" * 3000)
+    def test_deep_nesting_is_not_checked_for_the_named_reason(self):
+        # Balanced brackets just over the cap: the depth cap is the reason,
+        # never a parse error.
+        scan = rna.scan_workflow("x: " + "[" * (rna.MAX_YAML_NESTING_DEPTH + 50) + "]" * 150)
         assert not scan.checked
+        assert "nested too deeply" in scan.not_checked_reason
+
+    def test_a_negative_bracket_depth_still_counts_the_later_peak(self):
+        # Unmatched closers first: the depth never goes below 0, so the later
+        # 2000 openers still breach the cap (peak 0 would bypass it).
+        scan = rna.scan_workflow("# " + "]" * 2000 + "\nx: " + "[" * 2000)
+        assert not scan.checked
+        assert "nested too deeply" in scan.not_checked_reason
+
+    def test_max_bracket_depth_never_goes_below_zero(self):
+        assert rna._max_bracket_depth("]]}" * 3 + "]]}") == 0
+        assert rna._max_bracket_depth("]][][][") == 2
 
     def test_python_tags_are_not_checked_and_execute_nothing(self, tmp_path):
         # Pins yaml.safe_load: under an unsafe loader this tag would create
@@ -777,6 +1115,7 @@ class TestWorkflowPath:
 class TestCli:
     def test_workflow_mode_refuses_with_the_reason(self, tmp_path, capsys, monkeypatch):
         monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV, raising=False)
+        monkeypatch.delenv(rna.DECLARES_NEEDS_ENV, raising=False)
         fixture = tmp_path / "ci.yml"
         fixture.write_text(_wf("docker build ."), encoding="utf-8")
         out = tmp_path / "gh_output"
@@ -791,7 +1130,9 @@ class TestCli:
         assert "declare it (RUNNER_POOL_DECLARES_NEEDS) or run it on ubuntu-latest" in err
         assert out.read_text() == "failure_reason=JOB_REQUIRES_NAMESPACES\n"
 
-    def test_workflow_mode_a_declared_need_admits(self, tmp_path, capsys, monkeypatch):
+    def test_workflow_mode_an_impossible_declaration_refuses(self, tmp_path, capsys, monkeypatch):
+        # Declaring a need the pool cannot give must never be the way past
+        # the rule: check_declared runs on RUNNER_POOL_DECLARES_NEEDS first.
         monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV, raising=False)
         fixture = tmp_path / "ci.yml"
         fixture.write_text(_wf("docker build ."), encoding="utf-8")
@@ -799,18 +1140,66 @@ class TestCli:
         code = rna.main(
             ["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]
         )
+        assert code == rna.REFUSAL_EXIT
+        err = capsys.readouterr().err
+        assert "can't give 'container-build'" in err
+
+    def test_workflow_mode_an_unknown_declared_need_refuses(self, monkeypatch, capsys):
+        monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV, raising=False)
+        monkeypatch.setenv(rna.DECLARES_NEEDS_ENV, "widgets")
+        code = rna.main(["--workflow-path", ".github/workflows/ci.yml"])
+        assert code == rna.REFUSAL_EXIT
+        assert "unknown need 'widgets'" in capsys.readouterr().err
+
+    def test_a_well_formed_declaration_still_scans(self, tmp_path, capsys, monkeypatch):
+        # Only what the pool can give admits; the scan then runs on it.
+        monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV, raising=False)
+        fixture = tmp_path / "ci.yml"
+        fixture.write_text(_wf("pytest -q"), encoding="utf-8")
+        monkeypatch.setenv(rna.DECLARES_NEEDS_ENV, "memory:8G")
+        code = rna.main(
+            ["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]
+        )
         assert code == 0
-        lowered = capsys.readouterr().out.lower()
-        for word in ("admitted", "passed", "safe"):
-            assert word not in lowered
+
+    def test_the_text_file_is_read_only_up_to_the_cap(self, tmp_path, monkeypatch, capsys):
+        # A huge --workflow-text-file must not be read fully into memory:
+        # at most MAX_WORKFLOW_TEXT_CHARS + 1 characters.
+        fixture = tmp_path / "big.yml"
+        fixture.write_bytes(b"a\n" * (rna.MAX_WORKFLOW_TEXT_CHARS + 10))
+        sizes = []
+        real_open = open
+
+        def spy_open(path, *a, **k):
+            fh = real_open(path, *a, **k)
+            if path == str(fixture):
+                original_read = fh.read
+
+                def spy_read(size=None):
+                    data = original_read(size)
+                    sizes.append(len(data))
+                    return data
+
+                fh.read = spy_read
+            return fh
+
+        monkeypatch.setattr("builtins.open", spy_open)
+        code = rna.main(
+            ["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]
+        )
+        assert code == 0
+        assert "NOT CHECKED" in capsys.readouterr().out
+        assert sizes == [rna.MAX_WORKFLOW_TEXT_CHARS + 1]
 
     def test_workflow_mode_text_from_env(self, monkeypatch):
         monkeypatch.delenv(rna.WORKFLOW_PATH_ENV, raising=False)
+        monkeypatch.delenv(rna.DECLARES_NEEDS_ENV, raising=False)
         monkeypatch.setenv(rna.WORKFLOW_TEXT_ENV, _wf("docker build ."))
         assert rna.main(["--workflow-path", ".github/workflows/ci.yaml"]) == rna.REFUSAL_EXIT
 
     def test_workflow_mode_not_checked_lines(self, capsys, monkeypatch):
         monkeypatch.delenv(rna.WORKFLOW_PATH_ENV, raising=False)
+        monkeypatch.delenv(rna.DECLARES_NEEDS_ENV, raising=False)
         monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV, raising=False)
         assert rna.main([]) == 0
         assert rna.main(["--workflow-path", ".github/workflows/../../etc/passwd"]) == 0
