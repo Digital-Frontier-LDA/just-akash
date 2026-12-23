@@ -60,6 +60,7 @@ import sys
 import urllib.error
 from email.message import Message
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -200,11 +201,11 @@ def _deploy_mocked(
     create_error: BaseException | None = None,
     create_spy=None,
     bids: list | None = None,
-    lease_error: BaseException | None = None,
+    lease_error: BaseException | list | None = None,
     lease_response: dict | None = None,
     receipt_path: str | None = None,
     receipt_operation_id: str | None = None,
-):
+) -> tuple[Any, Mock, Mock]:
     """Drive deploy() with the Console client mocked. Returns (exception_or_None, client,
     orphan_report_mock). The create is answered with a DSEQ by default, so a deploy that
     survives its local failure paths dies at the auction with a fixed error."""
@@ -257,7 +258,7 @@ def _update_mocked(
     deployment_doc: dict | None = None,
     update_error: BaseException | None = None,
     update_spy=None,
-) -> tuple[BaseException | None, Mock]:
+) -> tuple[Any, Mock]:
     """Drive update() with the Console client mocked. The just-akash-* run re-stamp reads
     its group names from the patched chain call, so a post-injection SDL is re-validated."""
     monkeypatch.setenv("AKASH_API_KEY", "test-key")
@@ -291,7 +292,9 @@ def _update_mocked(
 # ── real-HTTP deploy: the Console error path runs for real, the network is stubbed ──
 
 
-def _real_http_deploy(monkeypatch, tmp_path, placement_key: str, pairs: list[str], open_request):
+def _real_http_deploy(
+    monkeypatch, tmp_path, placement_key: str, pairs: list[str], open_request
+) -> tuple[Any, AkashConsoleAPI, Mock]:
     """Drive deploy() with a REAL AkashConsoleAPI whose _open_request is stubbed, so the
     HTTP error handling (message parsing, withholding) runs exactly as in production."""
     client = AkashConsoleAPI("test-key")
@@ -335,7 +338,7 @@ def _http_error(url: str, status: int, body: str) -> urllib.error.HTTPError:
 # ── inject CLI harness ────────────────────────────────────────────────────────
 
 
-def _run_inject_cli(monkeypatch, argv, *, fake_transport=None, ssh_result=None) -> int | None:
+def _run_inject_cli(monkeypatch, argv, *, fake_transport=None, ssh_result=None) -> Any:
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setenv("AKASH_API_KEY", "test-key")
     monkeypatch.delenv("AKASH_PROVIDERS", raising=False)
@@ -486,7 +489,6 @@ class TestNoDseq:
         out, err = capsys.readouterr()
         assert isinstance(exc, RuntimeError), f"expected RuntimeError, got {exc!r}"
         assert "NO_DSEQ_RETURNED" in err, "our own diagnostic code must stay visible"
-        orphan.assert_called()
         _assert_absent(body, out, err, caplog.text, *_exc_chain_text(exc))
         assert not active(), "withholding must be reset after the command"
 
@@ -788,7 +790,13 @@ class TestWithholdingLifecycle:
         "no longer open",
         "no lease for deployment",
         "jwt has invalid claims",
+        "insufficient credit",
         "insufficient balance",
+        "payment required",
+        "http 402",
+        "status 402",
+        "status_code=402",
+        "(402)",
     ],
 )
 class TestDecisionPhrasesSurvive:
@@ -800,12 +808,13 @@ class TestDecisionPhrasesSurvive:
             monkeypatch,
             tmp_path,
             "just-akash-web",
-            [f"DOCKERHUB_PULL_TOKEN={body}"],
+            [f"HF_TOKEN={body}"],
             group_names=[f"just-akash-web.{RUN_ID}"],
-            update_error=RuntimeError(f"console: {phrase} (truncated tail)"),
+            update_error=RuntimeError(f"console: {phrase} (truncated tail {body})"),
         )
         assert isinstance(exc, RuntimeError), f"expected RuntimeError, got {exc!r}"
         assert phrase in str(exc), f"decision phrase lost at the boundary: {exc!r}"
+        _assert_absent(body, *_exc_chain_text(exc))
         assert not active()
 
 

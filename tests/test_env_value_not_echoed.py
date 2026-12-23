@@ -25,7 +25,7 @@ from unittest.mock import patch
 
 import pytest
 
-from just_akash.deploy import _prepare_sdl_content, deploy, update
+from just_akash.deploy import _prepare_sdl_content, update
 
 # A minimal SDL that passes validate_sdl and _stamp_run (no placement of ours), so
 # the deploy()/update() paths reach the --env validation without a network round-trip.
