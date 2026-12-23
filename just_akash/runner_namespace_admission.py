@@ -518,10 +518,12 @@ def _main_probe(require: str | None) -> int:
     print(f"tmpdir executable: {'yes' if result.tmpdir_executable else 'no'}")
     missing: list[str] = []
     for name, amount, part in required:
-        if name == "memory":
-            present = result.free_memory_bytes >= (parse_amount(amount) or 0)
-        elif name == "disk":
-            present = result.workspace_free_bytes >= (parse_amount(amount) or 0)
+        if name in ("memory", "disk"):
+            # An amount that can't be read never reads as "asks for 0":
+            # could not test -> missing.
+            wanted = parse_amount(amount) if amount is not None else None
+            have = result.free_memory_bytes if name == "memory" else result.workspace_free_bytes
+            present = wanted is not None and have >= wanted
         else:
             present = result.has(name)
         if present:
