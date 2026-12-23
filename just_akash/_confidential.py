@@ -15,7 +15,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn
 
 import yaml
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
@@ -287,24 +287,67 @@ class WithheldError(RuntimeError):
 # str() of these classes reads only args (and, for OSError, the slots cleared below).
 # Any other class builds its text from its own fields, so new args would not clean it.
 _ARGS_ONLY_STR = (BaseException.__str__, OSError.__str__, KeyError.__str__)
+# Text a field may keep: our own fixed codes, which callers decide on.
+_FIELD_CODES = frozenset(
+    {
+        "origin_response_timeout",
+        "OWNER_LOOKUP_UNREACHABLE",
+        "NO_CREDENTIAL_MATCHES_OWNER",
+        "OWNER_LOOKUP_UNREADABLE",
+    }
+)
+
+
+def _clear_fields(error: Exception) -> bool:
+    """Empty every field of ``error`` that may hold text; True if there was one.
+
+    Numbers, booleans and _FIELD_CODES stay: callers read the HTTP status, the retry
+    metadata and the lookup verdict.
+    """
+    fields = vars(error)
+    found = False
+    for name, value in list(fields.items()):
+        if value is None or isinstance(value, (bool, int, float)):
+            continue
+        if isinstance(value, str) and (not value or value in _FIELD_CODES):
+            continue
+        fields[name] = type(value)() if type(value) in (str, bytes, list, dict) else None
+        found = True
+    if isinstance(error, (AttributeError, NameError, StopIteration)):
+        # These built-in fields are not in __dict__; `obj` is the object that was read.
+        for name in ("name", "obj", "value"):
+            if getattr(error, name, None) is not None:
+                setattr(error, name, None)
+    return found
 
 
 def sanitize_exception(error: Exception) -> Exception:
     """Return an exception that is safe to print, log or raise in place of ``error``.
 
-    Usually the same object, with its echo-bearing fields removed. UnicodeError keeps its
-    whole input, and some classes (YAML, websocket close, subprocess) build their text
-    from other fields: those are replaced by their built-in base class with fixed text,
-    or by WithheldError when they have none the callers know. The original's args and
-    chain are cleaned too.
+    Our own and the built-in classes stay the same object, with every field that may hold
+    text emptied. UnicodeError keeps its whole input, and some classes (YAML, websocket
+    close, subprocess) build their text from other fields: those are replaced by their
+    built-in base class with fixed text, or by WithheldError when they have none the
+    callers know. So is any library class that kept text in a field (a malformed status
+    line, a JSON error's document). The original's args and chain are cleaned too.
     To raise the result, use raise_sanitized.
     """
     text = withheld_error(error)
     error.args = (text,)
     error.__cause__ = None
     error.__context__ = None
-    if isinstance(error, UnicodeError) or type(error).__str__ not in _ARGS_ONLY_STR:
-        for base in (UnicodeError, yaml.YAMLError, OSError, ValueError, RuntimeError):
+    replace = isinstance(error, UnicodeError) or type(error).__str__ not in _ARGS_ONLY_STR
+    if not replace and _clear_fields(error):
+        replace = type(error).__module__.partition(".")[0] not in ("builtins", "just_akash")
+    if replace:
+        for base in (
+            UnicodeError,
+            yaml.YAMLError,
+            ConnectionError,
+            OSError,
+            ValueError,
+            RuntimeError,
+        ):
             if isinstance(error, base):
                 return base(text)
         return WithheldError(text)
@@ -314,28 +357,23 @@ def sanitize_exception(error: Exception) -> Exception:
         error.strerror = "details withheld" if error.errno is not None else None
         error.filename = None
         error.filename2 = None
-    # These optional fields belong to concrete exception subclasses. Keep this
-    # helper independent of api.py (which imports it), and guard every access.
-    mutable = cast(Any, error)
-    if hasattr(error, "body"):
-        mutable.body = ""
-    if hasattr(error, "error_name") and mutable.error_name != "origin_response_timeout":
-        mutable.error_name = ""
-    if hasattr(error, "__notes__"):
-        mutable.__notes__ = []
     return error
+
+
+def raise_unchained(error: Exception) -> NoReturn:
+    """Raise ``error`` with no chain, also while another exception is being handled."""
+    try:
+        raise error from None
+    except Exception:
+        # `from None` only hides the context: the error would still hold the exception
+        # being handled there. A bare raise does not set it again.
+        error.__context__ = None
+        raise
 
 
 def raise_sanitized(error: Exception) -> NoReturn:
     """Raise the sanitized form of the exception being handled, with no chain."""
-    clean = sanitize_exception(error)
-    try:
-        raise clean from None
-    except Exception:
-        # `from None` only hides the context: a replacement would still hold the
-        # original there. A bare raise does not set it again.
-        clean.__context__ = None
-        raise
+    raise_unchained(sanitize_exception(error))
 
 
 @contextmanager
