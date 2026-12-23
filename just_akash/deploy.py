@@ -44,7 +44,6 @@ from ._confidential import (
 )
 from ._diagnostics import Code, enabled
 from ._diagnostics import emit as _raw_emit
-from ._redact import env_redacted
 from .address import is_canonical_akash_address
 from .api import (
     AkashAPIError,
@@ -1346,7 +1345,6 @@ def _bind_charter(flynn, charter_id: str, charter: Charter, wallet_label: str, d
     return True
 
 
-@env_redacted
 @sdl_operation
 def deploy(
     sdl_path: str,
@@ -1761,6 +1759,9 @@ def deploy(
             if isinstance(deployment_response, dict) and not active()
             else None,
         )
+        # The create was sent and its outcome is unknown: name suspected orphans
+        # the same way a create failure does, before refusing the run.
+        _report_suspected_orphans(client, _create_started, _RUN_ID)
         raise RuntimeError(
             "No DSEQ returned from API (details withheld)"
             if active()
@@ -3063,7 +3064,6 @@ def _restamp_run_for_update(client, dseq: str, sdl_content: str) -> str:
     return sdl_content
 
 
-@env_redacted
 @sdl_operation
 def update(
     dseq: str,

@@ -137,6 +137,24 @@ def protect_content(content: str) -> None:
         _ACTIVE.set(True)
 
 
+def protect_env_input() -> Any:
+    """Turn withholding on because the command's --env / --env-file input supplies
+    at least one value.
+
+    Unlike protect_content, this does not look at the content: the caller declares
+    that its input carries a value, so from here on every error and log line that
+    could carry it is private. Returns the ContextVar token; hand it to
+    release_env_input when the command ends, so a library caller's next public
+    command is not left withheld.
+    """
+    return _ACTIVE.set(True)
+
+
+def release_env_input(token: Any) -> None:
+    """Undo one protect_env_input when the command that installed it ends."""
+    _ACTIVE.reset(token)
+
+
 def request_is_confidential(data: Any) -> bool:
     if active():
         return True
@@ -165,17 +183,90 @@ CREATE_ALREADY_EXISTS_UNRESOLVED = (
 )
 _FIXED_REFUSALS = frozenset({RECEIPT_CREATE_ALREADY_EXISTS, CREATE_ALREADY_EXISTS_UNRESOLVED})
 
+# Our own fixed local refusals: they carry no upstream text at all, so they cross
+# the boundary unchanged. Exact strings first; the parameterized ones (a position,
+# a line/column, a path) by shape. Anything that is not one of these is treated as
+# upstream prose and reduced to its fixed classification.
+_FIXED_LOCAL_MESSAGES = frozenset(
+    {
+        "receipt SDL is not valid YAML",
+        "receipt SDL must be a YAML mapping",
+        "receipt placement group names must be scalar strings",
+        "receipt requires at least one placement group in the submitted SDL",
+        "receipt group population contains duplicate placement names",
+        "receipt deployment entries must map service names to placements",
+        "receipt deployment placement names must be scalar strings",
+        "receipt requires profiles.placement and deployment references to contain the "
+        "same complete group population in the same gseq order",
+        "receipt owner must be a canonical akash1 address",
+        "receipt operation ID has an invalid or empty shape",
+        "receipt credential binding has an invalid shape",
+        "receipt path must be absolute",
+        "receipt parent must be a real directory, not a symlink",
+        "receipt parent must be owned by the current user",
+        "receipt parent must have exact private mode 0700",
+        "create returned a non-canonical DSEQ; submitting receipt retained",
+        "create returned a DSEQ outside uint64; submitting receipt retained",
+    }
+)
+_FIXED_LOCAL_PATTERNS = (
+    re.compile(r"SDL is not valid YAML: line \d+, column \d+"),
+    re.compile(r"SDL is not valid YAML \(unknown location\)"),
+    re.compile(r"Invalid --env #\d+: expected KEY=VALUE"),
+    re.compile(r"receipt SDL must contain exactly one mapping at .+"),
+    re.compile(r"receipt parent does not exist: .+"),
+    re.compile(r"receipt path already exists; refusing to overwrite: .+"),
+)
+_API_ERROR_PREFIX = re.compile(r"API Error \(\d+\): ")
+# Our own fixed operational wrappers. Their tail always carries the output of
+# error_text() (an already-classified refusal) or of display() (structurally
+# verified when active), never raw upstream prose: a tail that survives
+# re-classification unchanged is safe to carry through the boundary.
+_OWN_MESSAGE_PREFIXES = (
+    "Failed to create deployment: ",
+    "Failed to create deployment after retry: ",
+    "Failed to create lease: ",
+)
+_OWN_UPDATE_MESSAGE = re.compile(r"Failed to update deployment \d+: ")
+
+
+def _fixed_local_message(message: str) -> bool:
+    """True for our own fixed text: fixed refusals, fixed shapes, and fixed
+    operational wrappers over an already-classified tail."""
+    if message in _FIXED_LOCAL_MESSAGES:
+        return True
+    if any(pattern.fullmatch(message) for pattern in _FIXED_LOCAL_PATTERNS):
+        return True
+    for prefix in _OWN_MESSAGE_PREFIXES:
+        if message.startswith(prefix):
+            tail = message[len(prefix) :]
+            return withheld_error(tail) == tail
+    match = _OWN_UPDATE_MESSAGE.match(message)
+    if match:
+        tail = message[match.end() :]
+        return withheld_error(tail) == tail
+    return False
+
 
 def withheld_error(error: object) -> str:
     """Only fixed classifications may cross the private error boundary."""
     message = str(error)
     if message in _FIXED_REFUSALS:
         return message  # Fixed local refusal, not upstream prose or replay authority.
+    if _fixed_local_message(message):
+        # Our own fixed local refusals: the position-only --env error, the YAML
+        # line/column refusal, the receipt refusals, and the fixed operational
+        # wrappers over an already-classified tail. They name nothing upstream.
+        return message
     text = message.lower()
     if "non-retryable create outcome ambiguous" in text:
         return "NON-RETRYABLE CREATE OUTCOME AMBIGUOUS: credential-bearing operation failed"
     markers = [marker for marker in _RETRY_MARKERS if marker in text]
     prefix = "Connection error: " if text.startswith("connection error:") else ""
+    api = _API_ERROR_PREFIX.match(message)
+    if api:
+        # The HTTP status stays visible even when the message text does not.
+        prefix = api.group(0)
     detail = "; ".join(markers) if markers else "credential-bearing operation failed"
     return f"{prefix}{detail} (details withheld)"
 
@@ -245,10 +336,11 @@ def sdl_operation(function):
             # Preserve the operation's existing missing/unreadable-file error.
             with suppress(OSError):
                 private |= credential_content(source.read_text())
-        private |= any(
-            isinstance(value, str) and value.partition("=")[0] in _READER_KEYS
-            for value in values.get("env_vars") or []
-        )
+        # An explicit --env / --env-file value is withheld by declaration, not by
+        # content: without looking at it, any supplied value can end up in a parser
+        # error or an upstream echo. protect_content still covers embedded
+        # credentials for SDLs that carry no --env input at all.
+        private |= any(isinstance(value, str) and value for value in values.get("env_vars") or [])
         token = _ACTIVE.set(private)
         try:
             return function(*args, **kwargs)

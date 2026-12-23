@@ -1018,7 +1018,8 @@ def main():
         except SDLValidationError as e:
             # A post-injection SDL that fails validation (e.g. a value that breaks its
             # YAML) is a ValueError, and a raw traceback would print it. Its message is
-            # already redacted at the raise site: report it like a RuntimeError.
+            # fixed text only (line and column, or a fixed refusal): report it like a
+            # RuntimeError.
             print(f"Error: {e}", file=sys.stderr)
             from .deploy import report_outcome_complete
 
@@ -1048,7 +1049,8 @@ def main():
             )
             sys.exit(0)
         except SDLValidationError as e:
-            # Its message is already redacted at the raise site: report it, never a traceback.
+            # Its message is fixed text only (line and column, or a fixed refusal):
+            # report it, never a traceback.
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
         except RuntimeError as e:
@@ -1205,14 +1207,11 @@ def main():
             sys.exit(1)
 
     elif args.command == "inject":
-        from ._redact import install as _install_env_redaction
-        from ._redact import redact as _redact
-        from ._redact import reset as _reset_env_redaction
+        from ._confidential import error_text, protect_env_input, release_env_input
 
-        _redaction = None
+        _withholding = None
         try:
             client, dseq = _resolve_deployment_client(args.dseq)
-            _redaction = _install_env_redaction(args.env_vars)
 
             env_lines: list[str] = []
             for position, pair in enumerate(args.env_vars, start=1):
@@ -1238,16 +1237,15 @@ def main():
                     stripped = line.strip()
                     if stripped and not stripped.startswith("#"):
                         env_lines.append(stripped)
-                # The file's lines are values too: the redactor must know them before
-                # anything downstream can carry them. Reset the first install first: a
-                # reset only reverts to the value before THAT set, so the --env tokens
-                # would otherwise outlive the command.
-                _reset_env_redaction(_redaction)
-                _redaction = _install_env_redaction(env_lines)
 
             if not env_lines:
                 print("Error: No secrets to inject. Use --env KEY=VALUE or --env-file PATH")
                 sys.exit(1)
+
+            # The command now holds a value: from here, error and log text that could
+            # carry the input is private. Reset when the command ends, so a library
+            # caller's next public command stays public.
+            _withholding = protect_env_input()
 
             use_lease_shell = args.transport == "lease-shell"
             if use_lease_shell:
@@ -1285,7 +1283,10 @@ def main():
                 mkdir_cmd = ssh_cmd + [f"mkdir -p $(dirname {quoted_path})"]
                 result = subprocess.run(mkdir_cmd, capture_output=True, text=True)
                 if result.returncode != 0:
-                    print(f"Error creating remote directory: {_redact(result.stderr.strip())}")
+                    print(
+                        f"Error creating remote directory: exit {result.returncode} "
+                        "(remote output withheld)"
+                    )
                     sys.exit(1)
 
                 # Private before any secret byte (just-akash-lll), mirroring the
@@ -1311,13 +1312,9 @@ def main():
                     )
                 result = subprocess.run(ssh_cmd + [shell_cmd], input=data, capture_output=True)
                 if result.returncode != 0:
-                    stderr = result.stderr
-                    stderr = (
-                        stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else stderr
-                    ).strip()
                     print(
                         f"Error writing secrets to {remote_path}: exit {result.returncode} "
-                        f"({_redact(stderr)}) — the private step (chmod 600), "
+                        "(remote output withheld) — the private step (chmod 600), "
                         "the write or the byte-count check failed",
                         file=sys.stderr,
                     )
@@ -1325,10 +1322,11 @@ def main():
 
                 print(f"Injected {len(env_lines)} secret(s) into {dseq}:{remote_path}")
         except RuntimeError as e:
-            print(f"Error: {_redact(str(e))}", file=sys.stderr)
+            print(f"Error: {error_text(e)}", file=sys.stderr)
             sys.exit(1)
         finally:
-            _reset_env_redaction(_redaction)
+            if _withholding is not None:
+                release_env_input(_withholding)
 
     # ── list ───────────────────────────────────────────
     elif args.command == "list":

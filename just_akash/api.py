@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any
 
 from ._confidential import request_is_confidential, sanitize_exception, withheld_error
-from ._redact import redact
 
 logger = logging.getLogger("akash.api")
 
@@ -439,12 +438,21 @@ class AkashConsoleAPI:
             error_json: Any = None
             try:
                 error_json = json.loads(error_body)
-                error_msg = (
-                    error_json.get("message", error_body)
-                    if isinstance(error_json, dict)
-                    else error_body
-                )
             except json.JSONDecodeError:
+                error_json = None
+            if isinstance(error_json, dict):
+                message = error_json.get("message")
+                if isinstance(message, str):
+                    error_msg = message
+                elif message is None:
+                    # A null "message" carries no text: fall back to the body.
+                    error_msg = error_body
+                else:
+                    # A number, list or object "message" is a value, not text:
+                    # stringify it before use, so the failure handling below always
+                    # runs and no branch below sees a raw object.
+                    error_msg = str(message)
+            else:
                 error_msg = error_body
             # Structure recorded alongside the unchanged message. Cloudflare puts
             # these at the top level of its JSON error body; absent fields stay None
@@ -471,10 +479,6 @@ class AkashConsoleAPI:
                 )
                 raw_name = error_json.get("error_name")
                 error_name = raw_name if isinstance(raw_name, str) else ""
-            # The Console can echo the submitted SDL (and its --env values) anywhere in
-            # its error message: redact the known values before they enter the exception.
-            # A no-op outside a command that installed a redactor.
-            error_msg = redact(error_msg)
             if self._protect_runtime_payloads:
                 # The mediator can echo the submitted SDL anywhere in its error.
                 # CI callers must not expose it through logs, str/repr, body, or
