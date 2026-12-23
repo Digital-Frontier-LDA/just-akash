@@ -12,12 +12,13 @@ import logging
 import sys
 from http.client import BadStatusLine
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from just_akash._confidential import active
 from just_akash.api import AkashConsoleAPI
-from just_akash.cli import main
+from just_akash.cli import _resolve_deployment_client, main
 from tests.test_env_withholding import (
     _assert_absent,
     _body,
@@ -30,7 +31,9 @@ from tests.test_env_withholding_boundary import _exc_text
 COMMANDS = ("update", "inject")
 
 
-def _run(monkeypatch, tmp_path, command: str, answer: Any, *extra: str) -> BaseException | None:
+def _run(
+    monkeypatch, tmp_path, command: str, answer: Any, *extra: str, env: bool = True
+) -> BaseException | None:
     """Run `command` through the CLI; `answer(request)` is the Console. Return what it raised."""
     for name in (
         "AKASH_API_KEYS",
@@ -42,7 +45,7 @@ def _run(monkeypatch, tmp_path, command: str, answer: Any, *extra: str) -> BaseE
     monkeypatch.setattr("time.sleep", lambda *_: None)
     monkeypatch.setattr("just_akash.api._load_tags", lambda: {})
     monkeypatch.setattr(AkashConsoleAPI, "_open_request", lambda self, request: answer(request))
-    argv = ["just-akash", command, "--env", "MODE=open", *extra]
+    argv = ["just-akash", command, *(("--env", "MODE=open") if env else ()), *extra]
     if command == "update":
         argv += ["--sdl", _write_sdl(tmp_path, "just-akash-web")]
     monkeypatch.setattr(sys, "argv", argv)
@@ -84,6 +87,47 @@ def test_inconsistent_listing_warning_is_withheld(monkeypatch, tmp_path, capsys,
     assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
     assert "inconsistent" in err, "the warning itself is kept"
     _assert_absent(body, out, err, caplog.text, *_exc_text(exc))
+    assert not active()
+
+
+def _listing(*dseqs: object) -> dict:
+    rows = [{"dseq": d, "deployment": {"state": "active"}, "leases": []} for d in dseqs]
+    pagination = {"total": len(rows), "hasMore": False}
+    return {"data": {"deployments": rows, "pagination": pagination}}
+
+
+@pytest.mark.parametrize("rows", ["only", "first", "last"])
+@pytest.mark.parametrize(
+    ("command", "env"), [("update", False), ("update", True), ("inject", True)]
+)
+def test_a_listed_dseq_that_is_not_one_is_refused(
+    monkeypatch, tmp_path, capsys, caplog, command, env, rows
+):
+    """Without --dseq the DSEQ comes from the Console's listing. One that is not a DSEQ
+    stops the command before it is picked, shown or put in a request, wherever it stands:
+    dropping the row could leave one other deployment to be picked without a question."""
+    caplog.set_level(logging.DEBUG)
+    body = _body()
+    bad = f"remote-{body}"
+    listing = _listing(*{"only": [bad], "first": [bad, "42"], "last": ["42", bad]}[rows])
+    requests: list[str] = []
+    picker = Mock(return_value=bad)
+    monkeypatch.setattr("just_akash.api._interactive_pick", picker)
+    monkeypatch.setattr("just_akash.deploy.chain.deployment_group_names", lambda *a, **k: [])
+
+    def answer(request):
+        requests.append(request.full_url)
+        if len(requests) == 1:
+            return _http_200(listing)
+        raise _http_error(request.full_url, 404, "{}")
+
+    exc = _run(monkeypatch, tmp_path, command, answer, env=env)
+    out, err = capsys.readouterr()
+    assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
+    _assert_absent(body, out, err, caplog.text, *_exc_text(exc))
+    assert "Error: the Console listed a deployment without a valid DSEQ" in err
+    picker.assert_not_called()
+    assert len(requests) == 1, "nothing is asked about it"
     assert not active()
 
 
@@ -137,3 +181,14 @@ def test_lookup_refusals_before_any_answer_are_kept(monkeypatch, tmp_path, capsy
     assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
     assert f"Error: {shown}" in err, err
     assert not active()
+
+
+@pytest.mark.parametrize("listed", ["42", 42])
+def test_a_listed_dseq_is_used(monkeypatch, listed):
+    """Control."""
+    monkeypatch.setattr("just_akash.wallet_pool.configured_api_keys", lambda: ["test-key"])
+    monkeypatch.setattr(
+        AkashConsoleAPI, "_open_request", lambda self, request: _http_200(_listing(listed))
+    )
+    _, dseq = _resolve_deployment_client(None)
+    assert dseq == "42"
