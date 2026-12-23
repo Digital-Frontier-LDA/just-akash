@@ -1091,7 +1091,12 @@ def test_the_quote_placeholder_hides_no_need(cmd):
 
 @pytest.mark.parametrize(
     "cmd",
-    ['docker "$CMD"', 'docker compose "$X"', 'docker compose -f "$F" config', 'docker pull "build"'],
+    [
+        'docker "$CMD"',
+        'docker compose "$X"',
+        'docker compose -f "$F" config',
+        'docker pull "build"',
+    ],
 )
 def test_the_quote_placeholder_refuses_nothing_new(cmd):
     assert rna.admit_job([cmd]).admitted, cmd
