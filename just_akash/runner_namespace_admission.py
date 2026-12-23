@@ -10,9 +10,13 @@ needs memory, disk and exec-tmp are the exception: the job's SDL profile
 decides them, so `check_declared` admits them (memory:8G and disk:20G
 carry a byte amount) and the in-lease probe verifies — free memory, free
 workspace disk, and a real exec test in TMPDIR (an os.access on the
-directory would pass on a noexec mount). A step that calls a script hides
-its needs from any reader: declare them in RUNNER_POOL_DECLARES_NEEDS; the
-in-lease probe is the backstop.
+directory would pass on a noexec mount).
+
+The text rule (c) is a hint and can miss a need: a tool inside a script,
+`sh -c`, `eval`, quoting. The in-lease probe (b) is the proof, and the
+wiring will run it for every job, whatever the scan said. Exits: 0 checked
+and nothing found (or every required need present), 2 bad input, 3 refused,
+4 not checked, which means 'probe required'.
 """
 
 from __future__ import annotations
@@ -740,9 +744,9 @@ def _main_scan(path: str | None, text_file: str | None, text_env: str | None) ->
                 fh.write(f"failure_reason={FAILURE_REASON}\n")
         return REFUSAL_EXIT
     print(
-        f"no undeclared tool use found in the run steps (a file read cannot see inside "
-        f"scripts: declare hidden needs in {DECLARES_NEEDS_ENV}; the in-lease probe is the "
-        "backstop)"
+        "no undeclared tool use found in the run steps (a hint that can miss a need, for "
+        f"example inside a script: declare it in {DECLARES_NEEDS_ENV}; the in-lease probe is "
+        "the proof)"
     )
     return 0
 
@@ -798,7 +802,11 @@ def _main_probe(require: str | None, lease_storage: str | None = None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Refuse pool work that needs what the runner pool cannot give."
+        description="Refuse pool work that needs what the runner pool cannot give. Without a "
+        "command, scan one workflow file's text: a hint that can miss a need (a tool inside a "
+        "script, sh -c, eval, quoting). 'probe', run in the lease for every job, is the proof.",
+        epilog="Exit codes: 0 nothing found, or every required need present; 2 bad input; "
+        "3 refused; 4 not checked = probe required.",
     )
     ap.add_argument("command", nargs="?", choices=["probe"], default=None)
     ap.add_argument("--workflow-path", default=None)
