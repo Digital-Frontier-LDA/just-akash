@@ -400,6 +400,18 @@ def _runs_on_class(runs_on: object, pool_ref: str) -> str:
 _COMMENT_PRECEDERS = " \t\n;&|()"
 
 
+def _quote_placeholder(text: str, quote_at: int) -> str:
+    """What a quoted string leaves in the stripped text.
+
+    Not a word character, so it never glues onto a neighbouring word
+    (`testcontainers'>=4'` keeps its word end); a dummy flag when the quoted
+    text starts with '-', so a quoted option (`"--file=$F"`) still counts as
+    an option before the subcommand. Either way it fills one word's place.
+    """
+    nxt = text[quote_at + 1] if quote_at + 1 < len(text) else ""
+    return "--q" if nxt == "-" else "%"
+
+
 def _strip_quotes_and_comments(text: str) -> tuple[str, bool]:
     """Quoted strings and comments removed; True when a quote is still open."""
     out: list[str] = []
@@ -442,10 +454,10 @@ def _strip_quotes_and_comments(text: str) -> tuple[str, bool]:
                 # must still fill the value's place, or the option would eat the
                 # subcommand. What is inside the quotes stays hidden.
                 in_single = True
-                out.append("_")
+                out.append(_quote_placeholder(text, i))
             elif ch == '"':
                 in_double = True
-                out.append("_")
+                out.append(_quote_placeholder(text, i))
             elif ch == "#" and (i == 0 or text[i - 1] in _COMMENT_PRECEDERS):
                 in_comment = True
             else:
