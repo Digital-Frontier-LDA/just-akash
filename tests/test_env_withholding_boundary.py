@@ -49,7 +49,12 @@ from tests.test_inject_off_url import _transport as _lease_shell
 from tests.test_ssh_inject_private import _make_transport as _ssh_transport
 
 # Fields that exception classes build their text from, or keep a payload in.
-_CARRIER_FIELDS = ("object", "rcvd", "sent", "cmd", "output", "stderr", "body", "filename")
+_CARRIER_FIELDS = (
+    "object", "rcvd", "sent", "cmd", "output", "stderr", "body", "filename",
+    # http.client keeps the remote status line / protocol in these (BadStatusLine,
+    # UnknownProtocol); found by the kesk/j8qm read.
+    "line", "version",
+)
 
 
 def _exc_text(exc: object) -> list[str]:
