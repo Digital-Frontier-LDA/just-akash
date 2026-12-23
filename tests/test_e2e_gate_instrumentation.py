@@ -31,12 +31,17 @@ def _ancestors(node):
 
 
 def _exec_call():
-    """The step-4 `run(...)` that execs the probe command."""
+    """The step-4 `run_labeled(...)` that execs the probe command.
+
+    #391 moved the call from `run` to `run_labeled` so a spent budget is the
+    typed latency outcome; the anchor follows the call, the invariants below
+    (one unbiased sample, no loop) are unchanged.
+    """
     for node in ast.walk(_TREE):
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id == "run"
+            and node.func.id == "run_labeled"
         ):
             seg = ast.get_source_segment(_SRC, node) or ""
             if "hello from lease-shell" in seg and "exec" in seg:
