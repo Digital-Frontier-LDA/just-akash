@@ -254,7 +254,7 @@ def _runs_on_class(runs_on: object, pool_ref: str) -> str:
         return "consumer"
     if any(not isinstance(value, str) for value in values):
         return "untieable"
-    if any("${{" in value for value in values):
+    if any(isinstance(value, str) and "${{" in value for value in values):
         return "untieable"
     return "plain"
 

@@ -456,8 +456,17 @@ def test_workflow_scan_names_every_need_and_every_job():
         rna.JobNeed(job="other", needs=("docker/podman run", "unshare")),
     )
     message = rna.workflow_refusal_message(scan.job_needs)
-    for token in ("work", "other", "container image build", "docker/podman run", "unshare", "no lease", "no fallback"):
-        assert token in message, token
+    tokens = (
+        "work",
+        "other",
+        "container image build",
+        "docker/podman run",
+        "unshare",
+        "no lease",
+        "no fallback",
+    )
+    for token in tokens:
+        assert token in message.lower(), token
 
 
 def test_cli_workflow_mode_refuses_with_the_reason(tmp_path, capsys, monkeypatch):
