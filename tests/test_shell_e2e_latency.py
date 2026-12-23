@@ -141,6 +141,45 @@ def test_run_labeled_makes_exactly_one_call_with_the_budget(monkeypatch):
     assert result.returncode == 0
 
 
+def test_run_labeled_does_not_retry_a_spent_budget(monkeypatch):
+    """⛔ The retry the ruling forbids fires AFTER a failure, so the no-retry pin
+    must count calls on the failing path: one TimeoutExpired, one call, then the
+    typed outcome. A loop that retries on timeout would spend 60s while reporting 30s.
+    """
+    calls: list[list[str]] = []
+
+    def _hangs(argv, **kwargs):
+        calls.append(argv)
+        raise subprocess.TimeoutExpired(cmd="just-akash exec", timeout=30)
+
+    monkeypatch.setattr(shell_e2e, "run", _hangs)
+    with pytest.raises(ProviderLatencyTimeout):
+        run_labeled(
+            shell_e2e._cmd_exec("stat -c %a /tmp/e2e-test.env", _DSEQ),
+            operation="exec: stat -c %a /tmp/e2e-test.env",
+            timeout=30,
+        )
+    assert len(calls) == 1, f"run_labeled retried a spent budget: {len(calls)} calls"
+
+
+def test_run_labeled_does_not_retry_a_real_failure(monkeypatch):
+    """A non-zero exit is a real exec failure: returned untouched, after ONE call."""
+    calls: list[list[str]] = []
+
+    def _fails(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", "boom")
+
+    monkeypatch.setattr(shell_e2e, "run", _fails)
+    result = run_labeled(
+        shell_e2e._cmd_exec("echo hello from lease-shell", _DSEQ),
+        operation="exec: echo hello from lease-shell",
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert len(calls) == 1, f"run_labeled retried a real failure: {len(calls)} calls"
+
+
 def test_every_lease_shell_exec_and_inject_call_translates_its_own_timeout():
     """⛔ THE WIRING, NOT THE SAMPLE. Driving main() to step 4 proves the echo
     exec; the inject, cat and stat calls are only reached when the run is going
