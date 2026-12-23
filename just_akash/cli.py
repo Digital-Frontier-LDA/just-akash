@@ -1093,9 +1093,10 @@ def main():
                 transport.prepare()
                 transport.connect()
             else:
-                from .transport.ssh import warn_ssh_host_unverified
+                from .transport.ssh import require_ssh_terminal, warn_ssh_host_unverified
 
                 ssh, ssh_cmd = _require_ssh(client, dseq, args.key)
+                require_ssh_terminal()
                 warn_ssh_host_unverified()
                 print(f"Connecting to {ssh['host']}:{ssh['port']}...")
                 os.execvp("ssh", ssh_cmd)

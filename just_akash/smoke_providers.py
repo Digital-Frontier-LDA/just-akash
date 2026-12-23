@@ -12,7 +12,7 @@ feature). Features covered:
   inject    write a file over lease-shell
   logs      stream container logs (bounded snapshot)
   events    stream kube events (bounded snapshot)
-  ssh       exec + inject over the SSH transport (provider port-forwarding)
+  ssh       exec over the SSH transport (provider port-forwarding)
   connect   interactive session over SSH
   ingress   the provider routes the exposed HTTP port to the container
   update    in-place manifest update (provider applies a new revision)
@@ -1789,15 +1789,26 @@ def _check_ssh(dseq: str, key: str) -> bool:
 
 
 def _check_connect(dseq: str, key: str) -> bool:
-    """Interactive session over SSH, driven by piped stdin.
+    """Interactive session over SSH, driven through a pseudo-terminal.
 
-    Lease-shell connect deliberately refuses a non-TTY stdin, so it can't be
-    exercised headlessly; SSH connect accepts piped input and is what this covers.
+    connect refuses a stdin that is not a terminal. Only this fixed marker command is sent:
+    the host key cannot be verified (just-akash-xit).
     """
-    marker = f"CONNECT_{dseq[-6:]}"
+    import termios  # POSIX only, and deploy.py imports this module
+
+    tag = dseq[-6:]
+    # A terminal echoes what is typed, so the typed text must not contain the marker itself.
+    typed = f"printf 'CONNECT_%s\\n' {tag}\nexit\n"
+    marker = f"CONNECT_{tag}"
+    terminal, stdin = os.openpty()
     try:
-        # List form (no shell) — the connect command needs piped stdin, which _run
-        # doesn't provide. Args are internal (a numeric dseq and a temp key path).
+        # No local echo: nobody reads it, and unread output can block ssh's switch to raw mode.
+        attrs = termios.tcgetattr(stdin)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(stdin, termios.TCSANOW, attrs)
+        os.write(terminal, typed.encode())
+        # List form (no shell) — connect needs a terminal on stdin, which _run doesn't
+        # provide. Args are internal (a numeric dseq and a temp key path).
         r = subprocess.run(
             [
                 "uv",
@@ -1811,13 +1822,16 @@ def _check_connect(dseq: str, key: str) -> bool:
                 "--key",
                 key,
             ],
-            input=f"echo {marker}\nexit\n",
+            stdin=stdin,
             capture_output=True,
             text=True,
             timeout=45,
         )
     except subprocess.TimeoutExpired:
         return False
+    finally:
+        os.close(stdin)
+        os.close(terminal)
     return r.returncode == 0 and marker in (r.stdout or "")
 
 

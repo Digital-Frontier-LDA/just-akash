@@ -1,7 +1,8 @@
-"""SSH transport: exec and connect only. It never sends input or a secret.
+"""SSH transport: exec and connect only.
 
 The lease carries no trusted ssh host key, so the host that answers cannot be verified
-(just-akash-xit).
+(just-akash-xit). exec never sends input. connect sends what you type in a terminal, to a
+host whose key can't be verified; without a terminal on stdin it refuses.
 """
 
 import os
@@ -23,6 +24,12 @@ SSH_INJECT_REFUSED = (
 SSH_INPUT_REFUSED = (
     "the ssh host key cannot be verified, so input is not sent over ssh. Use lease-shell "
     "(for secrets: 'just-akash inject'). If lease-shell is unavailable, check "
+    "'just-akash status' and retry."
+)
+SSH_CONNECT_REFUSED = (
+    "connect over ssh needs a terminal on stdin: the ssh host key cannot be verified, so "
+    "piped or redirected input is not sent. Use lease-shell ('just-akash exec' for commands, "
+    "'just-akash inject' for secrets). If lease-shell is unavailable, check "
     "'just-akash status' and retry."
 )
 
@@ -51,6 +58,12 @@ def refuse_ssh_input() -> None:
         print("Warning: piped input is not sent over ssh.", file=sys.stderr)
     elif first:
         raise RuntimeError(SSH_INPUT_REFUSED)
+
+
+def require_ssh_terminal() -> None:
+    """Raise unless file descriptor 0 is a terminal. Call it before connect starts ssh."""
+    if not os.isatty(0):  # also False when stdin is closed
+        raise RuntimeError(SSH_CONNECT_REFUSED)
 
 
 def warn_ssh_host_unverified() -> None:
@@ -98,10 +111,14 @@ class SSHTransport(Transport):
         raise RuntimeError(SSH_INJECT_REFUSED)
 
     def connect(self) -> None:
-        """Interactive SSH shell (replaces process via os.execvp — never returns)."""
+        """Interactive SSH shell (replaces process via os.execvp — never returns).
+
+        Refuses unless stdin is a terminal.
+        """
         assert self._ssh_info is not None, "Call prepare() first"  # noqa: S101 type-narrowing
         assert self._key_path is not None, "Call prepare() first"  # noqa: S101 type-narrowing
         ssh_cmd = _build_ssh_cmd(self._ssh_info, self._key_path)
+        require_ssh_terminal()
         warn_ssh_host_unverified()
         os.execvp("ssh", ssh_cmd)
 
