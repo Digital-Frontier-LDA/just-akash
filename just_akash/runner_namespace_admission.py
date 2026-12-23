@@ -396,7 +396,7 @@ def _skip_assignment(words: list[str], i: int) -> int:
     quote = None
     if value.startswith('"'):
         quote = '"'
-        if len(value) > 1 and value.endswith('"') and not value.endswith("\\\""):
+        if len(value) > 1 and value.endswith('"') and not value.endswith('\\"'):
             return i
     elif value.startswith("'"):
         quote = "'"
