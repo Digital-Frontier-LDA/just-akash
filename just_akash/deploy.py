@@ -1759,9 +1759,6 @@ def deploy(
             if isinstance(deployment_response, dict) and not active()
             else None,
         )
-        # The create was sent and its outcome is unknown: name suspected orphans
-        # the same way a create failure does, before refusing the run.
-        _report_suspected_orphans(client, _create_started, _RUN_ID)
         raise RuntimeError(
             "No DSEQ returned from API (details withheld)"
             if active()
@@ -2695,10 +2692,10 @@ def deploy(
         )
         wait_s, courtesy_s, interval_s = _redeploy_poll_window()
         if deprioritize:
+            avoided = ", ".join(display(p, "address") for p in sorted(deprioritize))
             _log(
                 logging.INFO,
-                "  Preferring a provider other than "
-                f"{', '.join(sorted(deprioritize))} on the fresh order "
+                f"  Preferring a provider other than {avoided} on the fresh order "
                 f"(still leasable if nothing else bids within {courtesy_s:g}s)",
             )
         fresh = _poll_fresh_bid(str(new_dseq), wait_s, courtesy_s, interval_s, deprioritize)
@@ -2761,7 +2758,11 @@ def deploy(
             # Refused BEFORE the lease: the deposit formula is uact/block, and a guessed
             # conversion is how a budget silently ends up a factor of 10^6 wrong. Checked on
             # EVERY attempt: a stale-bid retry or the issue-#19 re-deploy can switch bids.
-            _log(logging.ERROR, f"Bid priced in {price_denom}, not uact — cannot size the charter")
+            _log(
+                logging.ERROR,
+                f"Bid priced in {display(price_denom, 'denom')}, not uact — "
+                "cannot size the charter",
+            )
             closed = _close_charter_deployment(client, str(dseq))
             outcome = (
                 "deployment closed before lease"

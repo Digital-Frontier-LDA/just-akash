@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ._confidential import request_is_confidential, sanitize_exception, withheld_error
+from ._confidential import raise_sanitized, request_is_confidential, withheld_upstream_error
 
 logger = logging.getLogger("akash.api")
 
@@ -492,7 +492,7 @@ class AkashConsoleAPI:
                 # Legacy private SDL callers retain only the fixed classifications
                 # their existing retry decisions use. CIConsoleAPI above keeps its
                 # stronger, deliberately classification-free runtime protection.
-                error_msg = withheld_error(error_msg)
+                error_msg = withheld_upstream_error(error_msg)
                 error_body = ""
                 error_name = (
                     "origin_response_timeout" if error_name == "origin_response_timeout" else ""
@@ -522,8 +522,7 @@ class AkashConsoleAPI:
             if self._protect_runtime_payloads:
                 raise TimeoutError("Console request timed out; reconcile create outcome") from None
             if confidential:
-                sanitize_exception(e)
-                raise e from None
+                raise_sanitized(e)
             raise
         except urllib.error.URLError as e:
             logger.error(f"[{_ts()}] API {method} {log_endpoint} -> URLError")
@@ -535,8 +534,7 @@ class AkashConsoleAPI:
         except OSError as e:
             if confidential:
                 # Keep transport classification; no HTTP verdict was received.
-                sanitize_exception(e)
-                raise e from None
+                raise_sanitized(e)
             raise
 
     def _open_request(self, request: urllib.request.Request) -> Any:

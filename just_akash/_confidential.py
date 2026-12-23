@@ -10,11 +10,12 @@ from __future__ import annotations
 import inspect
 import math
 import re
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import yaml
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
@@ -137,24 +138,6 @@ def protect_content(content: str) -> None:
         _ACTIVE.set(True)
 
 
-def protect_env_input() -> Any:
-    """Turn withholding on because the command's --env / --env-file input supplies
-    at least one value.
-
-    Unlike protect_content, this does not look at the content: the caller declares
-    that its input carries a value, so from here on every error and log line that
-    could carry it is private. Returns the ContextVar token; hand it to
-    release_env_input when the command ends, so a library caller's next public
-    command is not left withheld.
-    """
-    return _ACTIVE.set(True)
-
-
-def release_env_input(token: Any) -> None:
-    """Undo one protect_env_input when the command that installed it ends."""
-    _ACTIVE.reset(token)
-
-
 def request_is_confidential(data: Any) -> bool:
     if active():
         return True
@@ -258,6 +241,12 @@ def withheld_error(error: object) -> str:
         # line/column refusal, the receipt refusals, and the fixed operational
         # wrappers over an already-classified tail. They name nothing upstream.
         return message
+    return withheld_upstream_error(message)
+
+
+def withheld_upstream_error(message: str) -> str:
+    """Classify text that came from the Console. Our own fixed local messages are never
+    recognised here: a remote message can copy their shape and carry input in the tail."""
     text = message.lower()
     if "non-retryable create outcome ambiguous" in text:
         return "NON-RETRYABLE CREATE OUTCOME AMBIGUOUS: credential-bearing operation failed"
@@ -281,19 +270,26 @@ def error_text(error: object) -> str:
     return withheld_error(error)
 
 
-def sanitize_exception(error: Exception) -> None:
-    """Preserve the original exception class while removing echo-bearing fields."""
-    error.args = (withheld_error(error),)
-    # PyYAML errors rebuild their text from these fields (args are ignored), and a mark
-    # re-quotes the offending source line: clear every echo-bearing field and leave one
-    # fixed note in the problem slot so str() stays a stable refusal.
-    if isinstance(error, yaml.YAMLError):
-        error.context = None
-        error.problem = "details withheld"
-        if hasattr(error, "context_mark"):  # MarkedYAMLError
-            error.context_mark = None
-            error.problem_mark = None
-            error.note = None
+# str() of these classes reads only args (and, for OSError, the slots cleared below).
+# Any other class builds its text from its own fields, so new args would not clean it.
+_ARGS_ONLY_STR = (BaseException.__str__, OSError.__str__, KeyError.__str__)
+
+
+def sanitize_exception(error: Exception) -> Exception:
+    """Return an exception that is safe to print, log or raise in place of ``error``.
+
+    Usually the same object, with its echo-bearing fields removed. UnicodeError keeps its
+    whole input, and some classes (YAML, websocket close, subprocess) build their text
+    from other fields: those are replaced by their built-in base class with fixed text.
+    To raise the result, use raise_sanitized.
+    """
+    text = withheld_error(error)
+    if isinstance(error, UnicodeError) or type(error).__str__ not in _ARGS_ONLY_STR:
+        for base in (UnicodeError, yaml.YAMLError, OSError, ValueError):
+            if isinstance(error, base):
+                return base(text)
+        return RuntimeError(text)
+    error.args = (text,)
     if isinstance(error, OSError):
         # OSError.__str__ may use these slots instead of args. Keep errno, but not
         # untrusted strerror/filename echoes (including a socket exception's reason).
@@ -311,6 +307,39 @@ def sanitize_exception(error: Exception) -> None:
     error.__context__ = None
     if hasattr(error, "__notes__"):
         mutable.__notes__ = []
+    return error
+
+
+def raise_sanitized(error: Exception) -> NoReturn:
+    """Raise the sanitized form of the exception being handled, with no chain."""
+    clean = sanitize_exception(error)
+    try:
+        raise clean from None
+    except Exception:
+        # `from None` only hides the context: a replacement would still hold the
+        # original there. A bare raise does not set it again.
+        clean.__context__ = None
+        raise
+
+
+@contextmanager
+def withheld_scope(private: bool) -> Iterator[None]:
+    """The one withholding boundary, used by deploy, update and inject.
+
+    Withholding is on inside when ``private`` is true or it was already on. An Exception
+    that leaves while it is on is sanitized. KeyboardInterrupt and SystemExit pass
+    through. The switch is reset on every exit, so a library caller's next public
+    command stays public.
+    """
+    token = _ACTIVE.set(private or active())
+    try:
+        yield
+    except Exception as error:
+        if active():
+            raise_sanitized(error)
+        raise
+    finally:
+        _ACTIVE.reset(token)
 
 
 def sdl_operation(function):
@@ -325,7 +354,7 @@ def sdl_operation(function):
     @wraps(function)
     def scoped(*args, **kwargs):
         values = signature.bind(*args, **kwargs).arguments
-        private = active()
+        private = False
         path = values.get("sdl_path")
         if path is not None:
             source = Path(path)
@@ -341,15 +370,7 @@ def sdl_operation(function):
         # error or an upstream echo. protect_content still covers embedded
         # credentials for SDLs that carry no --env input at all.
         private |= any(isinstance(value, str) and value for value in values.get("env_vars") or [])
-        token = _ACTIVE.set(private)
-        try:
+        with withheld_scope(private):
             return function(*args, **kwargs)
-        except Exception as error:
-            if active():
-                sanitize_exception(error)
-                raise error from None
-            raise
-        finally:
-            _ACTIVE.reset(token)
 
     return scoped

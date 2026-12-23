@@ -32,6 +32,7 @@ import os
 import shlex
 import subprocess
 import sys
+from contextlib import suppress
 from typing import Any, cast
 
 from .owner_lookup import OwnerLookupUnresolved
@@ -1207,126 +1208,133 @@ def main():
             sys.exit(1)
 
     elif args.command == "inject":
-        from ._confidential import error_text, protect_env_input, release_env_input
+        from ._confidential import withheld_scope
 
-        _withholding = None
         try:
             client, dseq = _resolve_deployment_client(args.dseq)
+            # Same boundary as deploy and update. It opens before any --env / --env-file
+            # value is touched and closes after the last transport call.
+            with withheld_scope(bool(args.env_vars or args.env_file)):
+                env_lines: list[str] = []
+                for position, pair in enumerate(args.env_vars, start=1):
+                    key, sep, _value = pair.partition("=")
+                    if not sep or not key:
+                        # Name the position and the expected shape only, never the value or a
+                        # piece of it: a bare secret (no '=') or an empty key ('=value')
+                        # would otherwise reach stdout and CI logs.
+                        print(
+                            f"Error: Invalid --env format: --env #{position} (expected KEY=VALUE)"
+                        )
+                        sys.exit(1)
+                    env_lines.append(pair)
 
-            env_lines: list[str] = []
-            for position, pair in enumerate(args.env_vars, start=1):
-                key, sep, _value = pair.partition("=")
-                if not sep or not key:
-                    # Name the position and the expected shape only, never the value or a
-                    # piece of it: a bare secret (no '=') or an empty key ('=value')
-                    # would otherwise reach stdout and CI logs.
-                    print(f"Error: Invalid --env format: --env #{position} (expected KEY=VALUE)")
+                if args.env_file:
+                    from pathlib import Path
+
+                    # The --env-file argument is a path the caller may have mistaken for a
+                    # KEY=VALUE value: name the option, never the argument or the content.
+                    # suppress, not except: an exit raised while handling the error would
+                    # keep that error on its context.
+                    env_text = None
+                    with suppress(OSError, ValueError):
+                        env_file_path = Path(args.env_file)
+                        if not env_file_path.exists():
+                            print("Error: Env file not found (--env-file)")
+                            sys.exit(1)
+                        env_text = env_file_path.read_text()
+                    if env_text is None:
+                        print("Error: Env file could not be read as text (--env-file)")
+                        sys.exit(1)
+                    for line in env_text.splitlines():
+                        stripped = line.strip()
+                        if stripped and not stripped.startswith("#"):
+                            env_lines.append(stripped)
+
+                if not env_lines:
+                    print("Error: No secrets to inject. Use --env KEY=VALUE or --env-file PATH")
                     sys.exit(1)
-                env_lines.append(pair)
 
-            if args.env_file:
-                from pathlib import Path
+                use_lease_shell = args.transport == "lease-shell"
+                if use_lease_shell:
+                    from .transport import make_transport
 
-                env_file_path = Path(args.env_file)
-                if not env_file_path.exists():
-                    # The --env-file argument is a path the caller may have mistaken for
-                    # a KEY=VALUE value: name the option, never the argument.
-                    print("Error: Env file not found (--env-file)")
-                    sys.exit(1)
-                for line in env_file_path.read_text().splitlines():
-                    stripped = line.strip()
-                    if stripped and not stripped.startswith("#"):
-                        env_lines.append(stripped)
-
-            if not env_lines:
-                print("Error: No secrets to inject. Use --env KEY=VALUE or --env-file PATH")
-                sys.exit(1)
-
-            # The command now holds a value: from here, error and log text that could
-            # carry the input is private. Reset when the command ends, so a library
-            # caller's next public command stays public.
-            _withholding = protect_env_input()
-
-            use_lease_shell = args.transport == "lease-shell"
-            if use_lease_shell:
-                from .transport import make_transport
-
-                deployment = _enrich_deployment_with_provider(client, client.get_deployment(dseq))
-                transport = make_transport(
-                    "lease-shell",
-                    dseq=dseq,
-                    api_key=client.api_key,
-                    deployment=deployment,
-                )
-                if not transport.validate():
-                    print(
-                        "Notice: lease-shell transport is not available for this deployment "
-                        "(no active lease or provider hostUri missing). Falling back to SSH.",
-                        file=sys.stderr,
+                    deployment = _enrich_deployment_with_provider(
+                        client, client.get_deployment(dseq)
                     )
-                    use_lease_shell = False
-            if use_lease_shell:
-                secrets_content = "\n".join(env_lines) + "\n"
-                transport.prepare()
-                transport.inject(args.remote_path, secrets_content)
-                print(f"Injected {len(env_lines)} secret(s) into {dseq}:{args.remote_path}")
-            else:
-                ssh, ssh_cmd = _require_ssh(client, dseq, args.key)
-                remote_path = args.remote_path
-                # Quote the user-supplied path before it reaches the remote
-                # shell (ssh runs the trailing arg via /bin/sh), matching the
-                # lease-shell transport. Prevents metacharacters in --remote-path
-                # from being interpreted remotely.
-                quoted_path = shlex.quote(remote_path)
-                secrets_content = "\n".join(env_lines) + "\n"
-
-                mkdir_cmd = ssh_cmd + [f"mkdir -p $(dirname {quoted_path})"]
-                result = subprocess.run(mkdir_cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    print(
-                        f"Error creating remote directory: exit {result.returncode} "
-                        "(remote output withheld)"
+                    transport = make_transport(
+                        "lease-shell",
+                        dseq=dseq,
+                        api_key=client.api_key,
+                        deployment=deployment,
                     )
-                    sys.exit(1)
-
-                # Private before any secret byte (just-akash-lll), mirroring the
-                # lease-shell transport: `umask 077` makes a NEW file 0600, and
-                # `: >` empties a PRE-EXISTING one (whose mode a bare `>` would
-                # keep) so the chmod runs on an empty file. `&&` makes the write
-                # run only when both succeeded — the old code wrote first and
-                # chmod'd after, ignoring a failed chmod, so a pre-existing
-                # world-readable or foreign-owned file left the secret readable
-                # while this command reported success. The write counts only once
-                # its own byte-count check (wc -c == N) passes, never an exit code
-                # alone. The bytes travel on ssh's stdin, never in argv — fed as
-                # bytes (not text mode) so the count is locale-independent and
-                # matches N.
-                data = secrets_content.encode("utf-8")
-                if not data:
-                    shell_cmd = f"umask 077; : > {quoted_path} && chmod 600 {quoted_path}"
+                    if not transport.validate():
+                        print(
+                            "Notice: lease-shell transport is not available for this deployment "
+                            "(no active lease or provider hostUri missing). Falling back to SSH.",
+                            file=sys.stderr,
+                        )
+                        use_lease_shell = False
+                if use_lease_shell:
+                    secrets_content = "\n".join(env_lines) + "\n"
+                    transport.prepare()
+                    transport.inject(args.remote_path, secrets_content)
+                    print(f"Injected {len(env_lines)} secret(s) into {dseq}:{args.remote_path}")
                 else:
-                    shell_cmd = (
-                        f"umask 077; : > {quoted_path} && chmod 600 {quoted_path} && "
-                        f"head -c {len(data)} > {quoted_path} && "
-                        f'[ "$(wc -c < {quoted_path} | tr -d " ")" = "{len(data)}" ]'
-                    )
-                result = subprocess.run(ssh_cmd + [shell_cmd], input=data, capture_output=True)
-                if result.returncode != 0:
-                    print(
-                        f"Error writing secrets to {remote_path}: exit {result.returncode} "
-                        "(remote output withheld) — the private step (chmod 600), "
-                        "the write or the byte-count check failed",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
+                    ssh, ssh_cmd = _require_ssh(client, dseq, args.key)
+                    remote_path = args.remote_path
+                    # Quote the user-supplied path before it reaches the remote
+                    # shell (ssh runs the trailing arg via /bin/sh), matching the
+                    # lease-shell transport. Prevents metacharacters in --remote-path
+                    # from being interpreted remotely.
+                    quoted_path = shlex.quote(remote_path)
+                    secrets_content = "\n".join(env_lines) + "\n"
 
-                print(f"Injected {len(env_lines)} secret(s) into {dseq}:{remote_path}")
-        except RuntimeError as e:
-            print(f"Error: {error_text(e)}", file=sys.stderr)
+                    mkdir_cmd = ssh_cmd + [f"mkdir -p $(dirname {quoted_path})"]
+                    result = subprocess.run(mkdir_cmd, capture_output=True, text=True)
+                    if result.returncode != 0:
+                        print(
+                            f"Error creating remote directory: exit {result.returncode} "
+                            "(remote output withheld)"
+                        )
+                        sys.exit(1)
+
+                    # Private before any secret byte (just-akash-lll), mirroring the
+                    # lease-shell transport: `umask 077` makes a NEW file 0600, and
+                    # `: >` empties a PRE-EXISTING one (whose mode a bare `>` would
+                    # keep) so the chmod runs on an empty file. `&&` makes the write
+                    # run only when both succeeded — the old code wrote first and
+                    # chmod'd after, ignoring a failed chmod, so a pre-existing
+                    # world-readable or foreign-owned file left the secret readable
+                    # while this command reported success. The write counts only once
+                    # its own byte-count check (wc -c == N) passes, never an exit code
+                    # alone. The bytes travel on ssh's stdin, never in argv — fed as
+                    # bytes (not text mode) so the count is locale-independent and
+                    # matches N.
+                    data = secrets_content.encode("utf-8")
+                    if not data:
+                        shell_cmd = f"umask 077; : > {quoted_path} && chmod 600 {quoted_path}"
+                    else:
+                        shell_cmd = (
+                            f"umask 077; : > {quoted_path} && chmod 600 {quoted_path} && "
+                            f"head -c {len(data)} > {quoted_path} && "
+                            f'[ "$(wc -c < {quoted_path} | tr -d " ")" = "{len(data)}" ]'
+                        )
+                    result = subprocess.run(ssh_cmd + [shell_cmd], input=data, capture_output=True)
+                    if result.returncode != 0:
+                        print(
+                            f"Error writing secrets to {remote_path}: exit {result.returncode} "
+                            "(remote output withheld) — the private step (chmod 600), "
+                            "the write or the byte-count check failed",
+                            file=sys.stderr,
+                        )
+                        sys.exit(1)
+
+                    print(f"Injected {len(env_lines)} secret(s) into {dseq}:{remote_path}")
+        except Exception as e:
+            # Whatever left the boundary is already sanitized; anything else here was
+            # raised before a value was touched.
+            print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
-        finally:
-            if _withholding is not None:
-                release_env_input(_withholding)
 
     # ── list ───────────────────────────────────────────
     elif args.command == "list":

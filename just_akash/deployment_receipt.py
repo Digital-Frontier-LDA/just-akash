@@ -446,10 +446,12 @@ def mark_create_response_received(
     dseq_number = int(str(dseq))
     if dseq_number > (2**64 - 1):
         raise RuntimeError("create returned a DSEQ outside uint64; submitting receipt retained")
+    # The response is remote text: store a transaction id only if it has the exact shape.
     transaction = {
         key: value
         for key in _TRANSACTION_KEYS
-        if isinstance((value := deployment_response.get(key)), str) and value
+        if isinstance((value := deployment_response.get(key)), str)
+        and re.fullmatch(r"[0-9a-fA-F]{64}", value)
     }
     response_receipt: CreateResponseDeploymentReceipt = {
         **submitting,
