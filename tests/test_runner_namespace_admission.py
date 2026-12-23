@@ -449,8 +449,10 @@ def test_workflow_scan_need_in_a_tied_consumer_refuses_despite_an_untieable_job(
         '    runs-on: "${{ matrix.os }}"\n',
         '    runs-on: "${{ needs.setup.outputs.labels }}"\n',
     ):
-        jobs = POOL_JOB + CONSUMER_BUILDS + (
-            f"  matrix:\n    needs: pool\n{runs_on}    steps:\n      - run: pytest -q\n"
+        jobs = (
+            POOL_JOB
+            + CONSUMER_BUILDS
+            + (f"  matrix:\n    needs: pool\n{runs_on}    steps:\n      - run: pytest -q\n")
         )
         scan = rna.admit_workflow(_wf(jobs))
         assert scan.refused, runs_on
@@ -771,7 +773,8 @@ def test_cli_workflow_mode_refuses_a_tied_need_despite_an_untieable_job(
     fixture = tmp_path / "ci.yml"
     fixture.write_text(
         _wf(
-            POOL_JOB + CONSUMER_BUILDS
+            POOL_JOB
+            + CONSUMER_BUILDS
             + '  matrix:\n    needs: pool\n    runs-on: "${{ matrix.os }}"\n'
             "    steps:\n      - run: pytest -q\n"
         ),
@@ -796,8 +799,7 @@ def test_cli_workflow_mode_output_never_opens_a_workflow_command_line(
     fixture = tmp_path / "ci.yml"
     fixture.write_text(
         _wf(
-            POOL_JOB
-            + '  "work\\n2":\n    needs: pool\n'
+            POOL_JOB + '  "work\\n2":\n    needs: pool\n'
             '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
             "    steps:\n"
             '      - uses: "act\\n::error::INJ"\n'

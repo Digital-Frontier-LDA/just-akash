@@ -191,7 +191,10 @@ NEED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "container image build",
         re.compile(
-            r"\b(?:docker|podman)[ \t]+" + _OPTS + r"(?:buildx[ \t]+" + _OPTS
+            r"\b(?:docker|podman)[ \t]+"
+            + _OPTS
+            + r"(?:buildx[ \t]+"
+            + _OPTS
             + r"(?:build|bake)|image[ \t]+build|build)\b"
         ),
     ),
@@ -210,9 +213,7 @@ NEED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "compose",
-        re.compile(
-            r"\b(?:docker|podman)-compose[ \t]+" + _OPTS + r"(?:up|run|start|build)\b"
-        ),
+        re.compile(r"\b(?:docker|podman)-compose[ \t]+" + _OPTS + r"(?:up|run|start|build)\b"),
     ),
     ("compose", re.compile(r"\bcompose[ \t]+(?:up|run|start)\b")),
     # An uninstall of the package creates no namespace.
