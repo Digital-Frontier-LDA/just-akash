@@ -1332,3 +1332,57 @@ class TestCli:
         for line in lines:
             assert line.startswith("NOT CHECKED"), line
             assert ".github/workflows/../../etc/passwd" not in line
+
+
+class TestHostedJobsAreNotPoolJobs:
+    """A job on a GitHub-hosted label never runs on the pool: its docker
+    lines are not the pool's business. Found in the real callers: a caller
+    file with docker in an ubuntu-latest job beside its pool jobs was refused
+    as a whole."""
+
+    def test_docker_in_a_hosted_job_beside_a_pool_job_is_checked(self):
+        scan = rna.scan_workflow(
+            "jobs:\n"
+            "  pool:\n"
+            "    uses: org/repo/.github/workflows/runner-pool.yml@v1\n"
+            "  build:\n"
+            "    needs: pool\n"
+            "    runs-on: ${{ fromJSON(needs.pool.outputs.runner-targets) }}\n"
+            "    steps:\n"
+            "      - run: pytest -q\n"
+            "  scan:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: docker run -d --name s3 img\n"
+        )
+        assert scan.checked
+        assert scan.findings == ()
+
+    @pytest.mark.parametrize(
+        "runs_on", ["ubuntu-latest", "ubuntu-24.04", "[ubuntu-latest]", "windows-latest", "macos-14"]
+    )
+    def test_every_hosted_label_is_skipped(self, runs_on):
+        scan = rna.scan_workflow(
+            f"jobs:\n  s:\n    runs-on: {runs_on}\n    steps:\n      - run: docker build .\n"
+        )
+        assert scan.checked and scan.findings == ()
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            "${{ fromJSON(needs.pool.outputs.runner-targets) }}",
+            "self-hosted",
+            "[self-hosted, linux]",
+            "[ubuntu-latest, self-hosted]",
+            "${{ matrix.os }}",
+        ],
+    )
+    def test_a_pool_expression_self_hosted_or_unreadable_label_is_scanned(self, runs_on):
+        scan = rna.scan_workflow(
+            f"jobs:\n  s:\n    runs-on: {runs_on}\n    steps:\n      - run: docker build .\n"
+        )
+        assert [use.tool for use in scan.findings] == ["docker"]
+
+    def test_a_job_with_no_runs_on_is_scanned(self):
+        scan = rna.scan_workflow("jobs:\n  s:\n    steps:\n      - run: docker build .\n")
+        assert [use.tool for use in scan.findings] == ["docker"]
