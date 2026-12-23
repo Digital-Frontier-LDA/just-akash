@@ -149,8 +149,8 @@ tag dseq name:
     set -x
     uv run just-akash tag --dseq="${_dseq}" --name "${_name}"
 
-# Inject secrets into a running instance via lease-shell (default) or SSH
-# Usage: just inject [dseq] [env-file] [transport=lease-shell|ssh]
+# Inject secrets into a running instance via lease-shell (ssh is refused: unverified host key)
+# Usage: just inject [dseq] [env-file]
 #   just inject "" .env.secrets
 #   just inject 12345 .env.secrets
 inject dseq="" env-file=".env.secrets" transport="":

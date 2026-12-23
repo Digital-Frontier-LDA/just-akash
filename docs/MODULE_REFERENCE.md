@@ -17,8 +17,9 @@ Argparse subcommands for ~18 operations; each branch is a thin dispatcher into
 - **`_make_lease_shell(client, dseq)`** — builds + validates a lease-shell transport
   for `logs`/`events` (no SSH equivalent); exits 1 with guidance if no active lease.
 
-Invariant: lease-shell is the default transport; SSH is the fallback when
-`validate()` is False. `benchmark`, `logs`, `events` are lease-shell only.
+Invariant: lease-shell is the default transport; SSH is the fallback for `exec` and
+`connect` when `validate()` is False. `inject`, `benchmark`, `logs`, `events` are
+lease-shell only.
 
 ## `api.py` — Console API client
 
@@ -128,12 +129,15 @@ records (see `docs/exec-reliability-investigation.md`).
 ## `transport/ssh.py` — SSH fallback
 
 `SSHTransport` wraps `api._build_ssh_cmd` / `_extract_ssh_info` / `_find_ssh_key`.
-`inject` does `mkdir -p`, then one command — `umask 077; : > path && chmod 600 path &&
-head -c <n> > path && [ "$(wc -c < path | tr -d " ")" = "<n>" ]` — fed by the content's
-UTF-8 bytes on ssh's stdin (never argv), exactly mirroring the lease-shell command
-(just-akash-lll): the target is private before any secret byte, any error of those
-steps fails the inject, and success needs the byte-count check, not an exit code alone.
-Empty content runs only the private step (no stdin).
+The lease carries no trusted host key, so the host cannot be verified (just-akash-xit):
+
+- `inject` always raises, before any ssh process starts.
+- `exec` calls `refuse_ssh_input()`, then runs ssh with `stdin=DEVNULL`. The check looks at
+  file descriptor 0 without blocking: a regular file, or a pipe or socket with data in it,
+  raises; an open but idle pipe or socket prints one warning; anything else runs.
+- `connect` calls `warn_ssh_host_unverified()`, which prints one warning.
+
+The CLI's `exec` and `connect` ssh branches use the same two helpers.
 
 ## `smoke_providers.py` — provider capability smoke
 

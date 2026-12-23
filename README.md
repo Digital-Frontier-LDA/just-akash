@@ -97,13 +97,13 @@ uv tool install --force --from "git+https://github.com/Digital-Frontier-LDA/just
 | `just status [dseq]` | `just status 12345` | Show instance details |
 | `just tag [dseq] [name]` | `just tag 12345 my-db` | Tag a deployment with a name |
 | `just test-shell` | `just test-shell` | E2E lease-shell transport test (deploy/exec/inject/cleanup) |
-| `just test-secrets` | `just test-secrets` | E2E secrets injection test (SSH inject + lease-shell cross-check) |
+| `just test-secrets` | `just test-secrets` | E2E secrets injection test (SSH inject refused, lease-shell inject read back) |
 | `just lint` | `just lint` | Ruff lint + format check (incl. bandit `S` security rules) |
 | `just secrets` | `just secrets` | Gitleaks secret scan |
 | `just semgrep` | `just semgrep` | Semgrep SAST scan |
 | `just audit` | `just audit` | Dependency CVE audit (pip-audit) |
 
-Transport: `connect`, `exec`, and `inject` default to `lease-shell`. Pass `ssh` as the last argument to force SSH: `just exec 12345 "cmd" ssh`.
+Transport: `connect`, `exec`, and `inject` default to `lease-shell`. Pass `ssh` as the last argument to force SSH for `connect` or `exec`: `just exec 12345 "cmd" ssh`. `inject` over SSH is refused ([why](#ssh)).
 
 ### DSEQs vs Tags
 
@@ -125,9 +125,6 @@ Inject secrets into a running deployment — **no SSH required** (lease-shell is
 ```bash
 # From a file (lease-shell, default)
 just inject "" .env.secrets
-
-# Force SSH transport
-just inject 12345 .env.secrets ssh
 
 # Or with inline CLI args
 uv run just-akash inject --dseq 12345 --env SECRET_KEY=abc --env DB_PASS=xyz
@@ -157,7 +154,6 @@ uv run just-akash inject --dseq 12345 --env-file .env.secrets
 
 # Force SSH transport
 uv run just-akash exec --dseq 12345 --transport ssh "echo hello"
-uv run just-akash inject --dseq 12345 --transport ssh --env-file .env.secrets
 
 # Stream logs (snapshot or --follow) and Kubernetes events
 uv run just-akash logs --dseq 12345 --tail 200
@@ -316,7 +312,7 @@ proxy in front if this becomes a long-running node).
 
 ## Transports
 
-`exec`, `inject`, and `connect` support two transports:
+`exec` and `connect` support two transports. `inject` uses lease-shell only:
 
 ### Lease-shell (default)
 
@@ -333,8 +329,13 @@ Traditional SSH connection to the container. Requires an SSH-enabled SDL and `SS
 
 ```bash
 just exec 12345 "echo hello" ssh        # force SSH
-just inject 12345 .env.secrets ssh      # force SSH
 ```
+
+The ssh host key cannot be verified, because the lease carries no trusted one. So over SSH:
+
+- `inject` is refused, and lease-shell `inject` no longer falls back to SSH. While lease-shell is unavailable, `inject` does not work: a refused secret is better than a leaked one. Check `just-akash status` and retry.
+- `exec` never sends input. It refuses a redirected file or a pipe with data in it, and warns about an open pipe that is still empty.
+- `exec` and `connect` send your command text, and anything you type, to an unverified host. Its output can't be trusted either.
 
 ## Bid Selection
 
