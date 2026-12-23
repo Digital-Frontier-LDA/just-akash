@@ -7,6 +7,7 @@ lookup runs. A fresh random marker stands for the Console's text.
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from http.client import BadStatusLine
@@ -17,7 +18,13 @@ import pytest
 from just_akash._confidential import active
 from just_akash.api import AkashConsoleAPI
 from just_akash.cli import main
-from tests.test_env_withholding import _assert_absent, _body, _http_200, _write_sdl
+from tests.test_env_withholding import (
+    _assert_absent,
+    _body,
+    _http_200,
+    _http_error,
+    _write_sdl,
+)
 from tests.test_env_withholding_boundary import _exc_text
 
 COMMANDS = ("update", "inject")
@@ -77,4 +84,56 @@ def test_inconsistent_listing_warning_is_withheld(monkeypatch, tmp_path, capsys,
     assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
     assert "inconsistent" in err, "the warning itself is kept"
     _assert_absent(body, out, err, caplog.text, *_exc_text(exc))
+    assert not active()
+
+
+# ── controls: what the lookup says itself still shows ─────────────────────────
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize(
+    ("status", "shown"),
+    [
+        (400, "deployment 42 was not readable under any of 1 configured Console wallets"),
+        (503, "OWNER_LOOKUP_UNREACHABLE: deployment 42 could not be read: at least one"),
+    ],
+)
+def test_http_error_keeps_the_status_and_the_dseq(
+    monkeypatch, tmp_path, capsys, caplog, command, status, shown
+):
+    """Control. With --dseq the error body was already dropped; the status is on the log line."""
+    caplog.set_level(logging.DEBUG)
+    body = _body()
+
+    def answer(request):
+        text = json.dumps({"message": f"remote-{body}", "error": body})
+        raise _http_error(request.full_url, status, text)
+
+    exc = _run(monkeypatch, tmp_path, command, answer, "--dseq", "42")
+    out, err = capsys.readouterr()
+    assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
+    assert f"Error: {shown}" in err, err
+    assert f"HTTP {status}" in caplog.text
+    _assert_absent(body, out, err, caplog.text, *_exc_text(exc))
+    assert not active()
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("case", ["deadline", "no-key"])
+def test_lookup_refusals_before_any_answer_are_kept(monkeypatch, tmp_path, capsys, command, case):
+    """Control."""
+    if case == "deadline":
+        monkeypatch.setattr("just_akash.owner_lookup.OWNER_LOOKUP_DEADLINE_SECONDS", 0.0)
+        shown = "OWNER_LOOKUP_UNREACHABLE: deployment 42 could not be read: the owner-lookup"
+    else:
+        monkeypatch.setattr("just_akash.wallet_pool.configured_api_keys", lambda: [])
+        shown = "AKASH_API_KEY or AKASH_API_KEYS must be set"
+
+    def answer(request):
+        raise AssertionError("no request may be sent")
+
+    exc = _run(monkeypatch, tmp_path, command, answer, "--dseq", "42")
+    err = capsys.readouterr().err
+    assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
+    assert f"Error: {shown}" in err, err
     assert not active()
