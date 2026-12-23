@@ -200,7 +200,7 @@ _FIXED_LOCAL_PATTERNS = (
     re.compile(r"receipt parent does not exist: .+"),
     re.compile(r"receipt path already exists; refusing to overwrite: .+"),
 )
-_API_ERROR_PREFIX = re.compile(r"API Error \(\d+\): ")
+_API_ERROR_PREFIX = re.compile(r"API Error \(\d{3}\): ")
 # Our own fixed operational wrappers. Their tail always carries the output of
 # error_text() (an already-classified refusal) or of display() (structurally
 # verified when active), never raw upstream prose: a tail that survives
@@ -241,21 +241,26 @@ def withheld_error(error: object) -> str:
         # line/column refusal, the receipt refusals, and the fixed operational
         # wrappers over an already-classified tail. They name nothing upstream.
         return message
-    return withheld_upstream_error(message)
+    # _request puts the real HTTP status in front of the errors it raises: keep it.
+    api = _API_ERROR_PREFIX.match(message)
+    return _classification(message, api.group(0) if api else "")
 
 
 def withheld_upstream_error(message: str) -> str:
-    """Classify text that came from the Console. Our own fixed local messages are never
-    recognised here: a remote message can copy their shape and carry input in the tail."""
+    """Classify text that came from the Console. Our own fixed local messages and status
+    prefix are never recognised here: a remote message can copy their shape and carry
+    input in it. The caller adds the real HTTP status."""
+    return _classification(message)
+
+
+def _classification(message: str, prefix: str = "") -> str:
+    """The fixed phrases found in ``message``, after ``prefix``; nothing else of it."""
     text = message.lower()
     if "non-retryable create outcome ambiguous" in text:
         return "NON-RETRYABLE CREATE OUTCOME AMBIGUOUS: credential-bearing operation failed"
     markers = [marker for marker in _RETRY_MARKERS if marker in text]
-    prefix = "Connection error: " if text.startswith("connection error:") else ""
-    api = _API_ERROR_PREFIX.match(message)
-    if api:
-        # The HTTP status stays visible even when the message text does not.
-        prefix = api.group(0)
+    if text.startswith("connection error:"):
+        prefix = "Connection error: "
     detail = "; ".join(markers) if markers else "credential-bearing operation failed"
     return f"{prefix}{detail} (details withheld)"
 
@@ -290,16 +295,19 @@ def sanitize_exception(error: Exception) -> Exception:
     Usually the same object, with its echo-bearing fields removed. UnicodeError keeps its
     whole input, and some classes (YAML, websocket close, subprocess) build their text
     from other fields: those are replaced by their built-in base class with fixed text,
-    or by WithheldError when they have none the callers know.
+    or by WithheldError when they have none the callers know. The original's args and
+    chain are cleaned too.
     To raise the result, use raise_sanitized.
     """
     text = withheld_error(error)
+    error.args = (text,)
+    error.__cause__ = None
+    error.__context__ = None
     if isinstance(error, UnicodeError) or type(error).__str__ not in _ARGS_ONLY_STR:
         for base in (UnicodeError, yaml.YAMLError, OSError, ValueError, RuntimeError):
             if isinstance(error, base):
                 return base(text)
         return WithheldError(text)
-    error.args = (text,)
     if isinstance(error, OSError):
         # OSError.__str__ may use these slots instead of args. Keep errno, but not
         # untrusted strerror/filename echoes (including a socket exception's reason).
@@ -313,8 +321,6 @@ def sanitize_exception(error: Exception) -> Exception:
         mutable.body = ""
     if hasattr(error, "error_name") and mutable.error_name != "origin_response_timeout":
         mutable.error_name = ""
-    error.__cause__ = None
-    error.__context__ = None
     if hasattr(error, "__notes__"):
         mutable.__notes__ = []
     return error

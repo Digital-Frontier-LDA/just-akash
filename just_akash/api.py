@@ -26,9 +26,12 @@ from pathlib import Path
 from typing import Any
 
 from ._confidential import (
+    CREATE_ALREADY_EXISTS_UNRESOLVED,
+    RECEIPT_CREATE_ALREADY_EXISTS,
     display,
     raise_sanitized,
     request_is_confidential,
+    sanitize_exception,  # noqa: F401 - kept for callers that import it from here
     withheld_upstream_error,
 )
 
@@ -233,6 +236,16 @@ def _unwrap_data(response: Any) -> dict[str, Any]:
         return {}
     data = response.get("data", response)
     return data if isinstance(data, dict) else {}
+
+
+def withheld_error(error: object) -> str:
+    """Kept for callers that import it from here. Only the fixed classifications and the
+    two fixed "already exists" refusals pass: stricter than _confidential.withheld_error,
+    which also keeps our own local messages."""
+    message = str(error)
+    if message in (RECEIPT_CREATE_ALREADY_EXISTS, CREATE_ALREADY_EXISTS_UNRESOLVED):
+        return message
+    return withheld_upstream_error(message)
 
 
 class AkashAPIError(RuntimeError):
