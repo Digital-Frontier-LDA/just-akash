@@ -22,12 +22,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
 from ._confidential import (
     CREATE_ALREADY_EXISTS_UNRESOLVED,
     RECEIPT_CREATE_ALREADY_EXISTS,
+    WithheldError,
+    active,
     display,
     raise_sanitized,
     request_is_confidential,
@@ -553,6 +556,13 @@ class AkashConsoleAPI:
             if confidential:
                 # Keep transport classification; no HTTP verdict was received.
                 raise_sanitized(e)
+            raise
+        except HTTPException:
+            # A malformed status line or a truncated body: the error holds that text. Inside
+            # a command's withheld_scope it passes through and is replaced at that boundary.
+            # A RuntimeError here would read as a finished create, whose outcome is unknown.
+            if confidential and not active():
+                raise_sanitized(WithheldError("malformed Console response"))
             raise
 
     def _open_request(self, request: urllib.request.Request) -> Any:
