@@ -1387,3 +1387,56 @@ class TestHostedJobsAreNotPoolJobs:
     def test_a_job_with_no_runs_on_is_scanned(self):
         scan = rna.scan_workflow("jobs:\n  s:\n    steps:\n      - run: docker build .\n")
         assert [use.tool for use in scan.findings] == ["docker"]
+
+
+class TestScanBoundsOutsideTheStepLoop:
+    """D-20261223-306: the hosted-label check and the line lookup ran outside
+    both scan caps (read-398-85d75672-*). A job counts toward the cap before
+    it is skipped, a long or many-label runs-on is not 'hosted', and the line
+    lookup runs only for a finding, under its own total budget."""
+
+    def test_more_than_twenty_labels_is_not_hosted(self):
+        assert rna._runs_on_hosted(["ubuntu-latest"] * 20)
+        assert not rna._runs_on_hosted(["ubuntu-latest"] * 21)
+
+    def test_a_label_over_one_hundred_chars_is_not_hosted(self):
+        assert rna._runs_on_hosted("ubuntu-" + "a" * 93)
+        assert not rna._runs_on_hosted("ubuntu-" + "a" * 94)
+
+    def test_aliased_hosted_jobs_past_the_cap_are_not_checked(self):
+        text = "x-j: &j {runs-on: ubuntu-latest, steps: []}\njobs:\n" + "".join(
+            f"  j{i}: *j\n" for i in range(rna.MAX_SCAN_STEPS + 1)
+        )
+        scan = rna.scan_workflow(text)
+        assert not scan.checked
+        assert "too large" in scan.not_checked_reason
+
+    def test_a_finding_before_the_job_cap_still_refuses(self):
+        text = (
+            "x-j: &j {runs-on: ubuntu-latest, steps: []}\njobs:\n"
+            "  b:\n    steps:\n      - run: docker build .\n"
+            + "".join(f"  j{i}: *j\n" for i in range(rna.MAX_SCAN_STEPS + 1))
+        )
+        assert [use.tool for use in rna.scan_workflow(text).findings] == ["docker"]
+
+    def test_the_line_is_looked_up_only_for_a_finding(self, monkeypatch):
+        calls = []
+        real = rna._line_of
+
+        def spy(*args, **kwargs):
+            calls.append(args[1])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(rna, "_line_of", spy)
+        scan = rna.scan_workflow(
+            "jobs:\n  b:\n    steps:\n      - run: pytest -q\n      - run: docker build .\n"
+        )
+        assert calls == ["docker build ."]
+        assert [use.line for use in scan.findings] == [5]
+
+    def test_the_line_lookup_has_a_total_budget(self, monkeypatch):
+        monkeypatch.setattr(rna, "MAX_LINE_LOOKUP_LINES", 10)
+        text = "jobs:\n  b:\n    steps:\n" + "    # note\n" * 50 + "      - run: docker build .\n"
+        scan = rna.scan_workflow(text)
+        assert [(use.tool, use.line) for use in scan.findings] == [("docker", 0)]
+
