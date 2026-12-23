@@ -581,7 +581,7 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     if _max_bracket_depth(text) > MAX_YAML_NESTING_DEPTH:
         return _not_checked("the workflow file is nested too deeply to scan")
     try:
-        doc = yaml.load(text, Loader=_NoMergeLoader)
+        doc = yaml.load(text, Loader=_NoMergeLoader)  # noqa: S506 - a SafeLoader subclass
     except _MergeKeyError:
         return _not_checked(
             "the workflow file uses a YAML merge key, whose alias expansion "
@@ -673,7 +673,11 @@ def _main_scan(path: str | None, text_file: str | None, text_env: str | None) ->
     # (a) first: a declared need the pool cannot give is not the way past
     # the rule — an unknown or impossible need refuses before anything else.
     declared = _declared_from_env()
-    decision = check_declared(declared)
+    # In the order written, so the refusal names the first impossible need.
+    raw_declared = os.environ.get(DECLARES_NEEDS_ENV) or ""
+    decision = check_declared(
+        dict.fromkeys(part.strip() for part in raw_declared.split(",") if part.strip())
+    )
     if not decision.admitted:
         print(f"REFUSED at admission: {decision.reason}", file=sys.stderr)
         out = os.environ.get("GITHUB_OUTPUT")
