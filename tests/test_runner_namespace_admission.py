@@ -901,9 +901,9 @@ def test_a_heredoc_apostrophe_does_not_hide_a_later_build():
             POOL_JOB
             + _consumer(
                 "      - run: |\n"
-                "        cat > notes.txt <<EOF\n"
-                "        don't forget\n"
-                "        EOF\n"
+                "          cat > notes.txt <<EOF\n"
+                "          don't forget\n"
+                "          EOF\n"
                 "      - run: docker build -t app .\n"
             )
         )
