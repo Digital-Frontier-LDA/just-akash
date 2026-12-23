@@ -22,12 +22,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
 from ._confidential import (
     CREATE_ALREADY_EXISTS_UNRESOLVED,
     RECEIPT_CREATE_ALREADY_EXISTS,
+    WithheldError,
+    active,
     display,
     raise_sanitized,
     raise_unchained,
@@ -449,7 +452,15 @@ class AkashConsoleAPI:
                 )
                 return result
         except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8", errors="replace" if confidential else "strict")
+            try:
+                raw_body = e.read()
+            except (HTTPException, OSError):
+                # The status is known, only the error's body is not. As below, a command's
+                # own boundary handles this one, so a create's outcome stays unknown there.
+                if not confidential or active():
+                    raise
+                raw_body = b""
+            error_body = raw_body.decode("utf-8", errors="replace" if confidential else "strict")
             elapsed_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
             logger.error(
                 f"[{_ts()}] API {method} {log_endpoint} -> HTTP {e.code} ({elapsed_ms}ms)"
@@ -559,6 +570,13 @@ class AkashConsoleAPI:
             if confidential:
                 # Keep transport classification; no HTTP verdict was received.
                 raise_sanitized(e)
+            raise
+        except HTTPException:
+            # A malformed status line or a truncated body: the error holds that text. Inside
+            # a command's withheld_scope it passes through and is replaced at that boundary.
+            # A RuntimeError here would read as a finished create, whose outcome is unknown.
+            if confidential and not active():
+                raise_sanitized(WithheldError("malformed Console response"))
             raise
 
     def _open_request(self, request: urllib.request.Request) -> Any:
