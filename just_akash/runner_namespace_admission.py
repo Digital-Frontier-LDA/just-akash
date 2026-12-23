@@ -54,6 +54,11 @@ MAX_YAML_NESTING_DEPTH = 100
 #: huge one: steps visited (run or not) and characters of run text scanned.
 MAX_SCAN_STEPS = 10_000
 MAX_SCAN_CHARS = 2_000_000
+#: A runs-on with more labels, or a longer label, is not "hosted": it is scanned.
+MAX_HOSTED_LABELS = 20
+MAX_HOSTED_LABEL_CHARS = 100
+#: Total raw lines the line lookup may read in one scan; past it a finding's line is 0.
+MAX_LINE_LOOKUP_LINES = 2_000_000
 #: The env var carrying the lease's storage size to the probe, alongside
 #: `probe --lease-storage`. Not given or unreadable = disk missing.
 LEASE_STORAGE_ENV = "RUNNER_POOL_LEASE_STORAGE"
@@ -553,11 +558,17 @@ def _step_texts(step: object) -> tuple[str, ...]:
     return ()
 
 
-def _line_of(raw_lines: list[str], text: str, after: int) -> int:
-    """The 1-based line where this run text starts (0 when not found)."""
+def _line_of(raw_lines: list[str], text: str, after: int, budget: list[int]) -> int:
+    """The 1-based line where this run text starts (0 when not found, or when
+    the scan's total lookup budget, budget[0] lines, is spent)."""
     head = next((part.strip() for part in text.splitlines() if part.strip()), "")
+    if not head:
+        return 0
     for i in range(after, len(raw_lines)):
-        if head and head in raw_lines[i]:
+        if budget[0] <= 0:
+            return 0
+        budget[0] -= 1
+        if head in raw_lines[i]:
             return i + 1
     return 0
 
@@ -584,9 +595,14 @@ def _runs_on_hosted(runs_on: object) -> bool:
     GitHub-hosted. An expression, self-hosted, a missing runs-on or any
     other shape is scanned (it may be the pool)."""
     labels = [runs_on] if isinstance(runs_on, str) else runs_on
-    if not isinstance(labels, list) or not labels:
+    if not isinstance(labels, list) or not labels or len(labels) > MAX_HOSTED_LABELS:
         return False
-    return all(isinstance(label, str) and _HOSTED_LABEL.fullmatch(label) for label in labels)
+    return all(
+        isinstance(label, str)
+        and len(label) <= MAX_HOSTED_LABEL_CHARS
+        and _HOSTED_LABEL.fullmatch(label)
+        for label in labels
+    )
 
 
 def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> WorkflowScan:
@@ -624,8 +640,13 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     raw = text.splitlines()
     findings: list[ToolUse] = []
     unread = ""
-    cursor = steps_seen = chars_seen = 0
+    cursor = steps_seen = chars_seen = jobs_seen = 0
+    budget = [MAX_LINE_LOOKUP_LINES]
     for job_id, job in doc["jobs"].items():
+        # Every job counts, skipped or not, so aliased jobs cannot run unbounded.
+        jobs_seen += 1
+        if jobs_seen > MAX_SCAN_STEPS:
+            return _scan_result(findings, "the workflow file is too large to scan")
         label = _job_label(job_id)
         if not isinstance(job, dict):
             unread = unread or f"job '{_escape_log_text(label)}' is not a mapping"
@@ -646,12 +667,14 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
                 chars_seen += len(text_)
                 if chars_seen > MAX_SCAN_CHARS:
                     return _scan_result(findings, "the workflow file is too large to scan")
-                line = _line_of(raw, text_, cursor)
+                missing = [
+                    tool for tool in tool_uses(text_) if not set(TOOL_NEEDS[tool]) <= declared
+                ]
+                if not missing:
+                    continue
+                line = _line_of(raw, text_, cursor, budget)
                 cursor = max(cursor, line)
-                for tool in tool_uses(text_):
-                    needs = TOOL_NEEDS[tool]
-                    if not set(needs) <= declared:
-                        findings.append(ToolUse(label, index, line, tool, needs))
+                findings.extend(ToolUse(label, index, line, tool, TOOL_NEEDS[tool]) for tool in missing)
     return _scan_result(findings, unread)
 
 
