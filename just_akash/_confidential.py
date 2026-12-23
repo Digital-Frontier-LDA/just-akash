@@ -172,6 +172,22 @@ _FIXED_REFUSALS = frozenset({RECEIPT_CREATE_ALREADY_EXISTS, CREATE_ALREADY_EXIST
 # upstream prose and reduced to its fixed classification.
 _FIXED_LOCAL_MESSAGES = frozenset(
     {
+        # The lease-shell transport's own errors (transport/lease_shell.py).
+        "the stdin channel never became ready (no ready marker from the remote command "
+        "within its deadline); nothing was sent",
+        "the stdin channel never became ready (no ready marker from the remote command); "
+        "nothing was sent",
+        "provider-proxy closed the session before the stdin channel was ready",
+        "the remote command exited before its stdin channel was ready",
+        "the provider reported a failure before stdin was ready",
+        "the session ended after the payload was sent, before the write was confirmed; "
+        "its outcome is unknown, so retry the inject",
+        "the provider reported a failure while writing stdin",
+        "the write was never confirmed (no completion marker or result)",
+        "provider-proxy closed the connection without sending a result (exit-code) frame; "
+        "the command's exit code is unknown. Re-run; if this persists the provider may be "
+        "closing the session early.",
+        "Cannot resolve provider hostUri: no provider address found in lease data.",
         "receipt SDL is not valid YAML",
         "receipt SDL must be a YAML mapping",
         "receipt placement group names must be scalar strings",
@@ -193,6 +209,32 @@ _FIXED_LOCAL_MESSAGES = frozenset(
     }
 )
 _FIXED_LOCAL_PATTERNS = (
+    # The lease-shell transport's own errors that carry a count, a time or the DSEQ.
+    re.compile(
+        r"Failed to re-authenticate after [0-9]+ attempts\."
+        r"( Check that AKASH_API_KEY is valid and the deployment is active\.)?"
+    ),
+    re.compile(
+        r"provider-proxy sent nothing for [0-9.e+-]+s\. The command may still be running on the "
+        r"container, or the provider may have stopped responding\. Raise recv_timeout in "
+        r"TransportConfig if the command is expected to stay silent for longer\."
+    ),
+    re.compile(
+        r"No leases found for deployment [0-9]{1,20}\. "
+        r"The deployment may not have an active lease yet\."
+    ),
+    re.compile(
+        r"Deployment [0-9]{1,20} has not reported any service in its lease status yet, so the "
+        r"target container cannot be inferred\. This usually means the deployment is still "
+        r"starting -- but note the Console API populates lease\.status\.services LAZILY, so it "
+        r"can stay empty even after a container is demonstrably running\. If you know which "
+        r"container you want, pass --service <name> \(CLI\) or service_name \(TransportConfig\) "
+        r"to skip inference entirely\."
+    ),
+    re.compile(
+        r"provider_proxy_url must use a TLS scheme \(https/wss\); got '(http|ws)?'\. "
+        r"A plaintext proxy endpoint is not supported\."
+    ),
     re.compile(r"SDL is not valid YAML: line \d+, column \d+"),
     re.compile(r"SDL is not valid YAML \(unknown location\)"),
     re.compile(r"Invalid --env #\d+: expected KEY=VALUE"),
