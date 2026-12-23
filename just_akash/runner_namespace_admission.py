@@ -83,6 +83,19 @@ WORKFLOW_PATH_PREFIX = ".github/workflows/"
 WORKFLOW_PATH_ENV = "ADMISSION_WORKFLOW_PATH"
 #: Environment variable carrying the workflow's text.
 WORKFLOW_TEXT_ENV = "ADMISSION_WORKFLOW_TEXT"
+#: Maximum length of one workflow file's text (chars) this scan will parse;
+#: beyond it the file is NOT CHECKED (a cap the parse must stay inside).
+MAX_WORKFLOW_TEXT_CHARS = 1_000_000
+#: Maximum raw bracket nesting ({ and [) the scan will parse; deeper
+#: documents risk the parser's own stack, so they are NOT CHECKED.
+MAX_YAML_NESTING_DEPTH = 100
+#: A YAML merge key anywhere in the text: its alias expansion is
+#: unbounded (a merge-key bomb hangs the caller's own admission step),
+#: so any file carrying one is NOT CHECKED before it is parsed.
+_MERGE_KEY_RE = re.compile(r"<<\s*:")
+#: A control character in text this module prints: it must be escaped or a
+#: raw newline could open a `::` workflow-command line in the job log.
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 #: This repo's reusable pool workflow, by path (any ref).
 POOL_WORKFLOW_BASENAMES = (
     ".github/workflows/runner-pool.yml",
@@ -94,51 +107,81 @@ POOL_OUTPUT = "runner-targets"
 
 
 def validate_workflow_path(path: str | None) -> str | None:
-    """GA D-20261223-112: accept only `.github/workflows/<name>.yml|.yaml`.
+    """GA D-20261223-112/136: accept only `.github/workflows/<name>.yml|.yaml`.
 
-    One segment under `.github/workflows/`; no '..', no leading '/', no
-    backslash, no NUL or newline. Returns None when the path is
+    An exact ALLOWLIST, not a denylist: one segment under
+    `.github/workflows/`, name made only of `[A-Za-z0-9_.-]`, not starting
+    with a hyphen, containing no '..', and nothing percent-encoded, quoted
+    or non-ASCII (so a later URL-decode or a contents-API query cannot
+    change what is read). A ref never lives inside the path — the fetch
+    takes it as its own parameter. Returns None when the path is
     acceptable, otherwise a reason that names the shape — never the path
     itself (#568).
     """
     if path is None or not path:
         return "no path given"
-    if "\0" in path:
-        return "the path contains a NUL byte"
-    if "\n" in path or "\r" in path:
-        return "the path contains a newline"
     if "\\" in path:
         return "the path contains a backslash"
-    if path.startswith("/"):
-        return "the path is absolute"
-    if ".." in path:
-        return "the path contains '..'"
+    if any(ord(char) < 0x20 or ord(char) > 0x7E for char in path):
+        return "the path contains a control or non-ASCII character"
     if not path.startswith(WORKFLOW_PATH_PREFIX):
         return "the path is not under .github/workflows/"
     name = path[len(WORKFLOW_PATH_PREFIX) :]
-    if not name or "/" in name:
+    if ".." in name:
+        return "the path contains '..'"
+    if "/" in name:
         return "the path is not a single file under .github/workflows/"
     for ext in (".yml", ".yaml"):
         if name.endswith(ext):
-            if len(name) == len(ext):
+            stem = name[: -len(ext)]
+            if not stem:
                 return "the workflow file name is empty"
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", stem):
+                return "the workflow file name contains a character outside [A-Za-z0-9_.-]"
+            if stem[0] == "-":
+                return "the workflow file name starts with a hyphen"
             return None
     return "the path does not end in .yml or .yaml"
 
 
-# (need name, pattern). `[ \t]+` — not `\s+` — because a newline after
-# `docker` starts a NEW command, it does not continue `docker build`.
+# (need name, pattern). `[ \t]+` — not `\s+` — because a bare newline after
+# `docker` starts a NEW command, it does not continue `docker build`
+# (a backslash-newline IS a continuation; it is joined before matching).
+#: One option placed before the subcommand: a flag token (`-x`, `--flag`,
+#: optionally `=value`), optionally followed by its bare value word.
+_OPT_UNIT = r"(?:--[A-Za-z][A-Za-z0-9-]*(?:=\S+)?|-[A-Za-z0-9]+)(?:[ \t]+\S+)?"
+#: Zero or more of those, each followed by the gap before the next token.
+_OPTS = rf"(?:{_OPT_UNIT}[ \t]+)*"
 NEED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "container image build",
-        re.compile(r"\b(?:docker|podman)[ \t]+(?:buildx[ \t]+(?:build|bake)|build)\b"),
+        re.compile(
+            r"\b(?:docker|podman)[ \t]+" + _OPTS + r"(?:buildx[ \t]+" + _OPTS
+            + r"(?:build|bake)|image[ \t]+build|build)\b"
+        ),
     ),
     ("container image build", re.compile(r"\bbuildah[ \t]+(?:bud|build)\b")),
-    ("docker/podman run", re.compile(r"\b(?:docker|podman)[ \t]+run\b")),
-    ("compose", re.compile(r"\b(?:docker|podman)[ \t]+compose\b")),
-    ("compose", re.compile(r"\b(?:docker|podman)-compose\b")),
+    (
+        "docker/podman run",
+        re.compile(r"\b(?:docker|podman)[ \t]+" + _OPTS + r"(?:container[ \t]+run|run)\b"),
+    ),
+    # Compose only with a subcommand that creates a namespace: `version` and
+    # `config` are clean, and a FILENAME (docker-compose.yml) is clean too.
+    (
+        "compose",
+        re.compile(
+            r"\b(?:docker|podman)[ \t]+compose[ \t]+" + _OPTS + r"(?:up|run|start|build)\b"
+        ),
+    ),
+    (
+        "compose",
+        re.compile(
+            r"\b(?:docker|podman)-compose[ \t]+" + _OPTS + r"(?:up|run|start|build)\b"
+        ),
+    ),
     ("compose", re.compile(r"\bcompose[ \t]+(?:up|run|start)\b")),
-    ("testcontainers", re.compile(r"\btestcontainers\b")),
+    # An uninstall of the package creates no namespace.
+    ("testcontainers", re.compile(r"(?<!uninstall[ \t])\btestcontainers\b")),
     ("unshare", re.compile(r"\bunshare[ \t]+(?:-[A-Za-z][A-Za-z0-9]*|--[A-Za-z][\w-]*)")),
 )
 
@@ -203,11 +246,17 @@ def _not_checked(reason: str) -> WorkflowScan:
     return WorkflowScan(checked=False, not_checked_reason=reason)
 
 
+def _escape_log_text(value: str) -> str:
+    """Escape control chars so a printed value cannot open a `::` command line."""
+    return _CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", value)
+
+
 def _not_visible_step(job_id: str, index: int, step: object) -> str:
     """Why a consumer step was not scanned — an action, or no run text."""
     if isinstance(step, dict) and isinstance(step.get("uses"), str):
-        return f"job '{job_id}' step {index} uses {step['uses']}"
-    return f"job '{job_id}' step {index}"
+        uses = _escape_log_text(step["uses"])
+        return f"job '{_escape_log_text(job_id)}' step {index} uses {uses}"
+    return f"job '{_escape_log_text(job_id)}' step {index}"
 
 
 def _pool_call_reference(uses: object) -> str | None:
@@ -259,13 +308,88 @@ def _runs_on_class(runs_on: object, pool_ref: str) -> str:
     return "plain"
 
 
+def _shell_visible_text(text: str) -> str:
+    """The command text of a run block: quoted strings and comments removed.
+
+    A single- or double-quoted string is DATA — an echo argument, a test
+    label, a filename — not a command, and a `#` outside quotes starts a
+    comment to end of line. Both are dropped so a mention of a tool inside
+    them is not a match (a false refusal costs a legitimate job its pool).
+    A command substitution INSIDE quotes (`echo "$(docker run ...)"`) is a
+    deliberate blind spot — see the module docstring; an unquoted
+    `$(docker run ...)` is still scanned and still matches.
+    """
+    out: list[str] = []
+    in_single = in_double = in_comment = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                out.append(ch)
+            i += 1
+        elif in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+        elif in_double:
+            if ch == "\\" and i + 1 < len(text) and text[i + 1] in ('"', "\\"):
+                i += 2
+            else:
+                if ch == '"':
+                    in_double = False
+                i += 1
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#":
+                in_comment = True
+            else:
+                out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _max_bracket_depth(text: str) -> int:
+    """Peak nesting of `[`/`{` in the raw text (strings over-count; safe)."""
+    depth = peak = 0
+    for ch in text:
+        if ch in "[{":
+            depth += 1
+            if depth > peak:
+                peak = depth
+        elif ch in "]}":
+            depth -= 1
+    return peak
+
+
+def _hands_runner_targets_to_nested(job: dict[str, object], pool_ref: str) -> bool:
+    """True when a job hands the pool's runner-targets to a nested reusable
+    workflow via `with:` — the nested file's steps cannot be read here, so
+    the job is named as not read rather than silently skipped."""
+    uses = job.get("uses")
+    if not isinstance(uses, str) or _pool_call_reference(uses) is not None:
+        return False
+    with_ = job.get("with")
+    if not isinstance(with_, dict):
+        return False
+    return any(isinstance(value, str) and pool_ref in value for value in with_.values())
+
+
 def detect_namespace_needs(text: str) -> tuple[str, ...]:
     """Names of the named namespace needs found in one unit of step text.
 
     Deduplicated, in the canonical need order. Empty text finds nothing.
+    Quoted strings and shell comments are dropped first (a mention inside
+    them is not a command), and a backslash-newline continuation is joined
+    before matching — it does not start a new command.
     """
     if not text:
         return ()
+    text = re.sub(r"\\\r?\n", " ", _shell_visible_text(text))
     found = [name for name, pattern in NEED_PATTERNS if pattern.search(text)]
     return tuple(sorted(dict.fromkeys(found), key=_NEED_ORDER.index))
 
@@ -314,21 +438,40 @@ def admit_job(steps: Iterable[str | dict[str, object]] | None) -> AdmissionDecis
 def admit_workflow(text: str | None) -> WorkflowScan:
     """Scan one caller workflow file's text for pool consumers needing namespaces.
 
-    GA D-20261223-112: the caller passes only the PATH of its own workflow
-    file; a workflow step (a later, separate PR) fetches that file at
-    github.sha with the job token and hands its TEXT here. The text is
+    GA D-20261223-112/136: the caller passes only the PATH of its own
+    workflow file; a workflow step (a later, separate PR) fetches that file
+    at github.sha with the job token and hands its TEXT here. The text is
     data: it is parsed with `yaml.safe_load` and nothing in it is executed.
     The scan finds the one job that calls this repo's runner-pool
     workflow (any ref) and looks only at the jobs whose `runs-on`
-    references that pool job's `runner-targets` output. It never claims
-    more than "this file has a job that calls the pool": the called
-    workflow cannot know the caller's job names.
+    references that pool job's `runner-targets` output.
+
+    GA D-20261223-136 Q1: a need PROVEN in any tied consumer REFUSES, no
+    matter what else could not be read. NOT CHECKED — naming exactly what
+    was not read (action-only consumers, untieable runs-on jobs, a
+    runner-targets hand-off to a nested reusable workflow) — only when no
+    need was proven and something could not be read. It never claims more
+    than "this file has a job that calls the pool": the called workflow
+    cannot know the caller's job names.
     """
     if text is None or not text.strip():
         return _not_checked("no workflow file text was given")
+    if len(text) > MAX_WORKFLOW_TEXT_CHARS:
+        return _not_checked("the workflow file text is too large to scan")
+    if _MERGE_KEY_RE.search(text):
+        return _not_checked(
+            "the workflow file uses a YAML merge key ('<<'), whose alias expansion "
+            "this scan refuses to bound"
+        )
+    if _max_bracket_depth(text) > MAX_YAML_NESTING_DEPTH:
+        return _not_checked("the workflow file is nested too deeply to scan")
     try:
         doc = yaml.safe_load(text)
-    except yaml.YAMLError:
+    except Exception:
+        # ANY exception from the parse — a YAMLError, or the ValueError,
+        # KeyError or AttributeError the safe constructors raise on a bad
+        # tag or value, or a RecursionError from a deep document — is
+        # NOT CHECKED, never a traceback.
         return _not_checked("the workflow file is not valid YAML")
     if not isinstance(doc, dict):
         return _not_checked("the workflow file is not a YAML mapping")
@@ -347,30 +490,50 @@ def admit_workflow(text: str | None) -> WorkflowScan:
         return _not_checked("two or more jobs in this file call runner-pool.yml")
     pool_ref = f"needs.{pool_jobs[0]}.outputs.{POOL_OUTPUT}"
     consumers: list[str] = []
-    untied: list[str] = []
+    not_read: list[str] = []
     for job_id, job in jobs.items():
         if job_id == pool_jobs[0]:
+            continue
+        if _hands_runner_targets_to_nested(job, pool_ref):
+            not_read.append(
+                f"job '{_escape_log_text(job_id)}' hands the pool's runner-targets to a "
+                "nested reusable workflow via 'with:'; that file's steps were not read"
+            )
             continue
         which = _runs_on_class(job.get("runs-on"), pool_ref)
         if which == "consumer":
             consumers.append(job_id)
         elif which == "untieable":
-            untied.append(f"job '{job_id}' runs-on is computed and cannot be tied to the pool job")
-    if untied:
-        return _not_checked("; ".join(untied))
+            not_read.append(
+                f"job '{_escape_log_text(job_id)}' runs-on is computed and cannot be tied "
+                "to the pool job; its steps were not read"
+            )
+    return _scan_consumer_jobs(jobs, consumers, not_read)
+
+
+def _scan_consumer_jobs(
+    jobs: dict[str, dict[str, object]], consumers: list[str], not_read: list[str]
+) -> WorkflowScan:
+    """Scan EVERY tied consumer; a proven need in any of them refuses (Q1).
+
+    `not_read` accumulates what a file read cannot see; it becomes the
+    NOT CHECKED reason only when no consumer proved a need.
+    """
     if not consumers:
+        if not_read:
+            reason = "no consumer job tied to the pool was found; not read: " + "; ".join(not_read)
+            return _not_checked(reason)
         return _not_checked("no consumer job found (no job's runs-on references the pool output)")
-    return _scan_consumer_jobs(jobs, consumers)
-
-
-def _scan_consumer_jobs(jobs: dict[str, dict[str, object]], consumers: list[str]) -> WorkflowScan:
-    """Scan only the consumer jobs' steps; note what a file read cannot see."""
     job_needs: list[JobNeed] = []
     not_visible: list[str] = []
     for job_id in consumers:
         steps = jobs[job_id].get("steps")
         if not isinstance(steps, list) or not steps:
-            return _not_checked(f"consumer job '{job_id}' has no visible run steps to scan")
+            not_read.append(
+                f"consumer job '{_escape_log_text(job_id)}' has no visible run steps to scan; "
+                "its commands were not read"
+            )
+            continue
         visible: list[str] = []
         for index, step in enumerate(steps, start=1):
             texts = step_command_texts(step)
@@ -379,14 +542,27 @@ def _scan_consumer_jobs(jobs: dict[str, dict[str, object]], consumers: list[str]
             else:
                 not_visible.append(_not_visible_step(job_id, index, step))
         if not visible:
-            return _not_checked(f"consumer job '{job_id}' has no visible run steps to scan")
+            not_read.append(
+                f"consumer job '{_escape_log_text(job_id)}' has only action or non-run steps; "
+                "its commands were not read"
+            )
+            continue
         needs = detect_namespace_needs("\n".join(visible))
         if needs:
             job_needs.append(JobNeed(job=job_id, needs=needs))
+    if job_needs:
+        return WorkflowScan(
+            checked=True,
+            consumers=tuple(consumers),
+            job_needs=tuple(job_needs),
+            not_visible=tuple(not_visible),
+        )
+    if not_read:
+        return _not_checked("; ".join(not_read))
     return WorkflowScan(
         checked=True,
         consumers=tuple(consumers),
-        job_needs=tuple(job_needs),
+        job_needs=(),
         not_visible=tuple(not_visible),
     )
 
@@ -394,7 +570,8 @@ def _scan_consumer_jobs(jobs: dict[str, dict[str, object]], consumers: list[str]
 def workflow_refusal_message(job_needs: Iterable[JobNeed]) -> str:
     """The refusal for a workflow scan: names every need and the job that needs it."""
     named = "; ".join(
-        f"job '{job_need.job}' needs " + ", ".join(f"`{name}`" for name in job_need.needs)
+        f"job '{_escape_log_text(job_need.job)}' needs "
+        + ", ".join(f"`{name}`" for name in job_need.needs)
         for job_need in job_needs
     )
     return (
@@ -461,7 +638,7 @@ def _main_workflow(path: str | None, text_file: str | None, text_env: str | None
             with open(out, "a", encoding="utf-8") as fh:
                 fh.write(f"failure_reason={FAILURE_REASON}\n")
         return REFUSAL_EXIT
-    names = ", ".join(f"'{job_id}'" for job_id in scan.consumers)
+    names = ", ".join(f"'{_escape_log_text(job_id)}'" for job_id in scan.consumers)
     print(
         f"no namespace need found in the visible steps of the pool consumer job(s) {names} "
         "(a file read cannot see inside scripts, composite actions, or images)"

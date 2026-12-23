@@ -763,7 +763,9 @@ def test_cli_workflow_mode_not_checked_lines(capsys, monkeypatch):
 
 # GA D-20261223-136 Q1, at the CLI: a proven need in a tied consumer is a
 # refusal (exit 3) even when another job's runs-on cannot be tied.
-def test_cli_workflow_mode_refuses_a_tied_need_despite_an_untieable_job(tmp_path, capsys, monkeypatch):
+def test_cli_workflow_mode_refuses_a_tied_need_despite_an_untieable_job(
+    tmp_path, capsys, monkeypatch
+):
     for env in (rna.WORKFLOW_PATH_ENV, rna.WORKFLOW_TEXT_ENV):
         monkeypatch.delenv(env, raising=False)
     fixture = tmp_path / "ci.yml"
@@ -777,7 +779,8 @@ def test_cli_workflow_mode_refuses_a_tied_need_despite_an_untieable_job(tmp_path
     )
     out = tmp_path / "gh_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
-    code = rna.main(["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)])
+    args = ["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]
+    code = rna.main(args)
     assert code == rna.REFUSAL_EXIT
     err = capsys.readouterr().err
     assert "REFUSED at admission" in err
@@ -785,7 +788,9 @@ def test_cli_workflow_mode_refuses_a_tied_need_despite_an_untieable_job(tmp_path
     assert out.read_text() == "failure_reason=JOB_REQUIRES_NAMESPACES\n"
 
 
-def test_cli_workflow_mode_output_never_opens_a_workflow_command_line(tmp_path, capsys, monkeypatch):
+def test_cli_workflow_mode_output_never_opens_a_workflow_command_line(
+    tmp_path, capsys, monkeypatch
+):
     for env in (rna.WORKFLOW_PATH_ENV, rna.WORKFLOW_TEXT_ENV):
         monkeypatch.delenv(env, raising=False)
     fixture = tmp_path / "ci.yml"
@@ -800,9 +805,8 @@ def test_cli_workflow_mode_output_never_opens_a_workflow_command_line(tmp_path, 
         ),
         encoding="utf-8",
     )
-    assert (
-        rna.main(["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]) == 0
-    )
+    args = ["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]
+    assert rna.main(args) == 0
     out = capsys.readouterr().out
     assert not any(line.startswith("::") for line in out.splitlines())
     assert "\n::error" not in out
@@ -823,7 +827,8 @@ def test_cli_workflow_mode_prints_the_not_visible_lines(tmp_path, capsys, monkey
         ),
         encoding="utf-8",
     )
-    assert rna.main(["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]) == 0
+    args = ["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]
+    assert rna.main(args) == 0
     out = capsys.readouterr().out
     assert any(line.startswith("not visible to this scan:") for line in out.splitlines())
     assert "actions/checkout@v4" in out
