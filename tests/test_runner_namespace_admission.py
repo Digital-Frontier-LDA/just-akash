@@ -6,7 +6,10 @@ resources stanza (cpu, memory, storage) can grant the capability. The
 module holds three checks:
 
 * (a) `check_declared` — BEFORE any lease: a declared need list against the
-  fixed need names and against what the pool can give (today: none).
+  fixed need names and against what the pool can give. The namespace and
+  device needs: none of them today. The resource needs — memory:8G,
+  disk:20G (a byte amount) and exec-tmp — admit here: the job's SDL
+  profile decides, and the in-lease probe verifies.
 * (b) `probe_runner` — FIRST in the lease: which needs THIS runner really
   has, each by a direct check with a short timeout.
 * (c) `scan_workflow` — one text rule over the caller's workflow file: a
@@ -19,6 +22,7 @@ module holds three checks:
 
 from __future__ import annotations
 
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -43,22 +47,46 @@ def _block_wf(cmd: str) -> str:
 
 @pytest.fixture
 def probe_env(monkeypatch, tmp_path):
-    """A deterministic probe: fake unshare outcomes, devices, memory, tmpdir."""
-    state = {"returncode": {}, "raise": {}, "access": True, "exists": True, "mem": 1073741824}
+    """A deterministic probe: fake unshare outcomes, devices, memory, disk,
+    tmpdir. Every knob can also make a check fail, so the fail-closed rule
+    (could not test -> absent) is testable per check."""
+    state = {
+        "returncode": {},
+        "raise": {},
+        "access": True,
+        "access_error": None,
+        "exists": True,
+        "exists_error": None,
+        "mem": 1073741824,
+        "disk": 20 * 1024**3,
+    }
     calls: list = []
 
     def fake_run(cmd, **kw):
         calls.append((list(cmd), kw))
-        if cmd[1] in state["raise"]:
-            raise state["raise"][cmd[1]]
-        return subprocess.CompletedProcess(cmd, state["returncode"].get(cmd[1], 0))
+        # unshare is keyed by its flag; the exec-tmp script by its path.
+        key = cmd[1] if len(cmd) > 1 and cmd[0] == "unshare" else cmd[0]
+        if key in state["raise"]:
+            raise state["raise"][key]
+        return subprocess.CompletedProcess(cmd, state["returncode"].get(key, 0))
+
+    def fake_access(*a, **k):
+        if state["access_error"] is not None:
+            raise state["access_error"]
+        return state["access"]
+
+    def fake_exists(p):
+        if state["exists_error"] is not None:
+            raise state["exists_error"]
+        return state["exists"]
 
     monkeypatch.setattr("subprocess.run", fake_run)
-    monkeypatch.setattr("os.access", lambda *a, **k: state["access"])
-    monkeypatch.setattr("os.path.exists", lambda p: state["exists"])
+    monkeypatch.setattr("os.access", fake_access)
+    monkeypatch.setattr("os.path.exists", fake_exists)
     monkeypatch.setattr(rna, "_free_memory_bytes", lambda: state["mem"])
+    monkeypatch.setattr(rna, "_workspace_free_bytes", lambda: state["disk"], raising=False)
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    return SimpleNamespace(state=state, calls=calls)
+    return SimpleNamespace(state=state, calls=calls, tmpdir=str(tmp_path))
 
 
 # --------------------------------------------------------------------------
@@ -79,14 +107,43 @@ class TestCheckDeclared:
         for name in rna.KNOWN_NEEDS:
             assert name in decision.reason
 
-    def test_every_known_need_refuses_today(self):
-        # The pool can give none of the needs today, so every one refuses.
+    def test_every_need_the_pool_cannot_give_refuses_today(self):
+        # The pool can give none of the namespace and device needs today.
         for name in rna.KNOWN_NEEDS:
+            if name in rna.POOL_CAN_GIVE:
+                continue
             decision = rna.check_declared([name])
             assert not decision.admitted, name
             assert f"the runner pool can't give '{name}'" in decision.reason
             assert "CAP_SYS_ADMIN" in decision.reason
             assert "ubuntu-latest" in decision.reason
+
+    def test_memory_disk_and_exec_tmp_admit_before_the_lease(self):
+        # These three are what the job's SDL profile (and the in-lease
+        # probe) decides: they admit BEFORE any lease.
+        assert rna.check_declared(["memory:8G", "disk:20G", "exec-tmp"]).admitted
+        assert rna.check_declared(["exec-tmp"]).admitted
+        assert rna.check_declared(["memory:1M", "disk:256M"]).admitted
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "memory",
+            "disk",
+            "memory:lots",
+            "memory:0G",
+            "disk:0M",
+            "memory:8K",
+            "memory:8 GB",
+            "exec-tmp:8G",
+            "kvm:8G",
+        ],
+    )
+    def test_a_malformed_amount_refuses(self, bad):
+        decision = rna.check_declared([bad])
+        assert not decision.admitted, bad
+        assert "malformed need" in decision.reason
+        assert bad in decision.reason
 
     def test_a_need_the_pool_can_give_admits(self, monkeypatch):
         monkeypatch.setattr(rna, "POOL_CAN_GIVE", frozenset({"kvm"}))
@@ -94,6 +151,20 @@ class TestCheckDeclared:
         decision = rna.check_declared(["kvm", "fuse"])
         assert not decision.admitted
         assert "can't give 'fuse'" in decision.reason
+
+
+class TestParseAmount:
+    def test_an_integer_gigabyte_or_megabyte(self):
+        assert rna.parse_amount("8G") == 8 * 1024**3
+        assert rna.parse_amount("20G") == 20 * 1024**3
+        assert rna.parse_amount("256M") == 256 * 1024**2
+        assert rna.parse_amount("1M") == 1024**2
+
+    @pytest.mark.parametrize(
+        "bad", ["", "lots", "0G", "0M", "8", "8K", "8k", "-8G", "1.5G", "G", "GB", "8 G"]
+    )
+    def test_everything_else_is_none(self, bad):
+        assert rna.parse_amount(bad) is None
 
 
 # --------------------------------------------------------------------------
@@ -110,22 +181,34 @@ class TestProbe:
             "kvm": True,
             "fuse": True,
             "docker-socket": True,
+            "exec-tmp": True,
         }
         assert result.free_memory_bytes == 1073741824
+        assert result.workspace_free_bytes == 20 * 1024**3
         assert result.tmpdir_executable is True
         # Each namespace need by its own direct check, with a short timeout.
-        assert [cmd for cmd, _ in probe_env.calls] == [
+        assert [cmd for cmd, _ in probe_env.calls if cmd[0] == "unshare"] == [
             ["unshare", "-m", "true"],
             ["unshare", "-U", "true"],
         ]
         for _, kw in probe_env.calls:
             assert kw["timeout"] == rna.PROBE_TIMEOUT_S
+        # exec-tmp is a real exec test: one script, written into TMPDIR,
+        # run, and deleted again.
+        script = os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
+        assert [cmd for cmd, _ in probe_env.calls if cmd[0] != "unshare"] == [[script]]
+        with pytest.raises(FileNotFoundError):
+            os.stat(script)
 
     def test_every_need_reported_absent(self, probe_env):
         probe_env.state["returncode"] = {"-m": 1, "-U": 1}
         probe_env.state["access"] = False
         probe_env.state["exists"] = False
         probe_env.state["mem"] = 0
+        probe_env.state["disk"] = 0
+        probe_env.state["raise"][
+            os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
+        ] = PermissionError("noexec mount")
         result = rna.probe_runner()
         assert set(result.needs) == {
             "mount-namespace",
@@ -133,9 +216,11 @@ class TestProbe:
             "kvm",
             "fuse",
             "docker-socket",
+            "exec-tmp",
         }
         assert all(present is False for present in result.needs.values())
         assert result.free_memory_bytes == 0
+        assert result.workspace_free_bytes == 0
         assert result.tmpdir_executable is False
 
     def test_a_need_without_a_direct_check_is_absent(self, probe_env):
@@ -158,6 +243,67 @@ class TestProbe:
         assert result.needs["mount-namespace"] is False
         assert result.needs["user-namespace"] is False
         assert result.needs["kvm"] is True  # the device checks still ran
+
+    def test_a_kvm_check_that_cannot_test_is_absent(self, probe_env):
+        # The rule for every probe check: if it could not test, it reports
+        # ABSENT (a failure), never present.
+        probe_env.state["access_error"] = OSError("cannot stat /dev/kvm")
+        result = rna.probe_runner()
+        assert result.needs["kvm"] is False
+        assert result.needs["docker-socket"] is True  # the other checks still ran
+
+    def test_a_fuse_check_that_cannot_test_is_absent(self, probe_env):
+        probe_env.state["exists_error"] = OSError("cannot stat /dev/fuse")
+        result = rna.probe_runner()
+        assert result.needs["fuse"] is False
+        assert result.needs["kvm"] is True
+
+    def test_a_docker_socket_check_that_cannot_test_is_absent(self, probe_env):
+        probe_env.state["exists_error"] = OSError("cannot stat the socket")
+        result = rna.probe_runner()
+        assert result.needs["docker-socket"] is False
+        assert result.needs["kvm"] is True
+
+    def test_a_memory_reading_that_cannot_be_made_is_missing(self, probe_env, capsys):
+        probe_env.state["mem"] = 0
+        code = rna.main(["probe", "--require", "memory:1M"])
+        assert code == rna.REFUSAL_EXIT
+        assert "missing: memory:1M" in capsys.readouterr().err
+
+    def test_a_disk_reading_that_cannot_be_made_is_missing(self, probe_env, capsys):
+        probe_env.state["disk"] = 0
+        code = rna.main(["probe", "--require", "disk:1M"])
+        assert code == rna.REFUSAL_EXIT
+        assert "missing: disk:1M" in capsys.readouterr().err
+
+    def test_the_exec_tmp_check_writes_runs_and_deletes_a_script(self, probe_env):
+        # A REAL exec test, not an os.access on the directory (that passes
+        # on a noexec mount): write a tiny executable shell script into
+        # TMPDIR, run it with a short timeout, delete it.
+        result = rna.probe_runner()
+        assert result.tmpdir_executable is True
+        script = os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
+        assert [cmd for cmd, _ in probe_env.calls if cmd[0] != "unshare"] == [[script]]
+        with pytest.raises(FileNotFoundError):
+            os.stat(script)
+
+    def test_an_exec_tmp_that_cannot_run_is_absent(self, probe_env):
+        # Any error of the real exec test is absent: a noexec-style
+        # permission error, a timeout, a non-zero exit.
+        script = os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
+        for failure in (
+            {script: PermissionError("noexec mount")},
+            {script: subprocess.TimeoutExpired(script, rna.PROBE_TIMEOUT_S)},
+        ):
+            probe_env.state["raise"] = dict(failure)
+            assert rna.probe_runner().tmpdir_executable is False
+        probe_env.state["raise"] = {}
+        probe_env.state["returncode"] = {script: 1}
+        assert rna.probe_runner().tmpdir_executable is False
+
+    def test_a_missing_tmpdir_is_absent(self, probe_env, monkeypatch, tmp_path):
+        monkeypatch.setenv("TMPDIR", str(tmp_path / "no-such-dir"))
+        assert rna.probe_runner().tmpdir_executable is False
 
 
 class TestProbeCli:
@@ -195,11 +341,140 @@ class TestProbeCli:
         assert code == rna.REFUSAL_EXIT
         assert "missing: container-build" in capsys.readouterr().err
 
+    def test_require_memory_refuses_when_free_memory_is_below(self, probe_env, capsys):
+        probe_env.state["mem"] = 1024**3  # 1G free is below 8G
+        code = rna.main(["probe", "--require", "memory:8G"])
+        assert code == rna.REFUSAL_EXIT
+        assert "missing: memory:8G" in capsys.readouterr().err
+
+    def test_require_memory_admits_when_free_memory_is_above(self, probe_env, capsys):
+        probe_env.state["mem"] = 9 * 1024**3
+        code = rna.main(["probe", "--require", "memory:8G"])
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "have memory:8G" in out
+        assert "free memory:" in out
+
+    def test_require_disk_refuses_when_the_workspace_free_space_is_below(
+        self, probe_env, capsys
+    ):
+        probe_env.state["disk"] = 1024**3  # 1G free is below 20G
+        code = rna.main(["probe", "--require", "disk:20G"])
+        assert code == rna.REFUSAL_EXIT
+        assert "missing: disk:20G" in capsys.readouterr().err
+
+    def test_require_disk_admits_when_the_workspace_free_space_is_above(
+        self, probe_env, capsys
+    ):
+        probe_env.state["disk"] = 21 * 1024**3
+        code = rna.main(["probe", "--require", "disk:20G"])
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "have disk:20G" in out
+        assert "free disk on workspace:" in out
+
+    def test_require_exec_tmp_when_the_runner_can_run_a_script(self, probe_env, capsys):
+        code = rna.main(["probe", "--require", "exec-tmp"])
+        assert code == 0
+        assert "have exec-tmp" in capsys.readouterr().out
+
+    def test_require_exec_tmp_refuses_when_the_runner_cannot(self, probe_env, capsys):
+        probe_env.state["raise"][
+            os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
+        ] = PermissionError("noexec mount")
+        code = rna.main(["probe", "--require", "exec-tmp"])
+        assert code == rna.REFUSAL_EXIT
+        assert "missing: exec-tmp" in capsys.readouterr().err
+
+    def test_a_malformed_amount_is_bad_input(self, probe_env, capsys):
+        for bad in ("memory", "memory:lots", "memory:0G", "disk", "disk:0M", "exec-tmp:8G"):
+            code = rna.main(["probe", "--require", bad])
+            assert code == rna.BAD_INPUT_EXIT, bad
+            assert "malformed need" in capsys.readouterr().err
+
+
+class TestWorkspaceDisk:
+    def test_the_disk_check_measures_github_workspace_else_cwd(self, monkeypatch, tmp_path):
+        seen = []
+
+        def fake_disk_usage(path):
+            seen.append(path)
+            return SimpleNamespace(total=1, used=0, free=1234)
+
+        monkeypatch.setattr(rna.shutil, "disk_usage", fake_disk_usage)
+        monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+        assert rna._workspace_free_bytes() == 1234
+        assert seen == [str(tmp_path)]
+        monkeypatch.delenv("GITHUB_WORKSPACE")
+        monkeypatch.setattr(rna.os, "getcwd", lambda: "/a/cwd")
+        assert rna._workspace_free_bytes() == 1234
+        assert seen == [str(tmp_path), "/a/cwd"]
+
+    def test_a_workspace_that_cannot_be_measured_reads_as_zero(self, monkeypatch, tmp_path):
+        # Fail closed: an unmeasurable workspace is 0 free bytes, never more.
+        monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path / "no-such-dir"))
+        assert rna._workspace_free_bytes() == 0
+
 
 # --------------------------------------------------------------------------
 # (c) the one text rule: a tool word counts only as the first word of a
 # simple command
 # --------------------------------------------------------------------------
+# The two real jobs that started #398, as caller workflow steps: a
+# build-smoke step and a build-and-deploy step. Named for what they are —
+# no repository or job names.
+
+
+_BUILD_SMOKE_STEP = (
+    'docker build -t app:smoke .\n'
+    'docker run --rm --entrypoint python app:smoke -c "import app"'
+)
+_BUILD_AND_DEPLOY_STEP = 'docker build -t "$IMAGE" .\ndocker push "$IMAGE"'
+
+
+class TestTheTwoCallerJobsFromTheIncident:
+    def _smoke(self) -> str:
+        return _block_wf(_BUILD_SMOKE_STEP)
+
+    def _deploy(self) -> str:
+        return _block_wf(_BUILD_AND_DEPLOY_STEP)
+
+    def test_a_build_smoke_step_refuses_without_a_declaration_and_names_file_job_step_line(self):
+        scan = rna.scan_workflow(self._smoke())
+        assert scan.checked
+        assert scan.refused
+        finding = scan.findings[0]
+        assert (finding.job, finding.step, finding.line, finding.tool) == ("work", 1, 5, "docker")
+        message = rna.refusal_message(".github/workflows/ci.yml", scan.findings)
+        for named in (".github/workflows/ci.yml", "'work'", "step 1", "line 5", "'docker'"):
+            assert named in message
+
+    def test_a_build_and_deploy_step_refuses_without_a_declaration_and_names_file_job_step_line(
+        self,
+    ):
+        scan = rna.scan_workflow(self._deploy())
+        assert scan.checked
+        assert scan.refused
+        finding = scan.findings[0]
+        assert (finding.job, finding.step, finding.line, finding.tool) == ("work", 1, 5, "docker")
+        message = rna.refusal_message(".github/workflows/ci.yml", scan.findings)
+        for named in (".github/workflows/ci.yml", "'work'", "step 1", "line 5", "'docker'"):
+            assert named in message
+
+    def test_the_needs_the_pool_cannot_give_refuse_at_check_declared_and_the_scan(self):
+        # RUNNER_POOL_DECLARES_NEEDS=container-build,container-run: both
+        # layers refuse. The declaration itself is a need the pool can't
+        # give (check_declared, before any lease), and the scan still finds
+        # the tool's third need undeclared.
+        declared = ("container-build", "container-run")
+        decision = rna.check_declared(declared)
+        assert not decision.admitted
+        assert "the runner pool can't give 'container-build'" in decision.reason
+        for text in (self._smoke(), self._deploy()):
+            scan = rna.scan_workflow(text, frozenset(declared))
+            assert scan.checked
+            assert scan.refused
+            assert scan.findings[0].tool == "docker"
 
 
 class TestToolUses:
