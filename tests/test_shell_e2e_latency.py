@@ -1,0 +1,258 @@
+"""#391: a spent 30s budget is a PROVIDER-LATENCY outcome, not an exec defect.
+
+Ruling D-20261223-099: when a lease-shell exec call in the E2E hits its timeout,
+the run must fail with a distinct, named outcome saying the provider did not
+answer within the budget — command label and budget, never command output or env
+values — separate from a real exec failure (non-zero exit, bad output, transport
+error). No retry, no budget change.
+
+The E2E it covers needs live Akash credentials, so the claim is tested two ways:
+the translation (timeout => typed outcome; real failure => untouched) as a unit,
+and `main()` driven to the step-4 exec with a scripted `subprocess.run` — exactly
+the #389 failure mode, a `stat` the provider simply did not answer in time.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+
+import pytest
+
+from just_akash import test_shell_e2e as shell_e2e
+from just_akash.test_shell_e2e import ProviderLatencyTimeout, run_labeled
+
+#: The dseq of the run that failed on #389.
+_DSEQ = "1789770299555"
+
+
+def test_a_spent_budget_is_the_latency_outcome(monkeypatch):
+    """A TimeoutExpired from the transport becomes the typed latency outcome,
+    carrying the command label and the budget."""
+
+    def _hangs(argv, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="just-akash exec", timeout=30)
+
+    monkeypatch.setattr(shell_e2e.subprocess, "run", _hangs)
+    with pytest.raises(ProviderLatencyTimeout) as exc_info:
+        run_labeled(
+            shell_e2e._cmd_exec("stat -c %a /tmp/e2e-test.env", _DSEQ),
+            operation="exec: stat -c %a /tmp/e2e-test.env",
+            timeout=30,
+        )
+    e = exc_info.value
+    assert e.operation == "exec: stat -c %a /tmp/e2e-test.env"
+    assert e.budget_s == 30
+    assert str(e) == (
+        "provider latency: exec: stat -c %a /tmp/e2e-test.env did not answer within the 30s budget"
+    )
+    # The TimeoutExpired is replaced, not chained under the typed outcome: it
+    # carries the partial output flushed before the kill, and the outcome exists
+    # precisely to report the budget with no output.
+    assert e.__cause__ is None
+
+
+def test_the_latency_outcome_never_carries_output_or_env_values(monkeypatch):
+    """The TimeoutExpired CARRIES partial output flushed before the kill. The
+    typed outcome reports label and budget only — never that output, never env
+    values, even when the hung command's partial streams held them."""
+
+    def _hangs(argv, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd="just-akash exec",
+            timeout=30,
+            output="PARTIAL_OUTPUT=must_not_appear\n",
+            stderr="PARTIAL_STDERR=must_not_appear\n",
+        )
+
+    monkeypatch.setattr(shell_e2e.subprocess, "run", _hangs)
+    with pytest.raises(ProviderLatencyTimeout) as exc_info:
+        run_labeled(
+            shell_e2e._cmd_exec("cat /tmp/e2e-test.env", _DSEQ),
+            operation="exec: cat /tmp/e2e-test.env",
+            timeout=30,
+        )
+    rendered = str(exc_info.value)
+    for token in ("must_not_appear", "PARTIAL_OUTPUT", "PARTIAL_STDERR"):
+        assert token not in rendered, f"{token!r} leaked into: {rendered!r}"
+
+
+def test_a_real_exec_failure_is_not_the_latency_outcome(monkeypatch):
+    """A non-zero exit is a real exec failure: it passes through untouched, so
+    the verdicts that judge it (rc, output) still get their evidence."""
+    result = subprocess.CompletedProcess(
+        ["just-akash", "exec"], returncode=1, stdout="", stderr="provider error"
+    )
+    monkeypatch.setattr(shell_e2e.subprocess, "run", lambda *a, **k: result)
+    assert (
+        run_labeled(
+            shell_e2e._cmd_exec("stat -c %a /tmp/e2e-test.env", _DSEQ),
+            operation="exec: stat -c %a /tmp/e2e-test.env",
+            timeout=30,
+        )
+        is result
+    )
+
+
+def test_a_transport_error_is_not_the_latency_outcome(monkeypatch):
+    """A transport error (no process answer at all) is a real failure, not
+    latency — it passes through untouched."""
+
+    def _missing(argv, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(shell_e2e.subprocess, "run", _missing)
+    with pytest.raises(FileNotFoundError):
+        run_labeled(
+            shell_e2e._cmd_exec("echo hello from lease-shell", _DSEQ),
+            operation="exec: echo hello from lease-shell",
+            timeout=30,
+        )
+
+
+def test_every_lease_shell_exec_and_inject_call_translates_its_own_timeout():
+    """⛔ THE WIRING, NOT THE SAMPLE. Driving main() to step 4 proves the echo
+    exec; the inject, cat and stat calls are only reached when the run is going
+    well. So assert the structure: every `_cmd_exec`/`_cmd_inject` call in main
+    goes through `run_labeled` — a bare `run` there would let a spent budget
+    escape as an untyped TimeoutExpired, the exact "Unexpected error ... timed
+    out after 30 seconds" misattribution this file removes.
+
+    The status probes stay on bare `run`: their timeout is a deliberately spent
+    ATTEMPT in a poll loop, which the loop's own except already handles.
+    """
+    import ast
+    import pathlib
+
+    src = pathlib.Path(shell_e2e.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    main_fn = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "main"
+    )
+    bare = []
+    for node in ast.walk(main_fn):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+            continue
+        if node.func.id != "run":
+            continue
+        seg = ast.get_source_segment(src, node) or ""
+        if "_cmd_exec(" in seg or "_cmd_inject(" in seg:
+            bare.append(f"line {node.lineno}: {seg}")
+    assert not bare, (
+        "a lease-shell exec/inject call still goes through bare run — a timeout "
+        f"there reports as an unexpected error, not the latency outcome: {bare}"
+    )
+
+
+def _drive_main_to_the_exec_step(monkeypatch, tmp_path, capsys, exec_result):
+    """Drive `main()` through deploy + lease readiness to the step-4 exec.
+
+    `exec_result` is what the step-4 `just-akash exec` subprocess does: raise
+    (the #389 mode) or return a CompletedProcess (a real result). Everything the
+    run would otherwise spend real money or real seconds on is scripted.
+    """
+    import time as _time
+
+    def fake_subprocess_run(argv, **kwargs):
+        subcommand = argv[3]  # ["uv", "run", "just-akash", <subcommand>, ...]
+        if subcommand == "status":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "status": "ready",
+                        "provider": "203.0.113.7",
+                        "ssh_host": "203.0.113.7",
+                        "ssh_port": "2222",
+                    }
+                ),
+                "",
+            )
+        if subcommand == "exec":
+            return exec_result(argv, kwargs)
+        # logs / events: the diagnostic battery — nothing to say
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setenv("AKASH_API_KEY", "configured")
+    monkeypatch.setenv("AKASH_PROVIDERS", "203.0.113.7")
+    monkeypatch.setenv("SSH_PUBKEY", "ssh-ed25519 AAAATEST test@example")
+    monkeypatch.setattr(shell_e2e, "resolve_tiers", lambda: ([], ["203.0.113.7"], []))
+    monkeypatch.setattr(shell_e2e, "assert_provider_in_tiers", lambda *a: True)
+    monkeypatch.setattr(shell_e2e, "install_signal_cleanup", lambda _ref: None)
+    # Real monotonic/time, no sleep: the 10s propagation wait is a constant the
+    # verdict does not depend on.
+    monkeypatch.setattr(
+        shell_e2e,
+        "time",
+        type(
+            "time",
+            (),
+            {
+                "sleep": staticmethod(lambda _s: None),
+                "monotonic": staticmethod(_time.monotonic),
+                "time": staticmethod(_time.time),
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        shell_e2e,
+        "receipt_environment",
+        lambda _label: (str(tmp_path / "receipt.json"), "e2e-op-latency", {}),
+    )
+    monkeypatch.setattr(
+        shell_e2e,
+        "receipt_identity",
+        lambda _path, _op: (
+            {
+                "expected_owner": "akash1owner",
+                "group_population": ["group-one"],
+                "credential_binding": None,
+            },
+            _DSEQ,
+        ),
+    )
+    monkeypatch.setattr(
+        shell_e2e,
+        "run_process_group",
+        lambda *a, **k: (
+            subprocess.CompletedProcess(["just", "up"], 0, f"DSEQ: {_DSEQ}\n", ""),
+            False,
+        ),
+    )
+    monkeypatch.setattr(shell_e2e, "verified_cleanup", lambda _ref: True)
+    monkeypatch.setattr(shell_e2e.subprocess, "run", fake_subprocess_run)
+
+    with pytest.raises(SystemExit) as excinfo:
+        shell_e2e.main()
+    assert excinfo.value.code == 1
+    return capsys.readouterr().out
+
+
+def test_a_timeout_in_the_e2e_is_reported_as_the_latency_outcome(monkeypatch, tmp_path, capsys):
+    """The #389 mode: the provider does not answer the step-4 exec within the
+    30s budget. The run reports the latency outcome — label and budget — not an
+    "unexpected error", and not the raw TimeoutExpired text."""
+
+    def _hangs(argv, kwargs):
+        raise subprocess.TimeoutExpired(cmd="just-akash exec", timeout=30)
+
+    out = _drive_main_to_the_exec_step(monkeypatch, tmp_path, capsys, _hangs)
+    assert "provider latency" in out
+    assert "exec: echo hello from lease-shell" in out
+    assert "30s budget" in out
+    assert "Unexpected error" not in out
+    assert "timed out after" not in out
+
+
+def test_a_real_failure_in_the_e2e_still_reports_an_exec_failure(monkeypatch, tmp_path, capsys):
+    """A real exec failure (non-zero exit) still reports as an exec failure —
+    with its evidence — and not as the latency outcome."""
+
+    def _fails(argv, kwargs):
+        return subprocess.CompletedProcess(argv, 1, "", "provider exec error")
+
+    out = _drive_main_to_the_exec_step(monkeypatch, tmp_path, capsys, _fails)
+    assert "provider latency" not in out
+    assert "expected output not verified (rc=1)" in out
+    assert "exec_output_unverified" in out
