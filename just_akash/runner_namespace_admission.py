@@ -25,18 +25,40 @@ only the run steps of the jobs that run on the pool (see
 variables or a file argument, never from a shell-interpolated string. This
 file changes no provider, wallet or SDL behaviour.
 
+WHAT THIS IS (AND IS NOT)
+
+This is a helper that spots an honest mistake early — a build step that can
+never work on the pool, refused before it burns a lease and 24 hours. It is
+NOT a security boundary: it judges the text of one file by regex, and a
+determined caller will find a form it does not match. The backstop is the
+in-lease probe (a later PR), which checks the runner itself; this module
+only decides whether the job is worth a lease in the first place.
+
 WHAT IS MATCHED (the named needs, nothing else)
 
   container image build  docker|podman build, docker|podman buildx build|bake,
                          buildah bud|build — including --isolation=chroot,
                          which avoids the user namespace but still needs the
-                         mount namespace
-  docker/podman run      docker run, podman run
-  compose                docker compose, docker-compose, podman compose,
-                         podman-compose, and bare `compose up|run|start`
-  testcontainers         the word testcontainers (imports, pip installs)
+                         mount namespace. Also the long forms `docker image
+                         build`, and options placed before the subcommand
+                         (`docker --context x build`, `podman --root /x build`)
+  docker/podman run      docker run, podman run — including the long form
+                         `docker container run` and options before it
+                         (`docker -H h run`)
+  compose                docker compose / docker-compose / podman compose /
+                         podman-compose with a subcommand that creates a
+                         namespace (up|run|start|build), and bare
+                         `compose up|run|start`. `docker compose version`
+                         and `config` create no namespace and do not match
+  testcontainers         the word testcontainers (imports, pip installs) —
+                         except right after `uninstall`
   unshare                unshare followed by a FLAG argument (-m, -U, --mount);
                          a bare mention of the word in prose does not match
+
+In a `run` block, quoted strings and `#` comments are dropped before
+matching (a mention inside them is not a command), and a backslash-newline
+continuation is joined first (it does not start a new command; a bare
+newline still does).
 
 WHAT IS DELIBERATELY NOT MATCHED (conservative — a false refusal costs a
 legitimate job its pool, a missed detection costs a 24-hour hang, and the
@@ -49,10 +71,23 @@ ruling names exactly the five needs above)
   ruling did not name them; adding them is a person's call, not a pattern's
   image references (docker.io/...), and lookalikes (mydocker, capitalised
   `Docker` — shell commands are case-sensitive)
+  filenames (docker-compose.yml), shell comments, and tool names inside
+  quoted echo/printf strings, test labels or an uninstall — data, not
+  commands
   `uses`, `with` and `env` values of a step mapping — only the step's own
   `run` command text is a command; a data value or comment that mentions a
   tool name is not one. A job that hides a build inside a third-party
   action's inputs is therefore a deliberate non-match.
+
+WHAT A FILE READ CANNOT SEE (the forms this helper does not see — the
+in-lease probe is the backstop for them)
+
+  quoted command substitutions (`echo "$(docker run ...)"`), tools reached
+  through a variable (`$DOCKER build`), scripts and composite actions that
+  a `uses` step pulls in, commands inside container images (`container:`
+  steps), the steps of a nested reusable workflow (such a job is named as
+  not read in the NOT CHECKED reason, never scanned as clean), and any
+  other file or repository.
 """
 
 from __future__ import annotations
