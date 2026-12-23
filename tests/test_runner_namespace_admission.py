@@ -1439,4 +1439,3 @@ class TestScanBoundsOutsideTheStepLoop:
         text = "jobs:\n  b:\n    steps:\n" + "    # note\n" * 50 + "      - run: docker build .\n"
         scan = rna.scan_workflow(text)
         assert [(use.tool, use.line) for use in scan.findings] == [("docker", 0)]
-

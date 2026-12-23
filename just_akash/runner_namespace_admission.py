@@ -674,7 +674,9 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
                     continue
                 line = _line_of(raw, text_, cursor, budget)
                 cursor = max(cursor, line)
-                findings.extend(ToolUse(label, index, line, tool, TOOL_NEEDS[tool]) for tool in missing)
+                findings.extend(
+                    ToolUse(label, index, line, tool, TOOL_NEEDS[tool]) for tool in missing
+                )
     return _scan_result(findings, unread)
 
 
