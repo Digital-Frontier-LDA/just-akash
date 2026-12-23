@@ -335,7 +335,8 @@ The ssh host key cannot be verified, because the lease carries no trusted one. S
 
 - `inject` is refused, and lease-shell `inject` no longer falls back to SSH. While lease-shell is unavailable, `inject` does not work: a refused secret is better than a leaked one. Check `just-akash status` and retry.
 - `exec` never sends input. It refuses a redirected file or a pipe with data in it, and warns about an open pipe that is still empty.
-- `exec` and `connect` send your command text, and anything you type, to an unverified host. Its output can't be trusted either.
+- `connect` sends what you type in a terminal, to a host whose key can't be verified, and warns you first. Without a terminal on stdin (a pipe, a file, `/dev/null`), it refuses.
+- `exec` sends your command text to that same unverified host. Don't trust the output of either command.
 
 ## Bid Selection
 

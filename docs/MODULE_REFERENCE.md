@@ -135,9 +135,10 @@ The lease carries no trusted host key, so the host cannot be verified (just-akas
 - `exec` calls `refuse_ssh_input()`, then runs ssh with `stdin=DEVNULL`. The check looks at
   file descriptor 0 without blocking: a regular file, or a pipe or socket with data in it,
   raises; an open but idle pipe or socket prints one warning; anything else runs.
-- `connect` calls `warn_ssh_host_unverified()`, which prints one warning.
+- `connect` calls `require_ssh_terminal()`, which raises unless file descriptor 0 is a
+  terminal, then `warn_ssh_host_unverified()`, which prints one warning.
 
-The CLI's `exec` and `connect` ssh branches use the same two helpers.
+The CLI's `exec` and `connect` ssh branches and `api_main`'s `connect` use the same helpers.
 
 ## `smoke_providers.py` — provider capability smoke
 

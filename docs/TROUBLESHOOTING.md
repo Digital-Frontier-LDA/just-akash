@@ -55,17 +55,20 @@ causes apart. Cross-references `exec-reliability-investigation.md` for the deep 
   with data in it. `exec` over ssh never sends input. To send secrets, use `inject` over
   lease-shell. An open pipe with nothing in it only gets a warning, and data written to it
   later is not sent.
-- **What ssh is still good for** — `exec` and `connect` work over ssh, but the host is not
-  verified: it sees the command text and anything you type, and its output can't be
-  trusted. Keep secrets out of both.
+- **`connect` over ssh fails with "needs a terminal on stdin"** — stdin is a pipe, a file,
+  `/dev/null` or closed. `connect` over ssh runs only from a terminal. For automation, use
+  `exec` or `inject` over lease-shell.
+- **What ssh is still good for** — `exec` never sends input; `connect` sends what you type in
+  a terminal, to a host whose key can't be verified. That host also sees the `exec` command
+  text, and its output can't be trusted. Keep secrets out of both.
 - **`inject` fails with "the write was never confirmed"** — the payload was sent but
   the command's completion marker never came back. The file's state is unknown;
   retry (inject overwrites the whole file).
 
 ## `just connect` does nothing
 
-- **Not a TTY** — `connect` needs an interactive terminal (raw-mode full-duplex). It
-  can't be driven from a subprocess; use `exec`/`inject` for automation.
+- **Not a TTY** — `connect` needs an interactive terminal, over lease-shell (raw-mode
+  full-duplex) and over ssh. Use `exec`/`inject` for automation.
 - **Session dies after ~1h** — the interactive JWT is captured once and not refreshed
   (known; the streaming path does refresh). Reconnect.
 - **Windows** — lease-shell `connect` is POSIX-only; use `--transport ssh` or WSL2.
