@@ -204,7 +204,7 @@ _VALUE_TAKING_OPTS = (
 #: value word, or any other flag (`-x`, `--flag`, optionally `=value`). A
 #: value word never contains whitespace or a shell operator.
 _OPT_UNIT = (
-    rf"(?:{_VALUE_TAKING_OPTS}[ \t]+[^ \t\n;&|]+|--?[A-Za-z][A-Za-z0-9-]*(?:=[^ \t\n;&|]+)?)"
+    rf"(?:(?:{_VALUE_TAKING_OPTS})[ \t]+[^ \t\n;&|]+|--?[A-Za-z][A-Za-z0-9-]*(?:=[^ \t\n;&|]+)?)"
 )
 #: Zero or more of those, each followed by the gap before the next token.
 _OPTS = rf"(?:{_OPT_UNIT}[ \t]+)*"
