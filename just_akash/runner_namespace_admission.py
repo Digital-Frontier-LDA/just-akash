@@ -15,10 +15,10 @@ unsupported need, and no silent fallback to hosted runners.
 
 This module is the pure function half of that ruling. It judges only what it
 is shown — the job's step texts — so it can run before any lease, provider
-selection or wallet is touched. The runner-pool workflow (a person's edit,
-two readers) is expected to call `python -m just_akash.runner_namespace_admission`
-with the consuming job's steps before the Select-providers step; this file
-changes no provider, wallet or SDL behaviour.
+selection or wallet is touched. Nothing calls this module yet; the
+runner-pool workflow wiring (a person's edit, two readers) is a later,
+separate change, and this file changes no provider, wallet or SDL
+behaviour.
 
 WHAT IS MATCHED (the named needs, nothing else)
 
@@ -146,7 +146,9 @@ def admit_job(steps: Iterable[str | dict[str, object]] | None) -> AdmissionDecis
     Pure: it judges only the texts it is given and touches nothing else —
     no lease, no provider, no wallet. An empty or absent manifest admits:
     there is nothing to name, and deciding what "the caller declared
-    nothing" means is the workflow's policy, not this function's.
+    nothing" means is the workflow's policy, not this function's. The CLI
+    does not print that as "admitted": with no steps it prints a loud
+    NOT CHECKED line (GA D-20261223-110(a)).
     """
     needs: list[str] = []
     for step in steps or ():
@@ -200,9 +202,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::error title=Bad job steps manifest::{e}", file=sys.stderr)
         return BAD_INPUT_EXIT
 
+    if not steps:
+        # GA D-20261223-110(a): no steps were given, so nothing was checked.
+        # Say so loudly; never say admitted/passed/safe. Exit stays 0
+        # during migration — the workflow decides what empty means.
+        print("NOT CHECKED: no job steps were given, so namespace needs were not checked")
+        return 0
+
     decision = admit_job(steps)
     if decision.admitted:
-        print("admitted: no namespace needs detected in the declared steps")
+        # GA D-20261223-110(b): steps were given and none names a need. This
+        # is a scan of the visible step texts, not a verdict on the job —
+        # never say safe or passed.
+        print(
+            "no namespace need found in the visible steps "
+            "(a file read cannot see inside scripts, composite actions, or images)"
+        )
         return 0
 
     print(f"::error title=Pool admission refused::{decision.refusal_message()}", file=sys.stderr)
