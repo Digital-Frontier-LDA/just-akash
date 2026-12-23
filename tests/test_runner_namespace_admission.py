@@ -404,7 +404,9 @@ def test_workflow_scan_refuses_a_consumer_that_builds_and_names_it():
     scan = rna.admit_workflow(_wf(POOL_JOB + CONSUMER_BUILDS))
     assert scan.checked
     assert scan.refused
-    assert scan.job_needs == (rna.JobNeed(job="work", needs=("container image build",)),)
+    assert scan.job_needs == (
+        rna.JobNeed(job="work", needs=("container image build",), step="step 1"),
+    )
     message = rna.workflow_refusal_message(scan.job_needs)
     assert "work" in message
     assert "container image build" in message
@@ -456,7 +458,9 @@ def test_workflow_scan_need_in_a_tied_consumer_refuses_despite_an_untieable_job(
         )
         scan = rna.admit_workflow(_wf(jobs))
         assert scan.refused, runs_on
-        assert scan.job_needs == (rna.JobNeed(job="work", needs=("container image build",)),)
+        assert scan.job_needs == (
+            rna.JobNeed(job="work", needs=("container image build",), step="step 1"),
+        )
 
 
 def test_workflow_scan_refuses_when_any_tied_consumer_has_a_need_even_if_another_is_action_only():
@@ -470,10 +474,9 @@ def test_workflow_scan_refuses_when_any_tied_consumer_has_a_need_even_if_another
     for first, second in ((CONSUMER_BUILDS, other), (other, CONSUMER_BUILDS)):
         scan = rna.admit_workflow(_wf(POOL_JOB + first + second))
         assert scan.refused
-        assert scan.job_needs == (rna.JobNeed(job="work", needs=("container image build",)),)
-
-
-def test_workflow_scan_clean_consumer_plus_action_only_consumer_is_not_checked_and_names_it():
+        assert scan.job_needs == (
+            rna.JobNeed(job="work", needs=("container image build",), step="step 1"),
+        )
     other = (
         "  other:\n    needs: pool\n"
         '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
@@ -506,7 +509,9 @@ def test_workflow_scan_runner_targets_handed_to_a_nested_workflow_is_listed_not_
     # A proven need in the tied consumer still refuses.
     scan = rna.admit_workflow(_wf(POOL_JOB + CONSUMER_BUILDS + NESTED_HANDOFF))
     assert scan.refused
-    assert scan.job_needs == (rna.JobNeed(job="work", needs=("container image build",)),)
+    assert scan.job_needs == (
+        rna.JobNeed(job="work", needs=("container image build",), step="step 1"),
+    )
     # A uses/with job that does not hand off runner-targets is a plain job.
     plain_nested = (
         "  nested2:\n"
@@ -674,13 +679,16 @@ def test_workflow_scan_names_every_need_and_every_job():
     scan = rna.admit_workflow(_wf(jobs))
     assert scan.refused
     assert scan.job_needs == (
-        rna.JobNeed(job="work", needs=("container image build",)),
-        rna.JobNeed(job="other", needs=("docker/podman run", "unshare")),
+        rna.JobNeed(job="work", needs=("container image build",), step="step 1"),
+        rna.JobNeed(job="other", needs=("unshare",), step="step 1"),
+        rna.JobNeed(job="other", needs=("docker/podman run",), step="step 2"),
     )
     message = rna.workflow_refusal_message(scan.job_needs)
     tokens = (
         "work",
         "other",
+        "step 1",
+        "step 2",
         "container image build",
         "docker/podman run",
         "unshare",
@@ -834,3 +842,206 @@ def test_cli_workflow_mode_prints_the_not_visible_lines(tmp_path, capsys, monkey
     out = capsys.readouterr().out
     assert any(line.startswith("not visible to this scan:") for line in out.splitlines())
     assert "actions/checkout@v4" in out
+
+
+# --------------------------------------------------------------------------
+# GA D-20261223-136 round 5 (N1-N4): per-step quote state, uninstall
+# options, option values, and characters a UTF-8 stdout cannot carry.
+# --------------------------------------------------------------------------
+
+
+def _consumer(steps_yaml: str) -> str:
+    """A pool consumer job with the given step lines."""
+    return (
+        "  work:\n    needs: pool\n"
+        '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+        "    steps:\n" + steps_yaml
+    )
+
+
+def test_quote_state_never_crosses_steps_a_later_build_is_seen():
+    # N1: `\"` outside quotes escapes the quote — the old scanner opened a
+    # string in step 1 and dropped step 2's plain `docker build`.
+    scan = rna.admit_workflow(
+        _wf(
+            POOL_JOB
+            + _consumer(
+                '      - run: V=$(jq .version package.json | tr -d \")\n'
+                "      - run: docker build -t app .\n"
+            )
+        )
+    )
+    assert scan.refused
+    assert scan.job_needs == (
+        rna.JobNeed(job="work", needs=("container image build",), step="step 2"),
+    )
+
+
+def test_an_unbalanced_quote_does_not_expose_the_next_steps_strings():
+    # N1, the false-refusal side: the old scanner's inverted state exposed
+    # `docker run` inside step 2's quoted string.
+    scan = rna.admit_workflow(
+        _wf(
+            POOL_JOB
+            + _consumer(
+                '      - run: V=$(jq .version package.json | tr -d \")\n'
+                '      - run: echo "docker run is unsupported"\n'
+            )
+        )
+    )
+    assert scan.checked
+    assert not scan.refused
+
+
+def test_a_heredoc_apostrophe_does_not_hide_a_later_build():
+    # N1: an apostrophe in a heredoc left a quote open; that must not hide
+    # the rest of the step or the next step.
+    scan = rna.admit_workflow(
+        _wf(
+            POOL_JOB
+            + _consumer(
+                "      - run: |\n"
+                "        cat > notes.txt <<EOF\n"
+                "        don't forget\n"
+                "        EOF\n"
+                "      - run: docker build -t app .\n"
+            )
+        )
+    )
+    assert scan.refused
+    assert scan.job_needs == (
+        rna.JobNeed(job="work", needs=("container image build",), step="step 2"),
+    )
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # N1: `#` inside a word ($#, ##, x#egg) is data, not a comment start.
+        "if [ $# -gt 0 ]; then docker build . ; fi",
+        "TAG=${GITHUB_REF##*/} && docker build -t app .",
+        "pip install git+https://host/x.git#egg=x && docker run app",
+    ],
+)
+def test_hash_inside_a_word_is_not_a_comment(cmd):
+    assert not rna.admit_job([cmd]).admitted, cmd
+
+
+def test_a_plain_build_after_a_clean_step_is_still_refused():
+    # Control: per-step scanning must not hide an ordinary later need.
+    decision = rna.admit_job(["echo 'starting'", "docker build -t app ."])
+    assert not decision.admitted
+    assert "container image build" in decision.needs
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # N2: options between `uninstall` and the packages, several packages,
+        # irregular spacing — an uninstall creates no namespace.
+        "pip uninstall -y testcontainers",
+        "pip uninstall --yes testcontainers",
+        "pip uninstall -y testcontainers mysqlclient",
+        "pip  uninstall   testcontainers",
+        "pip uninstall testcontainers -y",
+    ],
+)
+def test_pip_uninstall_with_flags_and_several_packages_is_not_refused(cmd):
+    assert rna.admit_job([cmd]).admitted, cmd
+
+
+def test_the_uninstall_drop_stops_at_the_command_boundary():
+    # Control: a real need in a LATER command of the same step is refused.
+    assert not rna.admit_job(
+        ["pip uninstall -y testcontainers && pip install testcontainers"]
+    ).admitted
+    assert rna.admit_job(["pip install testcontainers"]).needs == ("testcontainers",)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # N3: an option's VALUE must never be read as the subcommand.
+        "docker compose -f build/docker-compose.yml config",
+        "docker compose --profile build config",
+        "docker --config build/.docker pull alpine",
+        "docker --context build ps",
+        "docker --version && build/check.sh",
+        "docker --version && run-tests.sh",
+    ],
+)
+def test_an_option_value_is_never_read_as_the_subcommand(cmd):
+    assert rna.admit_job([cmd]).admitted, cmd
+
+
+def test_a_real_need_with_options_before_it_is_still_refused():
+    # Control: consuming option values must not swallow the real subcommand.
+    for cmd, need in (
+        ("docker compose -f x.yml up", "compose"),
+        ("docker -f Dockerfile build .", "container image build"),
+        ("docker --context build build -t app .", "container image build"),
+        ("podman --root /x run --rm app", "docker/podman run"),
+    ):
+        decision = rna.admit_job([cmd])
+        assert not decision.admitted, cmd
+        assert need in decision.needs, cmd
+
+
+def test_workflow_refusal_names_the_job_and_the_step():
+    # The CHANGELOG promises "naming each job and step": each step that
+    # proves a need is its own entry, named in the refusal.
+    scan = rna.admit_workflow(
+        _wf(
+            POOL_JOB
+            + _consumer(
+                "      - run: pytest -q\n"
+                "      - run: docker build -t app .\n"
+                "      - run: podman run --rm app\n"
+            )
+        )
+    )
+    assert scan.refused
+    assert scan.job_needs == (
+        rna.JobNeed(job="work", needs=("container image build",), step="step 2"),
+        rna.JobNeed(job="work", needs=("docker/podman run",), step="step 3"),
+    )
+    message = rna.workflow_refusal_message(scan.job_needs)
+    assert "work" in message
+    assert "step 2" in message
+    assert "step 3" in message
+
+
+def test_escape_log_text_escapes_chars_a_utf8_stdout_cannot_carry():
+    # N4: beyond C0/DEL, also C1, line/paragraph separators and lone
+    # surrogates — each must come out as an escape a UTF-8 stdout carries.
+    for ch in ("\x00", "\x1f", "\x7f", "\x80", "\x9f", "\u2028", "\u2029", "\ud800", "\udfff"):
+        escaped = rna._escape_log_text(ch)
+        assert ch not in escaped, repr(ch)
+        escaped.encode("utf-8")  # must survive a real UTF-8 stdout
+
+
+def test_cli_workflow_mode_prints_a_lone_surrogate_in_uses_without_a_traceback(
+    tmp_path, capsys, monkeypatch
+):
+    # N4, at the CLI: a double-quoted YAML scalar may carry \ud800 (PyYAML
+    # turns it into a lone surrogate); printing it must not raise.
+    for env in (rna.WORKFLOW_PATH_ENV, rna.WORKFLOW_TEXT_ENV):
+        monkeypatch.delenv(env, raising=False)
+    fixture = tmp_path / "ci.yml"
+    fixture.write_text(
+        _wf(
+            POOL_JOB
+            + "  work:\n    needs: pool\n"
+            '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+            "    steps:\n"
+            '      - uses: "x\\ud800"\n'
+            "      - run: pytest -q\n"
+        ),
+        encoding="utf-8",
+    )
+    args = ["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]
+    assert rna.main(args) == 0
+    out = capsys.readouterr().out
+    assert "not visible to this scan:" in out
+    assert "\ud800" not in out
+    assert "\\xd800" in out
