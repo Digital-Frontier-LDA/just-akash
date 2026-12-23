@@ -521,7 +521,7 @@ def test_every_diag_last_code_call_passes_an_argument():
     )
 
 
-def test_diag_last_code_is_fail_open_when_the_helper_cannot_be_run():
+def test_diag_last_code_is_fail_open_when_the_helper_cannot_be_run(tmp_path: Path):
     """The diagnostic enrichment step MUST NOT abort the provisioning loop.
 
     With `set -uo pipefail` (line 995), a command substitution whose command
@@ -555,6 +555,15 @@ def test_diag_last_code_is_fail_open_when_the_helper_cannot_be_run():
        assignment shape (`VAR=$(...)` under `set -e`) the workflow uses.
        Confirm the outer block reaches the line after the assignment —
        which the unfixed function would have aborted at.
+
+    Non-vacuity of the behavioural half, measured with the stub `uv`: the
+    script's `diag_last_code` is the FIXED shape (it ends with `return 0`).
+    The stub `uv` exits 1 (the failing-helper shape the test means), so the
+    ONLY reason the echo after the assignment runs is the `return 0`. Drop
+    that line — the mutant — and the function inherits the stub's exit 1,
+    the assignment fails, `set -e` aborts before the echo, rc=1 and the
+    "after:VAR=" assertion never sees stdout. The behavioural half is not a
+    tautology: it goes red on exactly the regression the static pin names.
     """
     code = _code(SRC)
     fn_match = re.search(
@@ -596,11 +605,24 @@ def test_diag_last_code_is_fail_open_when_the_helper_cannot_be_run():
         "VAR=$(diag_last_code /tmp/ja.log)\n"
         'echo "after:VAR=${VAR}"\n'
     )
+    # Stub `uv` with the failing-helper shape (exit 1, no output) and put it
+    # FIRST on PATH, so the failing helper is deterministic, offline and fast.
+    # A REAL `uv run --with .` must resolve the project first, which under
+    # load on the heavy hosts took >10 s and turned this test into a
+    # TimeoutExpired — a failure of the harness, not of the invariant it
+    # pins (just-akash-jjv). The sibling behavioural tests in this file
+    # stub `uv` the same way, via a `uv()` shell function.
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    stub = stub_dir / "uv"
+    stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    stub.chmod(0o755)
     proc = subprocess.run(
         [shutil.which("bash") or "/bin/bash", "-c", script],
         capture_output=True,
         text=True,
         timeout=10,
+        env={**os.environ, "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"},
     )
     assert proc.returncode == 0, (
         f"diag_last_code fail-open invariant violated: the assignment "

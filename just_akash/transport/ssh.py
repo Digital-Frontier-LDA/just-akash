@@ -5,6 +5,7 @@ import shlex
 import subprocess
 from typing import Any
 
+from just_akash._confidential import withheld_scope
 from just_akash.api import _build_ssh_cmd, _extract_ssh_info, _find_ssh_key
 
 from .base import Transport, TransportConfig
@@ -60,40 +61,39 @@ class SSHTransport(Transport):
         # Quote the path before it reaches the remote shell, matching the
         # lease-shell transport and the CLI's SSH inject path.
         quoted_path = shlex.quote(remote_path)
-        # mkdir -p — quote the command substitution too, so a dirname result
-        # containing spaces stays a single argument to mkdir.
-        subprocess.run(
-            ssh_cmd + [f'mkdir -p "$(dirname {quoted_path})"'],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        # Private before any secret byte exists: `umask 077` makes a NEW file 0600,
-        # and `: >` empties a PRE-EXISTING one so the chmod runs on an empty file.
-        # `&&` chains make the write run only when both succeeded. The bytes travel
-        # on ssh's stdin (never argv), exactly as `LeaseShellTransport.inject` feeds
-        # them: `head -c N` writes at most N, and the `wc -c` check makes the write
-        # count only once exactly N bytes landed — an exit code alone is never
-        # success. Fed as bytes (not text mode) so the count is locale-independent
-        # and matches `len(data)`.
-        data = content.encode("utf-8")
-        if not data:
-            shell_cmd = f"umask 077; : > {quoted_path} && chmod 600 {quoted_path}"
-        else:
-            shell_cmd = (
-                f"umask 077; : > {quoted_path} && chmod 600 {quoted_path} && "
-                f"head -c {len(data)} > {quoted_path} && "
-                f'[ "$(wc -c < {quoted_path} | tr -d " ")" = "{len(data)}" ]'
+        # The content is secret by definition, so an error raised here is always withheld,
+        # whoever the caller is.
+        with withheld_scope(True):
+            # mkdir -p — quote the command substitution too, so a dirname result
+            # containing spaces stays a single argument to mkdir.
+            subprocess.run(
+                ssh_cmd + [f'mkdir -p "$(dirname {quoted_path})"'],
+                capture_output=True,
+                text=True,
+                check=True,
             )
-        result = subprocess.run(ssh_cmd + [shell_cmd], input=data, capture_output=True)
+            # Private before any secret byte exists: `umask 077` makes a NEW file 0600,
+            # and `: >` empties a PRE-EXISTING one so the chmod runs on an empty file.
+            # `&&` chains make the write run only when both succeeded. The bytes travel
+            # on ssh's stdin (never argv), exactly as `LeaseShellTransport.inject` feeds
+            # them: `head -c N` writes at most N, and the `wc -c` check makes the write
+            # count only once exactly N bytes landed — an exit code alone is never
+            # success. Fed as bytes (not text mode) so the count is locale-independent
+            # and matches `len(data)`.
+            data = content.encode("utf-8")
+            if not data:
+                shell_cmd = f"umask 077; : > {quoted_path} && chmod 600 {quoted_path}"
+            else:
+                shell_cmd = (
+                    f"umask 077; : > {quoted_path} && chmod 600 {quoted_path} && "
+                    f"head -c {len(data)} > {quoted_path} && "
+                    f'[ "$(wc -c < {quoted_path} | tr -d " ")" = "{len(data)}" ]'
+                )
+            result = subprocess.run(ssh_cmd + [shell_cmd], input=data, capture_output=True)
         if result.returncode != 0:
-            stderr = result.stderr
-            stderr = (
-                stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else stderr
-            ).strip()
             raise RuntimeError(
                 f"Failed to write {remote_path} over SSH: exit {result.returncode} "
-                f"({stderr}) — the private step (chmod 600), the write "
+                "(remote output withheld) — the private step (chmod 600), the write "
                 "or the byte-count check failed"
             )
 

@@ -10,11 +10,12 @@ from __future__ import annotations
 import inspect
 import math
 import re
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import yaml
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
@@ -165,17 +166,101 @@ CREATE_ALREADY_EXISTS_UNRESOLVED = (
 )
 _FIXED_REFUSALS = frozenset({RECEIPT_CREATE_ALREADY_EXISTS, CREATE_ALREADY_EXISTS_UNRESOLVED})
 
+# Our own fixed local refusals: they carry no upstream text at all, so they cross
+# the boundary unchanged. Exact strings first; the parameterized ones (a position,
+# a line/column, a path) by shape. Anything that is not one of these is treated as
+# upstream prose and reduced to its fixed classification.
+_FIXED_LOCAL_MESSAGES = frozenset(
+    {
+        "receipt SDL is not valid YAML",
+        "receipt SDL must be a YAML mapping",
+        "receipt placement group names must be scalar strings",
+        "receipt requires at least one placement group in the submitted SDL",
+        "receipt group population contains duplicate placement names",
+        "receipt deployment entries must map service names to placements",
+        "receipt deployment placement names must be scalar strings",
+        "receipt requires profiles.placement and deployment references to contain the "
+        "same complete group population in the same gseq order",
+        "receipt owner must be a canonical akash1 address",
+        "receipt operation ID has an invalid or empty shape",
+        "receipt credential binding has an invalid shape",
+        "receipt path must be absolute",
+        "receipt parent must be a real directory, not a symlink",
+        "receipt parent must be owned by the current user",
+        "receipt parent must have exact private mode 0700",
+        "create returned a non-canonical DSEQ; submitting receipt retained",
+        "create returned a DSEQ outside uint64; submitting receipt retained",
+    }
+)
+_FIXED_LOCAL_PATTERNS = (
+    re.compile(r"SDL is not valid YAML: line \d+, column \d+"),
+    re.compile(r"SDL is not valid YAML \(unknown location\)"),
+    re.compile(r"Invalid --env #\d+: expected KEY=VALUE"),
+    re.compile(r"receipt SDL must contain exactly one mapping at .+"),
+    re.compile(r"receipt parent does not exist: .+"),
+    re.compile(r"receipt path already exists; refusing to overwrite: .+"),
+)
+_API_ERROR_PREFIX = re.compile(r"API Error \([0-9]{3}\): ")
+# Our own fixed operational wrappers. Their tail always carries the output of
+# error_text() (an already-classified refusal) or of display() (structurally
+# verified when active), never raw upstream prose: a tail that survives
+# re-classification unchanged is safe to carry through the boundary.
+_OWN_MESSAGE_PREFIXES = (
+    "Failed to create deployment: ",
+    "Failed to create deployment after retry: ",
+    "Failed to create lease: ",
+)
+_OWN_UPDATE_MESSAGE = re.compile(r"Failed to update deployment \d+: ")
+
+
+def _fixed_local_message(message: str) -> bool:
+    """True for our own fixed text: fixed refusals, fixed shapes, and fixed
+    operational wrappers over an already-classified tail."""
+    if message in _FIXED_LOCAL_MESSAGES:
+        return True
+    if any(pattern.fullmatch(message) for pattern in _FIXED_LOCAL_PATTERNS):
+        return True
+    for prefix in _OWN_MESSAGE_PREFIXES:
+        if message.startswith(prefix):
+            tail = message[len(prefix) :]
+            return withheld_error(tail) == tail
+    match = _OWN_UPDATE_MESSAGE.match(message)
+    if match:
+        tail = message[match.end() :]
+        return withheld_error(tail) == tail
+    return False
+
 
 def withheld_error(error: object) -> str:
     """Only fixed classifications may cross the private error boundary."""
     message = str(error)
     if message in _FIXED_REFUSALS:
         return message  # Fixed local refusal, not upstream prose or replay authority.
+    if _fixed_local_message(message):
+        # Our own fixed local refusals: the position-only --env error, the YAML
+        # line/column refusal, the receipt refusals, and the fixed operational
+        # wrappers over an already-classified tail. They name nothing upstream.
+        return message
+    # _request puts the real HTTP status in front of the errors it raises: keep it.
+    api = _API_ERROR_PREFIX.match(message)
+    return _classification(message, api.group(0) if api else "")
+
+
+def withheld_upstream_error(message: str) -> str:
+    """Classify text that came from the Console. Our own fixed local messages and status
+    prefix are never recognised here: a remote message can copy their shape and carry
+    input in it. The caller adds the real HTTP status."""
+    return _classification(message)
+
+
+def _classification(message: str, prefix: str = "") -> str:
+    """The fixed phrases found in ``message``, after ``prefix``; nothing else of it."""
     text = message.lower()
     if "non-retryable create outcome ambiguous" in text:
         return "NON-RETRYABLE CREATE OUTCOME AMBIGUOUS: credential-bearing operation failed"
     markers = [marker for marker in _RETRY_MARKERS if marker in text]
-    prefix = "Connection error: " if text.startswith("connection error:") else ""
+    if text.startswith("connection error:"):
+        prefix = "Connection error: "
     detail = "; ".join(markers) if markers else "credential-bearing operation failed"
     return f"{prefix}{detail} (details withheld)"
 
@@ -190,9 +275,39 @@ def error_text(error: object) -> str:
     return withheld_error(error)
 
 
-def sanitize_exception(error: Exception) -> None:
-    """Preserve the original exception class while removing echo-bearing fields."""
-    error.args = (withheld_error(error),)
+class WithheldError(RuntimeError):
+    """Stands in for an exception class that carries input and is not a RuntimeError.
+
+    The CLIs report it like any error, but without deploy's completion line: such a
+    failure (a response cut off mid-read, say) leaves the create's outcome unknown, so a
+    "submitting" receipt must stay pending.
+    """
+
+
+# str() of these classes reads only args (and, for OSError, the slots cleared below).
+# Any other class builds its text from its own fields, so new args would not clean it.
+_ARGS_ONLY_STR = (BaseException.__str__, OSError.__str__, KeyError.__str__)
+
+
+def sanitize_exception(error: Exception) -> Exception:
+    """Return an exception that is safe to print, log or raise in place of ``error``.
+
+    Usually the same object, with its echo-bearing fields removed. UnicodeError keeps its
+    whole input, and some classes (YAML, websocket close, subprocess) build their text
+    from other fields: those are replaced by their built-in base class with fixed text,
+    or by WithheldError when they have none the callers know. The original's args and
+    chain are cleaned too.
+    To raise the result, use raise_sanitized.
+    """
+    text = withheld_error(error)
+    error.args = (text,)
+    error.__cause__ = None
+    error.__context__ = None
+    if isinstance(error, UnicodeError) or type(error).__str__ not in _ARGS_ONLY_STR:
+        for base in (UnicodeError, yaml.YAMLError, OSError, ValueError, RuntimeError):
+            if isinstance(error, base):
+                return base(text)
+        return WithheldError(text)
     if isinstance(error, OSError):
         # OSError.__str__ may use these slots instead of args. Keep errno, but not
         # untrusted strerror/filename echoes (including a socket exception's reason).
@@ -206,10 +321,41 @@ def sanitize_exception(error: Exception) -> None:
         mutable.body = ""
     if hasattr(error, "error_name") and mutable.error_name != "origin_response_timeout":
         mutable.error_name = ""
-    error.__cause__ = None
-    error.__context__ = None
     if hasattr(error, "__notes__"):
         mutable.__notes__ = []
+    return error
+
+
+def raise_sanitized(error: Exception) -> NoReturn:
+    """Raise the sanitized form of the exception being handled, with no chain."""
+    clean = sanitize_exception(error)
+    try:
+        raise clean from None
+    except Exception:
+        # `from None` only hides the context: a replacement would still hold the
+        # original there. A bare raise does not set it again.
+        clean.__context__ = None
+        raise
+
+
+@contextmanager
+def withheld_scope(private: bool) -> Iterator[None]:
+    """The one withholding boundary, used by deploy, update and inject.
+
+    Withholding is on inside when ``private`` is true or it was already on. An Exception
+    that leaves while it is on is sanitized. KeyboardInterrupt and SystemExit pass
+    through. The switch is reset on every exit, so a library caller's next public
+    command stays public.
+    """
+    token = _ACTIVE.set(private or active())
+    try:
+        yield
+    except Exception as error:
+        if active():
+            raise_sanitized(error)
+        raise
+    finally:
+        _ACTIVE.reset(token)
 
 
 def sdl_operation(function):
@@ -224,7 +370,7 @@ def sdl_operation(function):
     @wraps(function)
     def scoped(*args, **kwargs):
         values = signature.bind(*args, **kwargs).arguments
-        private = active()
+        private = False
         path = values.get("sdl_path")
         if path is not None:
             source = Path(path)
@@ -235,19 +381,12 @@ def sdl_operation(function):
             # Preserve the operation's existing missing/unreadable-file error.
             with suppress(OSError):
                 private |= credential_content(source.read_text())
-        private |= any(
-            isinstance(value, str) and value.partition("=")[0] in _READER_KEYS
-            for value in values.get("env_vars") or []
-        )
-        token = _ACTIVE.set(private)
-        try:
+        # An explicit --env / --env-file value is withheld by declaration, not by
+        # content: without looking at it, any supplied value can end up in a parser
+        # error or an upstream echo. protect_content still covers embedded
+        # credentials for SDLs that carry no --env input at all.
+        private |= any(isinstance(value, str) and value for value in values.get("env_vars") or [])
+        with withheld_scope(private):
             return function(*args, **kwargs)
-        except Exception as error:
-            if active():
-                sanitize_exception(error)
-                raise error from None
-            raise
-        finally:
-            _ACTIVE.reset(token)
 
     return scoped

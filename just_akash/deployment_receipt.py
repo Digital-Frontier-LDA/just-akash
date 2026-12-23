@@ -222,8 +222,13 @@ def _canonical_bytes(value: object) -> bytes:
 
 def artifact_identity(sdl_content: str) -> tuple[list[dict[str, object]], str, str]:
     """Derive ordered on-chain group identity and exact submitted-byte digest."""
-
-    document = yaml.compose(sdl_content)
+    try:
+        document = yaml.compose(sdl_content)
+    except yaml.YAMLError:
+        # A parser error quotes the offending source line, which for an --env SDL is
+        # the value itself: raise a fixed message instead. Nothing is written before
+        # this point, so the receipt file never sees the content.
+        raise RuntimeError("receipt SDL is not valid YAML") from None
     if not isinstance(document, MappingNode):
         raise RuntimeError("receipt SDL must be a YAML mapping")
 
@@ -441,10 +446,12 @@ def mark_create_response_received(
     dseq_number = int(str(dseq))
     if dseq_number > (2**64 - 1):
         raise RuntimeError("create returned a DSEQ outside uint64; submitting receipt retained")
+    # The response is remote text: store a transaction id only if it has the exact shape.
     transaction = {
         key: value
         for key in _TRANSACTION_KEYS
-        if isinstance((value := deployment_response.get(key)), str) and value
+        if isinstance((value := deployment_response.get(key)), str)
+        and re.fullmatch(r"[0-9a-fA-F]{64}", value)
     }
     response_receipt: CreateResponseDeploymentReceipt = {
         **submitting,

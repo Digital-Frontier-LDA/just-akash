@@ -42,6 +42,7 @@ import akash_lease_core as _core
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.sync.client import connect
 
+from just_akash._confidential import active
 from just_akash._diagnostics import Code, emit
 from just_akash.api import AkashConsoleAPI
 
@@ -223,7 +224,7 @@ class LeaseShellTransport(Transport):
                     "to choose deliberately.",
                     self._config.dseq,
                     len(known),
-                    ", ".join(sorted(known)),
+                    "names withheld" if active() else ", ".join(sorted(known)),
                 )
             service = self._infer_service()
 
@@ -422,7 +423,10 @@ class LeaseShellTransport(Transport):
             return None
         code = frame[0]
         payload = frame[1:]
-        if code == _FRAME_STDOUT:
+        if active() and code in (_FRAME_STDOUT, _FRAME_STDERR):
+            # inject's directory command: its output is remote text, and nothing reads it.
+            _logger.debug("  remote output withheld: %d bytes", len(payload))
+        elif code == _FRAME_STDOUT:
             sys.stdout.buffer.write(payload)
             sys.stdout.buffer.flush()
         elif code == _FRAME_STDERR:
@@ -493,7 +497,10 @@ class LeaseShellTransport(Transport):
                 )
                 # Bounded, and at DEBUG so frame contents are not emitted at default
                 # verbosity — this can carry command output.
-                _logger.debug("  result frame payload sample: %r", payload[:128])
+                if active():
+                    _logger.debug("  result frame payload withheld: %d bytes", len(payload))
+                else:
+                    _logger.debug("  result frame payload sample: %r", payload[:128])
                 return 0
         elif code == _FRAME_FAILURE:
             msg = payload.decode("utf-8", errors="replace")
@@ -824,6 +831,8 @@ class LeaseShellTransport(Transport):
                     open_timeout=30,
                     ping_interval=30,
                     ping_timeout=20,
+                    # websockets logs every frame at DEBUG; None is its own default logger.
+                    logger=_QUIET_WS_LOGGER if active() else None,
                 ) as ws:
                     ws.send(connect_msg)
                     result = self._pump_frames(ws)
