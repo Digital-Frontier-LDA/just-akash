@@ -29,7 +29,7 @@ Self-contained — clone, configure `.env`, and run.
   - `events` — stream Kubernetes events to debug why a deployment won't start.
   - `add-funds` — top up a deployment's escrow in USD (`POST /v1/deposit-deployment`).
   - `auto-topup` — show or toggle automatic escrow top-up (`/v2/deployment-settings`).
-- **Tiered provider selection** — preferred + backup allowlists, a bounded preferred window and a first-eligible fallback window (`AKASH_PROVIDERS_BACKUP` env var, `--provider` / `--backup-provider` CLI flags). See [Bid Selection](#bid-selection).
+- **Tiered provider selection** — preferred + backup allowlists, a bounded preferred window and a first-eligible fallback window (`AKASH_PROVIDERS` env var, `--provider` / `--backup-provider` CLI flags), our own providers only by default. See [Bid Selection](#bid-selection).
 - **BME migration** — bid-price denom defaults updated from `uakt` (legacy) to `uact`.
 - **Hardened e2e cleanup** — `robust_destroy()` with retry + audit, SIGINT/SIGTERM-safe handler, no-leak guarantee on multi-deployment runs.
 - **Extensive unit + e2e test suite**; `just_akash/deploy.py` and `just_akash/_e2e.py` at 100% line coverage.
@@ -308,8 +308,8 @@ proxy in front if this becomes a long-running node).
 | Variable | Required | Description |
 |---|---|---|
 | `AKASH_API_KEY` | Yes | Console API key |
-| `AKASH_PROVIDERS` | No | Comma-separated allowlist of **preferred** provider addresses (empty = accept any) |
-| `AKASH_PROVIDERS_BACKUP` | No | Comma-separated allowlist of **backup** providers used only when no preferred bids arrive |
+| `AKASH_PROVIDERS` | No | Comma-separated allowlist of **preferred** provider addresses. Every address must be one of our own providers (`OWNED_PROVIDERS`); empty = our own providers only, never any bid. `--allow-third-party-providers` is disabled (refused) until just-akash-at3 |
+| `AKASH_PROVIDERS_BACKUP` | No | No longer read: ignored with a warning, refused when it is the only allowlist set. Name backups with `--backup-provider` |
 | `SSH_PUBKEY` | For SSH SDL | SSH public key (injected into container) |
 | `AKASH_CONSOLE_URL` | No | Console API base URL (default: `https://console-api.akash.network`) |
 | `AKASH_DEBUG` | No | Set to `1` for verbose API/deploy logging |
@@ -349,7 +349,7 @@ At the preferred deadline:
 1. if any open preferred bid exists, select the cheapest preferred bid;
 2. otherwise select the first eligible backup bid already observed, or continue
    polling until the first eligible bid arrives;
-3. with no allowlist, the same fallback rule applies to any non-excluded provider.
+3. with no allowlist, the auction is restricted to our own providers (`OWNED_PROVIDERS`); other bids are rejected.
 
 The decision is implemented by the shared, sans-I/O `akash-lease-core` package,
 which is also consumed by Digital Frontier's Console and wallet deployment paths.
@@ -369,19 +369,22 @@ Properties:
 Two tiers configure which providers are eligible:
 
 ```bash
-# env-var form
-export AKASH_PROVIDERS=akash1pref1,akash1pref2          # preferred (tier 1)
-export AKASH_PROVIDERS_BACKUP=akash1back1,akash1back2   # backup (tier 2)
+# env-var form (preferred tier only; every address must be one of OWNED_PROVIDERS)
+export AKASH_PROVIDERS=<owned-provider-1>,<owned-provider-2>   # preferred (tier 1)
 
-# CLI override (repeatable, overrides env when set)
+# CLI form (repeatable, overrides env when set); the backup tier is CLI-only
 uv run just-akash deploy \
-  --provider akash1pref1 --provider akash1pref2 \
-  --backup-provider akash1back1
+  --provider <owned-provider-1> --provider <owned-provider-2> \
+  --backup-provider <owned-provider-3>
 ```
 
-When `AKASH_PROVIDERS_BACKUP` is unset, deploy behaves identically to the
-single-tier allowlist (zero regression). With no allowlist at all (neither
-preferred nor backup), the first eligible bid at or after the preferred deadline wins.
+`AKASH_PROVIDERS_BACKUP` is no longer read: it is ignored with a warning, and refused when
+it is the only allowlist set. Every named provider must be one of our own
+(`just_akash/owned_providers.OWNED_PROVIDERS`), or the deploy is refused before anything is
+created. With no allowlist named, the auction is restricted to `OWNED_PROVIDERS`, so any
+other bid is FOREIGN and rejected. `--allow-third-party-providers` is disabled: it is
+refused before anything is created, until just-akash-at3 counts and submits the same canonical
+SDL text, so a CI runner registry `ci_only` provider is refused like any other third party.
 
 Each bid is tagged in the log as `[PREFERRED]`, `[BACKUP]`, or `[FOREIGN]`,
 and the selection log line records the shared policy version and decision reason.

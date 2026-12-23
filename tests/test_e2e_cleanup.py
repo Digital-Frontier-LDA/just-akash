@@ -110,27 +110,52 @@ class TestAssertProviderInTiers:
 
 
 class TestResolveTiers:
-    def test_both_unset(self, monkeypatch):
+    def _owned(self):
+        from just_akash.owned_providers import OWNED_PROVIDERS
+
+        return next(iter(OWNED_PROVIDERS))
+
+    def test_both_unset_refuses_no_owned_primary(self, monkeypatch, capsys):
         monkeypatch.delenv("AKASH_PROVIDERS", raising=False)
         monkeypatch.delenv("AKASH_PROVIDERS_BACKUP", raising=False)
-        pref, backup, union = resolve_tiers()
-        assert pref == []
-        assert backup == []
-        assert union == []
+        with pytest.raises(SystemExit):
+            resolve_tiers()
+        assert "no owned primary" in capsys.readouterr().out.lower()
 
-    def test_both_set(self, monkeypatch):
-        monkeypatch.setenv("AKASH_PROVIDERS", "akash1a,akash1b")
-        monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", "akash1c")
+    def test_the_backup_tier_is_filtered_but_preferred_passes_through(self, monkeypatch, capsys):
+        owned = self._owned()
+        monkeypatch.setenv("AKASH_PROVIDERS", f"{owned},akash1prefnotours")
+        monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", f"akash1backnotours,{owned}")
         pref, backup, union = resolve_tiers()
-        assert pref == ["akash1a", "akash1b"]
-        assert backup == ["akash1c"]
-        assert union == ["akash1a", "akash1b", "akash1c"]
+        assert pref == [owned, "akash1prefnotours"]  # checked, not filtered
+        assert backup == [owned]  # the non-owned backup is dropped
+        assert union == [owned, "akash1prefnotours", owned]
+        assert "1 of 2 backups dropped, not ours" in capsys.readouterr().out
+
+    def test_all_non_owned_backups_are_dropped_with_a_loud_line(self, monkeypatch, capsys):
+        owned = self._owned()
+        monkeypatch.setenv("AKASH_PROVIDERS", owned)
+        monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", "akash1a,akash1b")
+        pref, backup, union = resolve_tiers()
+        assert pref == [owned] and backup == [] and union == [owned]
+        assert (
+            "2 of 2 backups dropped, not ours; running with primaries only"
+            in capsys.readouterr().out
+        )
+
+    def test_a_preferred_tier_with_no_owned_primary_refuses(self, monkeypatch, capsys):
+        monkeypatch.setenv("AKASH_PROVIDERS", "akash1notours")
+        monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", self._owned())  # backups cannot stand in
+        with pytest.raises(SystemExit):
+            resolve_tiers()
+        assert "no owned primary" in capsys.readouterr().out.lower()
 
     def test_whitespace_and_empty_entries_stripped(self, monkeypatch):
-        monkeypatch.setenv("AKASH_PROVIDERS", " akash1a , , akash1b ")
+        owned = self._owned()
+        monkeypatch.setenv("AKASH_PROVIDERS", f" {owned} , , akash1b ")
         monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", " , ,")
         pref, backup, _ = resolve_tiers()
-        assert pref == ["akash1a", "akash1b"]
+        assert pref == [owned, "akash1b"]
         assert backup == []
 
 

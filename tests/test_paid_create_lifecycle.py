@@ -184,6 +184,9 @@ def test_lifecycle_foreign_response_receipt_reaches_no_cleanup_call_site(
 ) -> None:
     for name in ("AKASH_API_KEY", "AKASH_PROVIDERS", "SSH_PUBKEY"):
         monkeypatch.setenv(name, "configured")
+    # The stand-in primary plays an owned provider (the env tiers are owned-filtered,
+    # GA D-20261223-126), so the run reaches the receipt path this test is about.
+    monkeypatch.setattr(_e2e, "is_owned_provider", lambda p: p == "configured")
     foreign = {
         "operation_id": "another-operation",
         "state": "create_response_received",

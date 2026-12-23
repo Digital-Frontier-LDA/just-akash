@@ -524,6 +524,11 @@ def test_a_repeated_provider_runs_once_so_its_failure_stands(tmp_path, monkeypat
 
 
 def test_a_backup_that_repeats_a_preferred_provider_runs_once(tmp_path, monkeypatch):
+    # The env tiers are owned-filtered (GA D-20261223-126); these stand-in names play
+    # owned providers here, so the repeat survives the filter and the dedupe is tested.
+    from just_akash import _e2e
+
+    monkeypatch.setattr(_e2e, "is_owned_provider", lambda p: p in {"akash1a", "akash1b"})
     monkeypatch.setenv("AKASH_PROVIDERS", "akash1a,akash1b")
     monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", "akash1a")
     rc, tested = _run_main_in_order(
