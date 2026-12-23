@@ -166,6 +166,8 @@ CREATE_ALREADY_EXISTS_UNRESOLVED = (
 )
 _FIXED_REFUSALS = frozenset({RECEIPT_CREATE_ALREADY_EXISTS, CREATE_ALREADY_EXISTS_UNRESOLVED})
 
+INVALID_LISTED_DSEQ = "the Console listed a deployment without a valid DSEQ; pass --dseq"
+
 # Our own fixed local refusals: they carry no upstream text at all, so they cross
 # the boundary unchanged. Exact strings first; the parameterized ones (a position,
 # a line/column, a path) by shape. Anything that is not one of these is treated as
@@ -208,7 +210,7 @@ _FIXED_LOCAL_MESSAGES = frozenset(
         "create returned a DSEQ outside uint64; submitting receipt retained",
         "AKASH_API_KEY or AKASH_API_KEYS must be set",
         "No deployment selected",
-        "the Console listed a deployment without a valid DSEQ; pass --dseq",
+        INVALID_LISTED_DSEQ,
     }
 )
 _FIXED_LOCAL_PATTERNS = (

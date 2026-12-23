@@ -129,7 +129,7 @@ def _resolve_deployment_client(
 ) -> tuple[Any, str]:
     """Resolve legacy Console ownership or collect owner-bound containment evidence."""
 
-    from ._confidential import canonical_dseq
+    from ._confidential import INVALID_LISTED_DSEQ, canonical_dseq
     from .api import AkashConsoleAPI, _extract_dseq, _interactive_pick, _resolve_dseq
     from .wallet_pool import (
         configured_api_keys,
@@ -175,9 +175,7 @@ def _resolve_deployment_client(
             if found and not canonical_dseq(found):
                 # Remote text, not an identity: refuse before it is picked, printed or put in
                 # a request. Not skipped: that could leave one other row to be picked unasked.
-                raise RuntimeError(
-                    "the Console listed a deployment without a valid DSEQ; pass --dseq"
-                )
+                raise RuntimeError(INVALID_LISTED_DSEQ)
             if found and found not in owner_by_dseq:
                 owner_by_dseq[found] = client
                 deployments.append(row)

@@ -28,9 +28,11 @@ from typing import Any
 
 from ._confidential import (
     CREATE_ALREADY_EXISTS_UNRESOLVED,
+    INVALID_LISTED_DSEQ,
     RECEIPT_CREATE_ALREADY_EXISTS,
     WithheldError,
     active,
+    canonical_dseq,
     display,
     raise_sanitized,
     raise_unchained,
@@ -1664,6 +1666,16 @@ def format_deployments_json(deployments: list[dict[str, Any]]) -> str:
     return _json_output(rows)
 
 
+def _menu_text(value: object, kind: str, limit: int) -> str:
+    """One Console field as plain text for the picker: withheld like any diagnostic when
+    withholding is on, and always one printable line of at most ``limit`` characters."""
+    from .wallet_pool import _one_line  # wallet_pool imports this module
+
+    text = _one_line(display(value, kind), limit)
+    # _one_line removes ANSI and control characters; this covers the rest (bidi overrides).
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
 def _interactive_pick(deployments: list[dict[str, Any]], client: "AkashConsoleAPI") -> str:
     import termios
     import tty
@@ -1677,6 +1689,8 @@ def _interactive_pick(deployments: list[dict[str, Any]], client: "AkashConsoleAP
         dseq = _extract_dseq(deployments[0])
         if not dseq:
             raise RuntimeError("Could not extract dseq from deployment")
+        if not canonical_dseq(dseq):
+            raise RuntimeError(INVALID_LISTED_DSEQ)
         return dseq
 
     tags = _load_tags()
@@ -1685,10 +1699,17 @@ def _interactive_pick(deployments: list[dict[str, Any]], client: "AkashConsoleAP
         if not isinstance(d, dict):
             continue
         dseq = _extract_dseq(d) or "?"
+        if dseq != "?" and not canonical_dseq(dseq):
+            raise RuntimeError(INVALID_LISTED_DSEQ)
         tag = tags.get(dseq, "")
-        provider = (_extract_lease_provider(d) or "no lease")[:24]
+        lease_provider = _extract_lease_provider(d)
+        provider = _menu_text(lease_provider, "address", 64)[:24] if lease_provider else "no lease"
         ssh = _extract_ssh_info(d)
-        ssh_str = f"{ssh['host']}:{ssh['port']}" if ssh else "no SSH"
+        ssh_str = (
+            f"{_menu_text(ssh['host'], 'host', 48)}:{_menu_text(ssh['port'], 'number', 8)}"
+            if ssh
+            else "no SSH"
+        )
         label = f"{dseq}  {tag}" if tag else dseq
         items.append((dseq, label, provider, ssh_str))
 
@@ -1740,6 +1761,8 @@ def _interactive_pick(deployments: list[dict[str, Any]], client: "AkashConsoleAP
 
     sys.stdout.write("\r\n")
     dseq = items[selected][0]
+    if not canonical_dseq(dseq):
+        raise RuntimeError(INVALID_LISTED_DSEQ)
     print(f"Selected: {dseq}")
     return dseq
 
