@@ -74,6 +74,27 @@ def test_the_recipe_reads_no_backup_environment_variable():
     assert "JUST_UP_BACKUP_PROVIDERS" not in code and "AKASH_PROVIDERS_BACKUP" not in code
 
 
+def test_an_empty_backup_value_adds_no_flag_and_has_no_default():
+    # `just up backup=` must pass no --backup-provider: the only append sits inside
+    # the non-empty guard, and the recipe has no default value or env fallback to
+    # reach for (an env fallback was openmix-wqz2y; a default would re-arm the tier).
+    text = (ROOT / "Justfile").read_text()
+    up = text[text.index("\nup ") : text.index("\n# Connect")]
+    lines = up.splitlines()
+    guard = next(i for i, ln in enumerate(lines) if '[ -n "$_backup_csv" ]' in ln)
+    flags = [i for i, ln in enumerate(lines) if "--backup-provider" in ln]
+    assert len(flags) == 1, "one append, and only inside the non-empty guard"
+    flag = flags[0]
+    assert guard < flag, "the flag is added only when the value is non-empty"
+
+    def indent(ln: str) -> int:
+        return len(ln) - len(ln.lstrip())
+
+    assert indent(lines[flag]) > indent(lines[guard]), (
+        "the append is not nested inside the non-empty guard"
+    )
+
+
 def test_both_e2e_callers_pass_their_backup_tier_as_the_parameter():
     for f in ("just_akash/test_secrets_e2e.py", "just_akash/test_shell_e2e.py"):
         src = (ROOT / f).read_text()

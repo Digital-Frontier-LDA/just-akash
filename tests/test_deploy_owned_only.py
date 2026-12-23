@@ -101,7 +101,11 @@ def test_a_non_owned_provider_in_either_tier_is_refused_before_create(
     kw: dict[str, Any] = {"backup_providers": [STRANGER]} if tier == "backup" else {}
     with pytest.raises(RuntimeError, match="not one of our own providers") as err:
         deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, **kw)
-    assert STRANGER in str(err.value)
+    msg = str(err.value)
+    # The refusal lists no full address: count, position, shortened form only (GA D-20261223-126).
+    assert STRANGER not in msg, msg
+    assert "1 provider(s)" in msg and "first refused at position 2 of the input list" in msg
+    assert f"{STRANGER[:10]}…{STRANGER[-4:]}" in msg
     client.create_deployment.assert_not_called()
 
 
@@ -219,6 +223,38 @@ def test_n6_both_emptiest_capacity_probes_go_through_the_eligible_filter():
     assert deploy_mod._eligible_bidders(bids, [H4I], [HURRICANE]) == [H4I, HURRICANE]
 
 
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_n6_a_late_stranger_bid_in_the_fallback_window_is_never_probed(
+    MockAPI, mock_time, tmp_path, monkeypatch
+):
+    # CodeRabbit thread: the source-text pin above cannot prove the runtime path. A
+    # stranger bid that first appears in the fallback window must never reach a
+    # capacity probe, while the owned late bidder still deploys.
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        deploy_mod,
+        "capacity_by_provider",
+        lambda providers, *a, **k: seen.append(list(providers)) or {},
+    )
+    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I, bids=())
+    polls = {"n": 0}
+
+    def _bids(_dseq):
+        polls["n"] += 1
+        # The first poll (collection window) sees nothing; the stranger and the owned
+        # bidder both appear only in the fallback window.
+        return [] if polls["n"] == 1 else [_make_bid(STRANGER, 1), _make_bid(H4I, 2)]
+
+    client.get_bids.side_effect = _bids
+    result = deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=15, select="emptiest")
+    assert result["provider"] == H4I
+    assert len(seen) == 2, seen  # the initial snapshot and the fallback-window additions
+    assert seen[0] == [], seen
+    assert all(STRANGER not in s for s in seen), seen
+    assert H4I in seen[1], seen
+
+
 # --- GA ruling D-20261222-244: the D-233 stop rule, the opt-out refuses always ----------------
 
 
@@ -262,7 +298,10 @@ def test_a_ci_only_provider_is_refused_like_any_third_party(
     client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I)
     with pytest.raises(RuntimeError, match="not one of our own providers") as err:
         deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, backup_providers=[FALLBACK_1])
-    assert FALLBACK_1 in str(err.value)
+    msg = str(err.value)
+    assert FALLBACK_1 not in msg, msg
+    assert "first refused at position 2 of the input list" in msg
+    assert f"{FALLBACK_1[:10]}…{FALLBACK_1[-4:]}" in msg
     client.create_deployment.assert_not_called()
 
 
@@ -303,7 +342,8 @@ def test_a_policy_refusal_emits_config_error(
     # GA on 19:35Z: name what caused it, so the run shows which candidate to fix.
     context = events[0].get("context") or {}
     if case == "ci_only_backup":
-        assert context.get("provider") == FALLBACK_1, context
+        # No full address in the context either: the first refused one, shortened.
+        assert context.get("provider") == f"{FALLBACK_1[:10]}…{FALLBACK_1[-4:]}", context
         assert context.get("refused_providers") == 1, context
     else:
         assert context.get("option") == "--allow-third-party-providers", context
