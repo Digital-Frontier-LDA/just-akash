@@ -79,6 +79,39 @@ def test_deliberate_non_matches_do_not_refuse():
         assert rna.admit_job([cmd]).admitted, cmd
 
 
+def test_mentions_that_are_not_commands_are_not_refused():
+    # GA D-20261223-136: a false refusal costs a legitimate job its pool.
+    # Filenames, shell comments, quoted echo/printf strings, a deselected
+    # test label, an uninstall, and compose subcommands that create no
+    # namespace (version, config) must all stay clean.
+    for cmd in (
+        "yamllint docker-compose.yml",
+        "cat docker-compose.yml",
+        "ls docker-compose.yaml",
+        "# we never docker build here",
+        "pytest -q  # docker run would be unsupported",
+        "echo 'docker run is unsupported'",
+        'echo "testcontainers unavailable"',
+        "printf 'docker build %s\\n' app",
+        'pytest -m "not testcontainers"',
+        "pip uninstall testcontainers",
+        "docker compose version",
+        "docker compose config",
+        "docker-compose version",
+    ):
+        assert rna.admit_job([cmd]).admitted, cmd
+
+
+def test_a_real_need_next_to_quoted_or_commented_text_is_still_refused():
+    for cmd in (
+        "echo 'done' && docker run --rm app",
+        'echo "ok"; docker image build .',
+        # An unquoted command substitution still runs: it is scanned.
+        "echo $(docker run x)",
+    ):
+        assert not rna.admit_job([cmd]).admitted, cmd
+
+
 # --------------------------------------------------------------------------
 # Each named need is refused, and the refusal names it
 # --------------------------------------------------------------------------
@@ -90,6 +123,24 @@ def test_deliberate_non_matches_do_not_refuse():
         ("docker build -t app .", "container image build"),
         ("docker buildx build --load .", "container image build"),
         ("docker buildx bake -f compose.yaml", "container image build"),
+        # GA D-20261223-136: the missed spellings — backslash-newline
+        # continuations are joined before matching, the long `docker image
+        # build` / `docker container run` forms, and options placed before
+        # the subcommand.
+        ("docker image build -t app .", "container image build"),
+        ("docker container run --rm app", "docker/podman run"),
+        ("docker --context x build -t app .", "container image build"),
+        ("docker -H h run --rm app", "docker/podman run"),
+        ("podman --root /x build -t app .", "container image build"),
+        ("docker buildx --builder b build .", "container image build"),
+        ("docker \\\nbuild -t app .", "container image build"),
+        ("podman \\\nrun --rm app", "docker/podman run"),
+        ("unshare \\\n-m true", "unshare"),
+        # Compose needs a subcommand that creates a namespace; `start` and
+        # `build` do, `version` and `config` do not.
+        ("docker compose start", "compose"),
+        ("docker compose build", "compose"),
+        ("docker-compose start", "compose"),
         # --isolation=chroot avoids the USER namespace but still needs the
         # MOUNT namespace (issue #398) — it must be refused too.
         ("docker build --isolation=chroot -t app .", "container image build"),
@@ -246,6 +297,7 @@ def _wf(jobs: str) -> str:
         ".github/workflows/ci.yml",
         ".github/workflows/ci.yaml",
         ".github/workflows/e2e-shell.yaml",
+        ".github/workflows/a_b-c.d9.yml",
     ],
 )
 def test_workflow_path_accepts_single_segment_workflow_files(path):
@@ -265,11 +317,26 @@ def test_workflow_path_accepts_single_segment_workflow_files(path):
         (".github/workflows/sub/ci.yml", "not a single file"),
         (".github/workflows/../ci.yml", "contains '..'"),
         (".github/workflows/ci..yml", "contains '..'"),
-        ("/github/workflows/ci.yml", "absolute"),
+        ("/github/workflows/ci.yml", "not under .github/workflows/"),
         (".github\\workflows\\ci.yml", "backslash"),
-        (".github/workflows/ci\nyml", "newline"),
-        (".github/workflows/ci\r\nyml", "newline"),
-        (".github/workflows/ci\0yml", "NUL"),
+        # GA D-20261223-136: the path is an exact allowlist.  Nothing encoded,
+        # URL-quoted or carrying any other character gets through — a later
+        # decode or a contents-API URL must not be able to read anything but
+        # the named file (and a ref never lives inside the path).
+        (".github/workflows/%2e%2e%2f%2e%2e%2fsecret.yml", "outside [A-Za-z0-9_.-]"),
+        (".github/workflows/%2e%2e.yml", "outside [A-Za-z0-9_.-]"),
+        (".github/workflows/ci.yml?ref=evil&x=.yml", "outside [A-Za-z0-9_.-]"),
+        (".github/workflows/a#.yml", "outside [A-Za-z0-9_.-]"),
+        (".github/workflows/ci .yml", "outside [A-Za-z0-9_.-]"),
+        (".github/workflows/ci;x.yml", "outside [A-Za-z0-9_.-]"),
+        (".github/workflows/ci\tyml", "control or non-ASCII"),
+        (".github/workflows/ci\x1b.yml", "control or non-ASCII"),
+        (".github/workflows/ci\nyml", "control or non-ASCII"),
+        (".github/workflows/ci\r\nyml", "control or non-ASCII"),
+        (".github/workflows/ci\0yml", "control or non-ASCII"),
+        (".github/workflows/ci\u2028.yml", "control or non-ASCII"),
+        (".github/workflows/ci．yml", "control or non-ASCII"),
+        (".github/workflows/-ci.yml", "starts with a hyphen"),
     ],
 )
 def test_workflow_path_rejects_everything_else(path, reason):
@@ -374,6 +441,94 @@ def test_workflow_scan_runs_on_untieable_to_the_pool_is_not_checked(runs_on):
     assert "cannot be tied" in scan.not_checked_reason
 
 
+# GA D-20261223-136 Q1: a need PROVEN in any tied consumer refuses (exit 3),
+# whatever else in the file could not be read.  NOT CHECKED is only for
+# "no proven need AND something was not read".
+def test_workflow_scan_need_in_a_tied_consumer_refuses_despite_an_untieable_job():
+    for runs_on in (
+        '    runs-on: "${{ matrix.os }}"\n',
+        '    runs-on: "${{ needs.setup.outputs.labels }}"\n',
+    ):
+        jobs = POOL_JOB + CONSUMER_BUILDS + (
+            f"  matrix:\n    needs: pool\n{runs_on}    steps:\n      - run: pytest -q\n"
+        )
+        scan = rna.admit_workflow(_wf(jobs))
+        assert scan.refused, runs_on
+        assert scan.job_needs == (rna.JobNeed(job="work", needs=("container image build",)),)
+
+
+def test_workflow_scan_refuses_when_any_tied_consumer_has_a_need_even_if_another_is_action_only():
+    # B2: every consumer is scanned before any NOT CHECKED decision.
+    other = (
+        "  other:\n    needs: pool\n"
+        '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+    )
+    for first, second in ((CONSUMER_BUILDS, other), (other, CONSUMER_BUILDS)):
+        scan = rna.admit_workflow(_wf(POOL_JOB + first + second))
+        assert scan.refused
+        assert scan.job_needs == (rna.JobNeed(job="work", needs=("container image build",)),)
+
+
+def test_workflow_scan_clean_consumer_plus_action_only_consumer_is_not_checked_and_names_it():
+    other = (
+        "  other:\n    needs: pool\n"
+        '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+    )
+    scan = rna.admit_workflow(_wf(POOL_JOB + CONSUMER_PLAIN + other))
+    assert not scan.checked
+    assert "other" in scan.not_checked_reason
+    assert "work" not in scan.not_checked_reason
+
+
+# A job that hands the pool's runner-targets to a nested reusable workflow
+# via `with:`: its steps live in another file, so it is listed as not read.
+NESTED_HANDOFF = (
+    "  nested:\n"
+    "    needs: pool\n"
+    "    uses: acme/widgets/.github/workflows/nested-build.yml@main\n"
+    "    with:\n"
+    '      targets: "${{ needs.pool.outputs.runner-targets }}"\n'
+)
+
+
+def test_workflow_scan_runner_targets_handed_to_a_nested_workflow_is_listed_not_read():
+    # A clean tied consumer plus the hand-off: NOT CHECKED, naming the hand-off.
+    scan = rna.admit_workflow(_wf(POOL_JOB + CONSUMER_PLAIN + NESTED_HANDOFF))
+    assert not scan.checked
+    assert "nested" in scan.not_checked_reason
+    assert "nested reusable workflow" in scan.not_checked_reason
+    # A proven need in the tied consumer still refuses.
+    scan = rna.admit_workflow(_wf(POOL_JOB + CONSUMER_BUILDS + NESTED_HANDOFF))
+    assert scan.refused
+    assert scan.job_needs == (rna.JobNeed(job="work", needs=("container image build",)),)
+    # A uses/with job that does not hand off runner-targets is a plain job.
+    plain_nested = (
+        "  nested2:\n"
+        "    uses: acme/widgets/.github/workflows/nested-build.yml@main\n"
+        "    with:\n"
+        "      image: alpine\n"
+    )
+    scan = rna.admit_workflow(_wf(POOL_JOB + CONSUMER_PLAIN + plain_nested))
+    assert scan.checked
+    assert not scan.refused
+
+
+def test_workflow_scan_pool_call_reference_segment_count_is_checked():
+    # Only <owner>/<repo>/<path> names the pool; any other segment count is
+    # not a pool call, and the scan must say so rather than scan anything.
+    for uses in (
+        "acme/widgets/.github/workflows/extra/runner-pool.yml@main",
+        "acme/.github/workflows/runner-pool.yml@main",
+    ):
+        scan = rna.admit_workflow(_wf(f"  pool:\n    uses: {uses}\n" + CONSUMER_PLAIN))
+        assert not scan.checked, uses
+        assert "runner-pool" in scan.not_checked_reason, uses
+
+
 def test_workflow_scan_no_consumer_found_is_not_checked():
     jobs = POOL_JOB + "  hosted:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest -q\n"
     scan = rna.admit_workflow(_wf(jobs))
@@ -400,6 +555,51 @@ def test_workflow_scan_unusable_text_is_not_checked(text):
     scan = rna.admit_workflow(text)
     assert not scan.checked
     assert scan.not_checked_reason
+
+
+# GA D-20261223-136 B1: ANY exception from parsing — not just YAMLError — is
+# NOT CHECKED, never a traceback.  B1/S1: merge keys, a text size cap and a
+# nesting depth cap keep the parse bounded.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x: 2026-13-45\n",  # untagged bad date: a ValueError, not a YAMLError
+        "x: 0b_\n",  # also a ValueError
+        "x: !!int abc\n",  # bad tag
+        "x: !!bool abc\n",  # a KeyError from the safe constructor
+        "x: !!timestamp abc\n",  # an AttributeError from the safe constructor
+    ],
+)
+def test_workflow_scan_unparseable_text_is_not_checked_never_a_crash(text):
+    scan = rna.admit_workflow(text)
+    assert not scan.checked
+    assert "YAML" in scan.not_checked_reason
+
+
+def test_workflow_scan_deep_nesting_is_not_checked():
+    scan = rna.admit_workflow("x: " + "[" * 3000)
+    assert not scan.checked
+
+
+def test_workflow_scan_merge_keys_are_refused_before_any_expansion():
+    scan = rna.admit_workflow("a: &x {b: 1, c: 2}\nm: <<: [*x, *x]\n")
+    assert not scan.checked
+    assert "merge key" in scan.not_checked_reason
+
+
+def test_workflow_scan_oversized_text_is_not_checked():
+    scan = rna.admit_workflow("a: 1\n" + "# padding line\n" * 300_000)
+    assert not scan.checked
+    assert "too large" in scan.not_checked_reason
+
+
+def test_workflow_scan_python_tags_are_not_checked_and_execute_nothing(tmp_path):
+    # Pins yaml.safe_load: under an unsafe loader this tag would call
+    # os.system and create the marker file, and the test fails.
+    marker = tmp_path / "pwned"
+    scan = rna.admit_workflow(f'x: !!python/object/apply:os.system ["touch {marker}"]\n')
+    assert not scan.checked
+    assert not marker.exists()
 
 
 def test_workflow_scan_consumer_with_only_action_steps_is_not_checked():
@@ -430,6 +630,32 @@ def test_workflow_scan_action_steps_are_noted_not_visible_never_a_pass():
         "job 'work' step 1 uses actions/checkout@v4",
         "job 'work' step 3 uses acme/build@v1",
     )
+
+
+# GA D-20261223-136: every job id and uses value that is printed is escaped:
+# a raw newline in one must not be able to open a `::` workflow-command line.
+def test_workflow_scan_printed_job_ids_and_uses_values_escape_control_chars():
+    consumer = (
+        '  "work\\n2":\n'
+        "    needs: pool\n"
+        '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+        "    steps:\n"
+        '      - uses: "act\\n::error::INJ"\n'
+    )
+    scan = rna.admit_workflow(_wf(POOL_JOB + consumer + "      - run: docker build -t app .\n"))
+    assert scan.refused
+    message = rna.workflow_refusal_message(scan.job_needs)
+    assert "\n" not in message
+    assert "\\x0a" in message
+    # The not-visible note for the action step escapes its uses value too.
+    scan = rna.admit_workflow(_wf(POOL_JOB + consumer + "      - run: pytest -q\n"))
+    assert scan.checked
+    assert not scan.refused
+    assert len(scan.not_visible) == 1
+    note = scan.not_visible[0]
+    assert "\n" not in note
+    assert "\\x0a" in note
+    assert "::error::INJ" in note
 
 
 def test_workflow_scan_names_every_need_and_every_job():
@@ -533,3 +759,71 @@ def test_cli_workflow_mode_not_checked_lines(capsys, monkeypatch):
         for word in ("admitted", "passed", "safe"):
             assert word not in lowered, (word, line)
     assert ".github/workflows/../../etc/passwd" not in out
+
+
+# GA D-20261223-136 Q1, at the CLI: a proven need in a tied consumer is a
+# refusal (exit 3) even when another job's runs-on cannot be tied.
+def test_cli_workflow_mode_refuses_a_tied_need_despite_an_untieable_job(tmp_path, capsys, monkeypatch):
+    for env in (rna.WORKFLOW_PATH_ENV, rna.WORKFLOW_TEXT_ENV):
+        monkeypatch.delenv(env, raising=False)
+    fixture = tmp_path / "ci.yml"
+    fixture.write_text(
+        _wf(
+            POOL_JOB + CONSUMER_BUILDS
+            + '  matrix:\n    needs: pool\n    runs-on: "${{ matrix.os }}"\n'
+            "    steps:\n      - run: pytest -q\n"
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "gh_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    code = rna.main(["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)])
+    assert code == rna.REFUSAL_EXIT
+    err = capsys.readouterr().err
+    assert "REFUSED at admission" in err
+    assert "'work'" in err
+    assert out.read_text() == "failure_reason=JOB_REQUIRES_NAMESPACES\n"
+
+
+def test_cli_workflow_mode_output_never_opens_a_workflow_command_line(tmp_path, capsys, monkeypatch):
+    for env in (rna.WORKFLOW_PATH_ENV, rna.WORKFLOW_TEXT_ENV):
+        monkeypatch.delenv(env, raising=False)
+    fixture = tmp_path / "ci.yml"
+    fixture.write_text(
+        _wf(
+            POOL_JOB
+            + '  "work\\n2":\n    needs: pool\n'
+            '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+            "    steps:\n"
+            '      - uses: "act\\n::error::INJ"\n'
+            "      - run: pytest -q\n"
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        rna.main(["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]) == 0
+    )
+    out = capsys.readouterr().out
+    assert not any(line.startswith("::") for line in out.splitlines())
+    assert "\n::error" not in out
+    assert "\\x0a" in out
+
+
+def test_cli_workflow_mode_prints_the_not_visible_lines(tmp_path, capsys, monkeypatch):
+    for env in (rna.WORKFLOW_PATH_ENV, rna.WORKFLOW_TEXT_ENV):
+        monkeypatch.delenv(env, raising=False)
+    fixture = tmp_path / "ci.yml"
+    fixture.write_text(
+        _wf(
+            POOL_JOB + "  work:\n    needs: pool\n"
+            '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - run: pytest -q\n"
+        ),
+        encoding="utf-8",
+    )
+    assert rna.main(["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]) == 0
+    out = capsys.readouterr().out
+    assert any(line.startswith("not visible to this scan:") for line in out.splitlines())
+    assert "actions/checkout@v4" in out
