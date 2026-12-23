@@ -1359,7 +1359,8 @@ class TestHostedJobsAreNotPoolJobs:
         assert scan.findings == ()
 
     @pytest.mark.parametrize(
-        "runs_on", ["ubuntu-latest", "ubuntu-24.04", "[ubuntu-latest]", "windows-latest", "macos-14"]
+        "runs_on",
+        ["ubuntu-latest", "ubuntu-24.04", "[ubuntu-latest]", "windows-latest", "macos-14"],
     )
     def test_every_hosted_label_is_skipped(self, runs_on):
         scan = rna.scan_workflow(
