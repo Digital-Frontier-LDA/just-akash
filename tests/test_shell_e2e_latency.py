@@ -48,8 +48,12 @@ def test_a_spent_budget_is_the_latency_outcome(monkeypatch):
     )
     # The TimeoutExpired is replaced, not chained under the typed outcome: it
     # carries the partial output flushed before the kill, and the outcome exists
-    # precisely to report the budget with no output.
+    # precisely to report the budget with no output. `from None` is proven by
+    # the suppressed context — a plain `raise` also leaves `__cause__` None but
+    # would still chain and render the TimeoutExpired (and its output) under
+    # the typed outcome.
     assert e.__cause__ is None
+    assert e.__suppress_context__ is True
 
 
 def test_the_latency_outcome_never_carries_output_or_env_values(monkeypatch):
@@ -110,6 +114,33 @@ def test_a_transport_error_is_not_the_latency_outcome(monkeypatch):
         )
 
 
+def test_run_labeled_makes_exactly_one_call_with_the_budget(monkeypatch):
+    """⛔ No retry, no budget change — pinned INSIDE the wrapper, where the
+    other tests in this file cannot see. A retry loop around the call, or a
+    dropped `timeout=` (spending run's 60s default while the outcome says 30s),
+    would survive every other test here.
+    """
+    calls: list[tuple[list[str], dict]] = []
+
+    def _record(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(shell_e2e, "run", _record)
+    result = run_labeled(
+        shell_e2e._cmd_exec("echo hello from lease-shell", _DSEQ),
+        operation="exec: echo hello from lease-shell",
+        timeout=30,
+    )
+    assert len(calls) == 1, f"run_labeled retried the exec: {len(calls)} calls to run"
+    _argv, kwargs = calls[0]
+    assert kwargs.get("timeout") == 30, (
+        f"run_labeled did not pass the 30s budget to run: {kwargs!r} — the 60s "
+        "default would be spent while the outcome reports a 30s budget"
+    )
+    assert result.returncode == 0
+
+
 def test_every_lease_shell_exec_and_inject_call_translates_its_own_timeout():
     """⛔ THE WIRING, NOT THE SAMPLE. Driving main() to step 4 proves the echo
     exec; the inject, cat and stat calls are only reached when the run is going
@@ -141,6 +172,45 @@ def test_every_lease_shell_exec_and_inject_call_translates_its_own_timeout():
     assert not bare, (
         "a lease-shell exec/inject call still goes through bare run — a timeout "
         f"there reports as an unexpected error, not the latency outcome: {bare}"
+    )
+
+    # Positive control: the wiring test above only forbids bare run. Moving a
+    # call to `subprocess.run` directly, or removing it, would stay green
+    # without these. Assert the four run_labeled calls with their operation
+    # labels and their 30s budgets — one each of echo, inject, cat, stat.
+    labeled = []
+    for node in ast.walk(main_fn):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "run_labeled"
+        ):
+            continue
+        kwargs = {k.arg: k.value for k in node.keywords}
+        timeout = kwargs.get("timeout")
+        labeled.append(
+            (
+                ast.get_source_segment(src, kwargs.get("operation")) or "",
+                timeout.value if isinstance(timeout, ast.Constant) else None,
+            )
+        )
+    assert len(labeled) == 4, (
+        "expected the four lease-shell operations (echo, inject, cat, stat) "
+        f"through run_labeled in main; found {len(labeled)}: {labeled}"
+    )
+    for marker in (
+        "exec: echo hello from lease-shell",
+        "inject",
+        "exec: cat ",
+        "exec: stat -c %a",
+    ):
+        assert sum(1 for op, _ in labeled if marker in op) == 1, (
+            f"the {marker!r} operation is missing or duplicated among the "
+            f"run_labeled calls: {labeled}"
+        )
+    assert all(timeout == 30 for _, timeout in labeled), (
+        "a lease-shell operation lost its 30s budget in main: "
+        f"{[t for _, t in labeled]}"
     )
 
 

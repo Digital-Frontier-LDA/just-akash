@@ -941,9 +941,16 @@ def test_the_tmp_derived_candidate_never_reaches_a_shell_interpolation():
     shell_calls = [
         n
         for n in ast.walk(fn)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "run"
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id in ("run", "run_labeled")
     ]
-    assert shell_calls, "no run() calls found in main — re-anchor, do not delete"
+    ids = {n.func.id for n in shell_calls}
+    assert "run" in ids and "run_labeled" in ids, (
+        f"expected both bare run() (the status probes) and run_labeled() "
+        f"(the lease-shell exec/inject, whose budget #391 pins) in main; found "
+        f"{sorted(ids)!r} — a rename silently narrowed this guard, re-anchor it"
+    )
     for call in shell_calls:
         names = {m.id for m in ast.walk(call) if isinstance(m, ast.Name)}
         assert "recovered_dseq" not in names, (
