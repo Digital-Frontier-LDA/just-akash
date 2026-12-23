@@ -190,6 +190,8 @@ _FIXED_LOCAL_MESSAGES = frozenset(
         "receipt parent must have exact private mode 0700",
         "create returned a non-canonical DSEQ; submitting receipt retained",
         "create returned a DSEQ outside uint64; submitting receipt retained",
+        "AKASH_API_KEY or AKASH_API_KEYS must be set",
+        "No deployment selected",
     }
 )
 _FIXED_LOCAL_PATTERNS = (
@@ -199,6 +201,21 @@ _FIXED_LOCAL_PATTERNS = (
     re.compile(r"receipt SDL must contain exactly one mapping at .+"),
     re.compile(r"receipt parent does not exist: .+"),
     re.compile(r"receipt path already exists; refusing to overwrite: .+"),
+    # The wallet lookup's own refusals: a DSEQ, counts and our verdict, nothing remote.
+    re.compile(
+        r"deployment [0-9]{1,20} was not readable under any of [0-9]+ configured Console wallets"
+    ),
+    re.compile(
+        r"OWNER_LOOKUP_UNREACHABLE: deployment [0-9]{1,20} could not be read: the owner-lookup "
+        r"wall-clock deadline \([0-9]+s\) expired with [0-9]+ of [0-9]+ configured wallet\(s\) "
+        r"tried \(attempts per wallet position: \[[0-9, ]*\]\); "
+        r"ownership is unproven, not disproven"
+    ),
+    re.compile(
+        r"OWNER_LOOKUP_UNREACHABLE: deployment [0-9]{1,20} could not be read: at least one "
+        r"configured Console wallet did not answer within its retry budget \(attempts per wallet "
+        r"position: \[[0-9, ]*\]\), so ownership is unproven, not disproven"
+    ),
 )
 _API_ERROR_PREFIX = re.compile(r"API Error \([0-9]{3}\): ")
 # Our own fixed operational wrappers. Their tail always carries the output of

@@ -1044,11 +1044,15 @@ def main():
 
     # ── update ─────────────────────────────────────────
     elif args.command == "update":
+        from ._confidential import withheld_scope
         from .deploy import update
         from .sdl_validate import SDLValidationError
 
         try:
-            client, dseq = _resolve_deployment_client(args.dseq)
+            # Always on here: the Console can echo an earlier submission, whatever this
+            # run passes. Our own lookup messages (the DSEQ, the verdict) still show.
+            with withheld_scope(True):
+                client, dseq = _resolve_deployment_client(args.dseq)
             update(
                 dseq=dseq,
                 sdl_path=args.sdl,
@@ -1220,7 +1224,9 @@ def main():
         from ._confidential import withheld_scope
 
         try:
-            client, dseq = _resolve_deployment_client(args.dseq)
+            # Always on for the wallet lookup, as in update.
+            with withheld_scope(True):
+                client, dseq = _resolve_deployment_client(args.dseq)
             # Same boundary as deploy and update. It opens before any --env / --env-file
             # value is touched and closes after the last transport call.
             with withheld_scope(bool(args.env_vars or args.env_file)):
