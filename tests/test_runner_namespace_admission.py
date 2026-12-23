@@ -155,10 +155,11 @@ def test_refusal_message_names_the_need_and_promises_no_lease_no_fallback():
 # --------------------------------------------------------------------------
 
 
-def test_cli_admits_then_refuses_with_the_reason(tmp_path, capsys, monkeypatch):
+def test_cli_then_refuses_with_the_reason(tmp_path, capsys, monkeypatch):
     out = tmp_path / "gh_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     assert rna.main(["--steps", json.dumps(["pytest -q"])]) == 0
+    capsys.readouterr()  # the clean wording is tested below
     assert not out.exists()
 
     assert rna.main(["--steps", json.dumps(["docker build ."])]) == rna.REFUSAL_EXIT
@@ -167,11 +168,31 @@ def test_cli_admits_then_refuses_with_the_reason(tmp_path, capsys, monkeypatch):
     assert out.read_text() == "failure_reason=JOB_REQUIRES_NAMESPACES\n"
 
 
-def test_cli_empty_manifest_admits():
-    # An empty manifest declares nothing the function can see; it is the
-    # workflow, not the pure function, that decides what empty means.
-    assert rna.main(["--steps", ""]) == 0
-    assert rna.main(["--steps", "[]"]) == 0
+def test_cli_no_steps_says_not_checked_and_never_admitted_passed_safe(capsys):
+    # GA D-20261223-110(a): no steps given (empty or absent) means nothing was
+    # checked. The line must START with 'NOT CHECKED', and the output must
+    # never say admitted, passed or safe — exit stays 0 during migration.
+    for manifest in ("", "[]"):
+        assert rna.main(["--steps", manifest]) == 0, manifest
+        out = capsys.readouterr().out
+        assert out, manifest
+        first = out.splitlines()[0]
+        assert first.startswith("NOT CHECKED"), (manifest, first)
+        lowered = out.lower()
+        for word in ("admitted", "passed", "safe"):
+            assert word not in lowered, (manifest, word, out)
+
+
+def test_cli_steps_without_needs_says_no_need_found_in_visible_steps(capsys):
+    # GA D-20261223-110(b): steps were given and none names a need. Say the
+    # visible-steps wording — a file read cannot see inside scripts,
+    # composite actions or images — and never say safe or passed.
+    assert rna.main(["--steps", json.dumps(["pytest -q", "docker pull alpine:3.20"])]) == 0
+    out = capsys.readouterr().out
+    assert "no namespace need found in the visible steps" in out
+    lowered = out.lower()
+    for word in ("safe", "passed", "admitted"):
+        assert word not in lowered, (word, out)
 
 
 def test_cli_bad_manifest_fails_closed(tmp_path, capsys, monkeypatch):
