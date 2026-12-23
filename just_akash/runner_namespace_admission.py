@@ -31,23 +31,25 @@ from dataclasses import dataclass
 
 import yaml
 
-#: CLI exit codes (refusal, bad input — fail closed), the failure_reason the
-#: workflow writes on a refusal, and the env var that declares a job's needs.
+#: CLI exit codes (refusal, bad input, not checked = probe required — all
+#: fail closed), the failure_reason the workflow writes on a refusal, and the
+#: env var that declares a job's needs.
 REFUSAL_EXIT = 3
 BAD_INPUT_EXIT = 2
+NOT_CHECKED_EXIT = 4
 FAILURE_REASON = "JOB_REQUIRES_NAMESPACES"
 DECLARES_NEEDS_ENV = "RUNNER_POOL_DECLARES_NEEDS"
-#: The only workflow paths the CLI accepts, and the env vars carrying the
-#: path and the text (never a shell-interpolated string).
+#: The only workflow paths the CLI accepts, and the env var carrying the
+#: text (never a shell-interpolated string).
 WORKFLOW_PATH_PREFIX = ".github/workflows/"
-WORKFLOW_PATH_ENV = "ADMISSION_WORKFLOW_PATH"
 WORKFLOW_TEXT_ENV = "ADMISSION_WORKFLOW_TEXT"
 #: Parse caps: text size and raw bracket nesting; a merge key anywhere.
 MAX_WORKFLOW_TEXT_CHARS = 1_000_000
 MAX_YAML_NESTING_DEPTH = 100
-#: The bound on (job, step, run-line) visits: alias fan-out cannot stall
-#: the scan, past the cap the file is NOT CHECKED 'too large'.
-MAX_SCAN_VISITS = 100_000
+#: The bounds on the scan itself, since YAML aliases make a small file mean a
+#: huge one: steps visited (run or not) and characters of run text scanned.
+MAX_SCAN_STEPS = 10_000
+MAX_SCAN_CHARS = 2_000_000
 #: The env var carrying the lease's storage size to the probe, alongside
 #: `probe --lease-storage`. Not given or unreadable = disk missing.
 LEASE_STORAGE_ENV = "RUNNER_POOL_LEASE_STORAGE"
@@ -232,9 +234,9 @@ def _cgroup_file_value(path: str) -> int | str | None:
 
 
 def _cgroup_memory_headroom() -> int | None:
-    """The headroom under the cgroup memory limit: None when no limit file
-    is visible (no cgroup limit bounds the host number), 0 when a limit
-    file is visible but cannot be parsed — fail closed."""
+    """The headroom under the cgroup memory limit: None when the limit file
+    says 'max' (no limit bounds the host number), 0 when no limit file is
+    visible or one cannot be parsed — fail closed."""
     try:
         if os.path.exists(CGROUP_V2_MEMORY_MAX):
             limit = _cgroup_file_value(CGROUP_V2_MEMORY_MAX)
@@ -252,14 +254,15 @@ def _cgroup_memory_headroom() -> int | None:
             return max(0, limit - current)
     except (OSError, ValueError):
         return 0
-    return None
+    return 0
 
 
 def _free_memory_bytes() -> int:
     """The memory the runner really has: the smaller of /proc/meminfo
     MemAvailable (the host's) and the cgroup limit headroom (the lease's:
     v2 memory.max - memory.current, else v1). Every reading that could not
-    be made reads as 0, never as the host's number."""
+    be made, no visible limit file included, reads as 0, never as the
+    host's number."""
     available = _meminfo_available_bytes()
     headroom = _cgroup_memory_headroom()
     if headroom is None:
@@ -475,8 +478,8 @@ class ToolUse:
 
 @dataclass(frozen=True)
 class WorkflowScan:
-    """The outcome over one workflow file's text; `checked` false means the
-    steps were NOT checked (never admitted, passed or safe)."""
+    """The outcome over one workflow file's text; `checked` false means no
+    finding and something NOT checked (never admitted, passed or safe)."""
 
     checked: bool
     not_checked_reason: str = ""
@@ -489,6 +492,14 @@ class WorkflowScan:
 
 def _not_checked(reason: str) -> WorkflowScan:
     return WorkflowScan(checked=False, not_checked_reason=reason)
+
+
+def _scan_result(findings: list[ToolUse], unread: str) -> WorkflowScan:
+    """A finding refuses whatever could not be read beside it; without one,
+    anything unread makes the file NOT CHECKED."""
+    if findings or not unread:
+        return WorkflowScan(checked=True, findings=tuple(findings))
+    return _not_checked(unread)
 
 
 def _escape_log_text(value: str) -> str:
@@ -567,8 +578,9 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     The text is data: parsed under the caps by a SafeLoader subclass that
     refuses merge keys; nothing is executed. Job ids that are not strings
     (a YAML boolean, a giant int) are kept and printed as str() cut to 80
-    chars; findings in other jobs are never dropped. A job value that is
-    not a mapping, or steps that is not a list, is NOT CHECKED."""
+    chars. A job with `uses` and no `steps` calls a reusable workflow and is
+    skipped. A job that cannot be read (not a mapping, no steps list) or a
+    scan past its caps is NOT CHECKED, unless a finding refuses the file."""
     if text is None or not text.strip():
         return _not_checked("no workflow file text was given")
     if len(text) > MAX_WORKFLOW_TEXT_CHARS:
@@ -593,28 +605,36 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
         return _not_checked("no `jobs` mapping in the workflow file")
     raw = text.splitlines()
     findings: list[ToolUse] = []
-    cursor = 0
-    visits = 0
+    unread = ""
+    cursor = steps_seen = chars_seen = 0
     for job_id, job in doc["jobs"].items():
         label = _job_label(job_id)
         if not isinstance(job, dict):
-            return _not_checked(f"job '{_escape_log_text(label)}' is not a mapping")
+            unread = unread or f"job '{_escape_log_text(label)}' is not a mapping"
+            continue
+        if "uses" in job and "steps" not in job:
+            continue
         steps = job.get("steps")
         if not isinstance(steps, list):
-            return _not_checked(f"job '{_escape_log_text(label)}' has no steps list")
+            unread = unread or f"job '{_escape_log_text(label)}' has no steps list"
+            continue
         for index, step in enumerate(steps, start=1):
+            # Every step counts, run or not; a run list counts once per item.
+            run = step.get("run") if isinstance(step, dict) else None
+            steps_seen += max(1, len(run)) if isinstance(run, list) else 1
+            if steps_seen > MAX_SCAN_STEPS:
+                return _scan_result(findings, "the workflow file is too large to scan")
             for text_ in _step_texts(step):
-                # Alias fan-out bound: the (job, step, run-line) visits.
-                visits += 1
-                if visits > MAX_SCAN_VISITS:
-                    return _not_checked("the workflow file is too large to scan")
+                chars_seen += len(text_)
+                if chars_seen > MAX_SCAN_CHARS:
+                    return _scan_result(findings, "the workflow file is too large to scan")
                 line = _line_of(raw, text_, cursor)
                 cursor = max(cursor, line)
                 for tool in tool_uses(text_):
                     needs = TOOL_NEEDS[tool]
                     if not set(needs) <= declared:
                         findings.append(ToolUse(label, index, line, tool, needs))
-    return WorkflowScan(checked=True, findings=tuple(findings))
+    return _scan_result(findings, unread)
 
 
 def refusal_message(file: str, findings: Iterable[ToolUse]) -> str:
@@ -669,6 +689,11 @@ def _declared_from_env() -> frozenset[str]:
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
+def _print_not_checked(reason: str) -> int:
+    print(f"NOT CHECKED: {reason}")
+    return NOT_CHECKED_EXIT
+
+
 def _main_scan(path: str | None, text_file: str | None, text_env: str | None) -> int:
     # (a) first: a declared need the pool cannot give is not the way past
     # the rule — an unknown or impossible need refuses before anything else.
@@ -686,12 +711,10 @@ def _main_scan(path: str | None, text_file: str | None, text_env: str | None) ->
                 fh.write(f"failure_reason={FAILURE_REASON}\n")
         return REFUSAL_EXIT
     if not path:
-        print("NOT CHECKED: no workflow path was given")
-        return 0
+        return _print_not_checked("no workflow path was given")
     bad = validate_workflow_path(path)
     if bad:
-        print(f"NOT CHECKED: the workflow path is not usable: {bad}")
-        return 0
+        return _print_not_checked(f"the workflow path is not usable: {bad}")
     if text_env is not None:
         text = text_env
     elif text_file is not None:
@@ -700,15 +723,12 @@ def _main_scan(path: str | None, text_file: str | None, text_env: str | None) ->
             with open(text_file, encoding="utf-8") as fh:
                 text = fh.read(MAX_WORKFLOW_TEXT_CHARS + 1)
         except (OSError, UnicodeDecodeError):
-            print("NOT CHECKED: the workflow file text could not be read")
-            return 0
+            return _print_not_checked("the workflow file text could not be read")
     else:
-        print("NOT CHECKED: no workflow file text was given")
-        return 0
+        return _print_not_checked("no workflow file text was given")
     scan = scan_workflow(text, declared)
     if not scan.checked:
-        print(f"NOT CHECKED: {scan.not_checked_reason}")
-        return 0
+        return _print_not_checked(scan.not_checked_reason)
     if scan.findings:
         print(
             f"::error title=Pool admission refused::{refusal_message(path, scan.findings)}",
