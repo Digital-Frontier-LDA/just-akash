@@ -1044,3 +1044,30 @@ def test_cli_workflow_mode_prints_a_lone_surrogate_in_uses_without_a_traceback(
     assert "not visible to this scan:" in out
     assert "\ud800" not in out
     assert "\\xd800" in out
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'docker compose -f "docker-compose.ci.yml" up -d',
+        'docker compose -f "$COMPOSE_FILE" up -d',
+        'docker compose --profile "ci" up',
+        'docker --context "$CTX" build -t app .',
+        "podman --root '$R' build .",
+        'docker compose --profile="ci" up',
+    ],
+)
+def test_a_quoted_option_value_does_not_hide_the_subcommand(cmd):
+    # Read at de9d1698, R1: the stripper deleted a quoted value outright, so a
+    # value-taking option consumed the subcommand and the need was hidden.
+    assert not rna.admit_job([cmd]).admitted, cmd
+
+
+def test_a_quoted_option_value_does_not_turn_a_later_option_into_the_value():
+    # Same cause, the other direction: -f "$F" must not swallow --profile and
+    # leave its value to be read as the subcommand.
+    assert rna.admit_job(['docker compose -f "$F" --profile build config']).admitted
+
+
+def test_a_mention_inside_quotes_stays_hidden():
+    assert rna.admit_job(['echo "docker run is unsupported"']).admitted
