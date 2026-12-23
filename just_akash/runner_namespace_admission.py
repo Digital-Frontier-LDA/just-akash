@@ -355,9 +355,7 @@ def admit_workflow(text: str | None) -> WorkflowScan:
         if which == "consumer":
             consumers.append(job_id)
         elif which == "untieable":
-            untied.append(
-                f"job '{job_id}' runs-on is computed and cannot be tied to the pool job"
-            )
+            untied.append(f"job '{job_id}' runs-on is computed and cannot be tied to the pool job")
     if untied:
         return _not_checked("; ".join(untied))
     if not consumers:

@@ -347,9 +347,7 @@ def test_workflow_scan_refuses_a_consumer_that_builds_and_names_it():
 
 def test_workflow_scan_non_consumer_job_steps_are_ignored():
     jobs = (
-        POOL_JOB
-        + CONSUMER_PLAIN
-        + "  hosted:\n"
+        POOL_JOB + CONSUMER_PLAIN + "  hosted:\n"
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - run: docker build -t app .\n"
@@ -406,8 +404,7 @@ def test_workflow_scan_unusable_text_is_not_checked(text):
 
 def test_workflow_scan_consumer_with_only_action_steps_is_not_checked():
     jobs = (
-        POOL_JOB
-        + "  work:\n    needs: pool\n"
+        POOL_JOB + "  work:\n    needs: pool\n"
         '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
         "    steps:\n"
         "      - uses: actions/checkout@v4\n"
@@ -419,8 +416,7 @@ def test_workflow_scan_consumer_with_only_action_steps_is_not_checked():
 
 def test_workflow_scan_action_steps_are_noted_not_visible_never_a_pass():
     jobs = (
-        POOL_JOB
-        + "  work:\n    needs: pool\n"
+        POOL_JOB + "  work:\n    needs: pool\n"
         '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
         "    steps:\n"
         "      - uses: actions/checkout@v4\n"
@@ -438,11 +434,9 @@ def test_workflow_scan_action_steps_are_noted_not_visible_never_a_pass():
 
 def test_workflow_scan_names_every_need_and_every_job():
     jobs = (
-        POOL_JOB
-        + "  work:\n    needs: pool\n"
+        POOL_JOB + "  work:\n    needs: pool\n"
         '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
-        "    steps:\n      - run: docker build -t app .\n"
-        + "  other:\n    needs: pool\n"
+        "    steps:\n      - run: docker build -t app .\n" + "  other:\n    needs: pool\n"
         "    runs-on:\n"
         '      - "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
         "    steps:\n"
