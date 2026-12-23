@@ -110,8 +110,8 @@ class ProbeResult:
 
 def _unshare_ok(flag: str) -> bool:
     try:
-        proc = subprocess.run(
-            ["unshare", flag, "true"],
+        proc = subprocess.run(  # noqa: S603 - fixed argv, flag from a fixed set
+            ["unshare", flag, "true"],  # noqa: S607 - resolved on the runner's PATH
             timeout=PROBE_TIMEOUT_S,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
