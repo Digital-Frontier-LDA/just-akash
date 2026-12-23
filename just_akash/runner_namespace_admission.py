@@ -241,13 +241,13 @@ def _cgroup_memory_headroom() -> int | None:
             current = _cgroup_file_value(CGROUP_V2_MEMORY_CURRENT)
             if limit == "max":
                 return None
-            if limit is None or current is None:
+            if not isinstance(limit, int) or not isinstance(current, int):
                 return 0
             return max(0, limit - current)
         if os.path.exists(CGROUP_V1_MEMORY_LIMIT):
             limit = _cgroup_file_value(CGROUP_V1_MEMORY_LIMIT)
             current = _cgroup_file_value(CGROUP_V1_MEMORY_USAGE)
-            if limit is None or current is None:
+            if not isinstance(limit, int) or not isinstance(current, int):
                 return 0
             return max(0, limit - current)
     except (OSError, ValueError):
