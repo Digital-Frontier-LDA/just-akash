@@ -206,9 +206,9 @@ class TestProbe:
         probe_env.state["exists"] = False
         probe_env.state["mem"] = 0
         probe_env.state["disk"] = 0
-        probe_env.state["raise"][
-            os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
-        ] = PermissionError("noexec mount")
+        probe_env.state["raise"][os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)] = (
+            PermissionError("noexec mount")
+        )
         result = rna.probe_runner()
         assert set(result.needs) == {
             "mount-namespace",
@@ -355,17 +355,13 @@ class TestProbeCli:
         assert "have memory:8G" in out
         assert "free memory:" in out
 
-    def test_require_disk_refuses_when_the_workspace_free_space_is_below(
-        self, probe_env, capsys
-    ):
+    def test_require_disk_refuses_when_the_workspace_free_space_is_below(self, probe_env, capsys):
         probe_env.state["disk"] = 1024**3  # 1G free is below 20G
         code = rna.main(["probe", "--require", "disk:20G"])
         assert code == rna.REFUSAL_EXIT
         assert "missing: disk:20G" in capsys.readouterr().err
 
-    def test_require_disk_admits_when_the_workspace_free_space_is_above(
-        self, probe_env, capsys
-    ):
+    def test_require_disk_admits_when_the_workspace_free_space_is_above(self, probe_env, capsys):
         probe_env.state["disk"] = 21 * 1024**3
         code = rna.main(["probe", "--require", "disk:20G"])
         assert code == 0
@@ -379,9 +375,9 @@ class TestProbeCli:
         assert "have exec-tmp" in capsys.readouterr().out
 
     def test_require_exec_tmp_refuses_when_the_runner_cannot(self, probe_env, capsys):
-        probe_env.state["raise"][
-            os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
-        ] = PermissionError("noexec mount")
+        probe_env.state["raise"][os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)] = (
+            PermissionError("noexec mount")
+        )
         code = rna.main(["probe", "--require", "exec-tmp"])
         assert code == rna.REFUSAL_EXIT
         assert "missing: exec-tmp" in capsys.readouterr().err
@@ -426,8 +422,7 @@ class TestWorkspaceDisk:
 
 
 _BUILD_SMOKE_STEP = (
-    'docker build -t app:smoke .\n'
-    'docker run --rm --entrypoint python app:smoke -c "import app"'
+    'docker build -t app:smoke .\ndocker run --rm --entrypoint python app:smoke -c "import app"'
 )
 _BUILD_AND_DEPLOY_STEP = 'docker build -t "$IMAGE" .\ndocker push "$IMAGE"'
 
