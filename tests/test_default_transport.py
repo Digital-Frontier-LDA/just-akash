@@ -176,6 +176,7 @@ class TestFallbackToSSH:
     def test_connect_fallback_to_ssh_when_validate_false(self, monkeypatch, capsys):
         """connect falls back to SSH (os.execvp) when lease-shell not available."""
         client = _mock_client_no_lease()
+        monkeypatch.setattr("os.isatty", lambda _fd: True)  # ssh connect needs a terminal
         with (
             patch("just_akash.api.AkashConsoleAPI", return_value=client),
             patch(

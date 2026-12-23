@@ -340,6 +340,7 @@ class TestApiMain:
         }
         from just_akash.api import api_main
 
+        monkeypatch.setattr(os, "isatty", lambda _fd: True)  # ssh connect needs a terminal
         with patch("os.execvp") as mock_exec:
             api_main()
             mock_exec.assert_called_once()

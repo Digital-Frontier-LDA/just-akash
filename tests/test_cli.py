@@ -407,6 +407,7 @@ class TestCliConnect:
             "deployment": {"state": "active"},
             "leases": [],
         }
+        monkeypatch.setattr(os, "isatty", lambda _fd: True)  # ssh connect needs a terminal
         with patch("os.execvp") as mock_exec:
             _run_cli(
                 monkeypatch,

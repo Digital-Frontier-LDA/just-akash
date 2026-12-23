@@ -2,7 +2,8 @@
 
 The lease carries no trusted ssh host key, so the ssh transport refuses secret injection
 and any piped or redirected input, before ssh starts. `exec` still runs when there is no
-input to lose, always with ssh's own stdin closed; `connect` still runs, with a warning.
+input to lose, always with ssh's own stdin closed; `connect` runs only with a terminal on
+stdin, with a warning.
 
 File descriptor 0 is really replaced in these tests; the ssh process never is started.
 """
@@ -97,7 +98,9 @@ def _assert_refusal_text(err: str) -> None:
 def _stdin(kind: str, tmp_path: Path) -> Iterator[None]:
     """Make file descriptor 0 the given kind of input, and restore it afterwards."""
     peer = -1
-    if kind == "file":
+    if kind == "missing":
+        fd = -1
+    elif kind == "file":
         path = tmp_path / "input"
         path.write_text("content")
         fd = os.open(path, os.O_RDONLY)
@@ -116,7 +119,10 @@ def _stdin(kind: str, tmp_path: Path) -> Iterator[None]:
         os.close(peer)
         peer = -1
     saved = os.dup(0)
-    os.dup2(fd, 0)
+    if fd >= 0:
+        os.dup2(fd, 0)
+    else:
+        os.close(0)
     try:
         yield
     finally:
@@ -129,7 +135,7 @@ def _stdin(kind: str, tmp_path: Path) -> Iterator[None]:
 @contextlib.contextmanager
 def _time_limit(seconds: float = 5) -> Iterator[None]:
     def expire(*_):
-        raise AssertionError("exec blocked on its stdin")
+        raise AssertionError("the command blocked on its stdin")
 
     previous = signal.signal(signal.SIGALRM, expire)
     signal.setitimer(signal.ITIMER_REAL, seconds)
@@ -234,36 +240,74 @@ class TestInjectRefused:
         assert secret not in str(caught.value)
 
 
-# ── connect: runs, with one warning ───────────────────────────────────────────
+# ── connect: only with a terminal on stdin, with one warning ──────────────────
+
+CONNECT_ENTRIES = ["cli", "cli-fallback", "transport", "api"]
 
 
-def _assert_connect_warned(err: str, spawned: list) -> None:
-    assert len(spawned) == 1, "connect must still start ssh"
-    assert len(_warnings(err)) == 1, err
-    assert "not verified" in _warnings(err)[0] and "secret" in _warnings(err)[0]
+def _api_connect(monkeypatch) -> object:
+    """Run the older `api connect` command, which starts ssh on its own."""
+    from just_akash.api import api_main
 
-
-class TestConnectWarns:
-    @pytest.mark.parametrize("entry", ["cli", "cli-fallback"])
-    def test_cli(self, monkeypatch, capsys, spawned, entry):
-        assert _cli(monkeypatch, "connect", "--dseq", "123", *_flags(entry)) == 0
-        _assert_connect_warned(capsys.readouterr().err, spawned)
-
-    def test_transport(self, capsys, spawned):
-        with pytest.raises(SystemExit):
-            _make_transport().connect()
-        _assert_connect_warned(capsys.readouterr().err, spawned)
-
-    def test_api_main(self, monkeypatch, capsys, spawned):
-        from just_akash.api import api_main
-
-        monkeypatch.setenv("AKASH_API_KEY", "test-key")
-        monkeypatch.setattr(sys, "argv", ["api", "connect", "--dseq", "123"])
-        with (
-            patch("just_akash.api.AkashConsoleAPI"),
-            patch("just_akash.api._extract_ssh_info", return_value=dict(SSH_INFO)),
-            patch("just_akash.api._find_ssh_key", return_value="/key"),
-            pytest.raises(SystemExit),
-        ):
+    monkeypatch.setenv("AKASH_API_KEY", "test-key")
+    monkeypatch.setattr(sys, "argv", ["api", "connect", "--dseq", "123"])
+    with (
+        patch("just_akash.api.AkashConsoleAPI"),
+        patch("just_akash.api._extract_ssh_info", return_value=dict(SSH_INFO)),
+        patch("just_akash.api._find_ssh_key", return_value="/key"),
+    ):
+        try:
             api_main()
-        _assert_connect_warned(capsys.readouterr().err, spawned)
+        except SystemExit as e:
+            return e.code
+    return 0
+
+
+def _connect(entry: str, kind: str, monkeypatch, capsys, tmp_path) -> tuple[object, str]:
+    """Run `connect` through one entry point; return (exit code, all its output)."""
+    code: object = None
+    raised = ""
+    with _stdin(kind, tmp_path), _time_limit():
+        if entry == "transport":
+            try:
+                _make_transport().connect()
+            except RuntimeError as e:
+                code, raised = 1, str(e)
+            except SystemExit as e:
+                code = e.code
+        elif entry == "api":
+            code = _api_connect(monkeypatch)
+        else:
+            code = _cli(monkeypatch, "connect", "--dseq", "123", *_flags(entry))
+    out, err = capsys.readouterr()
+    return code, raised + out + err
+
+
+@pytest.mark.parametrize("entry", CONNECT_ENTRIES)
+class TestConnectNeedsATerminal:
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            *("file", "devnull", "missing"),
+            *("pipe-data", "pipe-data-closed", "pipe-idle", "pipe-closed"),
+            *("socket-data", "socket-idle"),
+        ],
+    )
+    def test_anything_else_is_refused_before_ssh_starts(
+        self, monkeypatch, capsys, tmp_path, spawned, entry, kind
+    ):
+        code, text = _connect(entry, kind, monkeypatch, capsys, tmp_path)
+        assert spawned == [], "ssh was started without a terminal on stdin"
+        assert code == 1
+        _assert_refusal_text(text)
+        assert "terminal" in text
+        assert "Connecting to" not in text
+
+    def test_a_terminal_connects_with_one_warning(
+        self, monkeypatch, capsys, tmp_path, spawned, entry
+    ):
+        code, text = _connect(entry, "terminal", monkeypatch, capsys, tmp_path)
+        assert code == 0, text
+        assert [argv[0] for argv, _ in spawned] == ["ssh"]
+        assert len(_warnings(text)) == 1, text
+        assert "not verified" in _warnings(text)[0] and "secret" in _warnings(text)[0]
