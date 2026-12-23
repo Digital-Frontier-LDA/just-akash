@@ -515,15 +515,12 @@ class TestSshCheck:
         with patch.object(sp, "_run", return_value=_completed(stdout="", returncode=0)):
             assert sp._check_ssh("123456", "/k") is False
 
-    def test_ssh_passes_when_exec_and_inject_succeed(self):
-        # first call: ssh exec (SSH_OK); then inject + readback inside _inject_and_read
-        outs = [
-            _completed(stdout="SSH_OK\n"),  # exec
-            _completed(returncode=0),  # inject
-            _completed(stdout="SMOKE_SECRET=injected_ok\n"),  # readback
-        ]
-        with patch.object(sp, "_run", side_effect=outs):
+    def test_ssh_passes_on_exec_alone_and_never_injects(self):
+        """Secrets are refused over ssh (just-akash-xit); the `inject` check covers injection."""
+        with patch.object(sp, "_run", return_value=_completed(stdout="SSH_OK\n")) as run:
             assert sp._check_ssh("123456", "/k") is True
+        commands = [call.args[0] for call in run.call_args_list]
+        assert len(commands) == 1 and "exec" in commands[0], commands
 
 
 class TestInjectReadbackRetry:

@@ -116,7 +116,7 @@ class TestTransportFlagParsed:
         assert rc == 0
 
     def test_inject_accepts_transport_ssh(self, monkeypatch, tmp_path):
-        """inject --transport ssh (default) completes normally."""
+        """inject still parses --transport ssh, and refuses it (just-akash-xit)."""
         env_file = tmp_path / "secrets.env"
         env_file.write_text("KEY=val\n")
         client = _mock_client()
@@ -127,7 +127,7 @@ class TestTransportFlagParsed:
                 "just_akash.cli._require_ssh",
                 return_value=({"host": "h", "port": 32022}, ["ssh", "-p", "32022", "root@h"]),
             ),
-            patch("just_akash.cli.subprocess.run", return_value=MagicMock(returncode=0)),
+            patch("just_akash.cli.subprocess.run", return_value=MagicMock(returncode=0)) as run,
         ):
             rc = _run(
                 monkeypatch,
@@ -142,7 +142,8 @@ class TestTransportFlagParsed:
                     "ssh",
                 ],
             )
-        assert rc == 0
+        assert rc == 1
+        run.assert_not_called()
 
     def test_inject_accepts_transport_lease_shell(self, monkeypatch, capsys):
         """inject --transport lease-shell succeeds with Phase 8 implementation."""
@@ -475,44 +476,6 @@ class TestSSHTransportRegression:
             patch("just_akash.transport.ssh.subprocess.run", return_value=mock_result),
         ):
             assert t.exec("bad-command") == 127
-
-    def test_ssh_transport_inject_makes_private_before_writing(self):
-        from just_akash.transport import SSHTransport, TransportConfig
-
-        config = TransportConfig(dseq="123", api_key=_KEY)
-        t = SSHTransport(config)
-        t._ssh_info = {"host": "h", "port": 22}
-        t._key_path = "/key"
-
-        calls = []
-
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            m = MagicMock()
-            m.returncode = 0
-            return m
-
-        with (
-            patch("just_akash.transport.ssh._build_ssh_cmd", return_value=["ssh"]),
-            patch("just_akash.transport.ssh.subprocess.run", side_effect=fake_run),
-        ):
-            t.inject("/home/user/.env", "KEY=val\n")
-
-        # Expect: mkdir, then one command that makes the target private
-        # (`umask 077; : > path && chmod 600 path`) before it writes (just-akash-lll),
-        # never a chmod AFTER the write.
-        assert len(calls) == 2
-        assert "mkdir" in " ".join(calls[0])
-        final = " ".join(calls[1])
-        assert "umask 077" in final
-        assert ": >" in final
-        assert "chmod 600" in final
-        assert "head -c" in final
-        assert final.index("chmod 600") < final.index("head -c")
-        # The write is byte-count-checked: head -c N > path, then wc -c == N.
-        n = len(b"KEY=val\n")
-        assert f"head -c {n} >" in final
-        assert "wc -c" in final and f'= "{n}" ]' in final
 
 
 # ---------------------------------------------------------------------------

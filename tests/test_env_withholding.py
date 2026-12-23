@@ -55,7 +55,6 @@ import logging
 import re
 import secrets
 import stat
-import subprocess
 import sys
 import urllib.error
 from email.message import Message
@@ -337,7 +336,7 @@ def _http_error(url: str, status: int, body: str) -> urllib.error.HTTPError:
 # ── inject CLI harness ────────────────────────────────────────────────────────
 
 
-def _run_inject_cli(monkeypatch, argv, *, fake_transport=None, ssh_result=None) -> Any:
+def _run_inject_cli(monkeypatch, argv, *, fake_transport=None) -> Any:
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setenv("AKASH_API_KEY", "test-key")
     monkeypatch.delenv("AKASH_PROVIDERS", raising=False)
@@ -355,11 +354,6 @@ def _run_inject_cli(monkeypatch, argv, *, fake_transport=None, ssh_result=None) 
         else contextlib.nullcontext(),
     ):
         mock_api.return_value.get_deployment.return_value = DEPLOY_FIXTURE
-        if ssh_result is not None:
-            monkeypatch.setattr(
-                "just_akash.cli._require_ssh", lambda client, dseq, key: ("ssh", ["ssh", "host"])
-            )
-            monkeypatch.setattr("just_akash.cli.subprocess.run", lambda *a, **k: ssh_result)
         try:
             main()
         except SystemExit as e:
@@ -855,28 +849,10 @@ class TestPublicRunUnchanged:
         assert not active()
 
 
-# ── 12. inject: remote stderr prints the exit code and a fixed phrase, never the text ──
+# ── 12. inject: a missing --env-file names the option, never the argument ──
 
 
-class TestInjectRemoteStderr:
-    def test_ssh_remote_stderr_exit_code_and_fixed_phrase(self, monkeypatch, capsys):
-        body = _body()
-        ssh_result = subprocess.CompletedProcess(
-            args=["ssh"], returncode=1, stdout="", stderr=f"REMOTEFAIL {body}"
-        )
-        code = _run_inject_cli(
-            monkeypatch,
-            _inject_argv("ssh", f"HF_TOKEN={body}"),
-            ssh_result=ssh_result,
-        )
-        out, err = capsys.readouterr()
-        text = out + err
-        assert code == 1, f"expected exit 1, got {code!r} (out={out!r} err={err!r})"
-        assert "REMOTEFAIL" not in text, f"remote stderr text was printed: {text!r}"
-        assert "exit 1" in text, f"the remote exit code must be printed: {text!r}"
-        _assert_absent(body, text)
-        assert not active()
-
+class TestInjectMissingEnvFile:
     def test_missing_env_file_names_the_option_only(self, monkeypatch, capsys):
         body = _body()
         code = _run_inject_cli(

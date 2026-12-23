@@ -490,7 +490,7 @@ class TestCliInjectNoSsh:
             )
         assert exc_info.value.code == 1
         captured = capsys.readouterr()
-        assert "SSH-enabled SDL" in captured.err
+        assert "SSH-enabled SDL" not in captured.err, "an sshd would not make inject work"
         assert "lease-shell" in captured.err
 
 

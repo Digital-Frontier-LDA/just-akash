@@ -221,9 +221,10 @@ def test_a_reconciled_dseq_the_reconciler_could_not_close_is_closed_by_main(
 # ── :571 — the final cleanup after every step ran ────────────────────────────────────────
 
 
-def _offline_provider(monkeypatch) -> None:
+def _offline_provider(monkeypatch, *, ssh_inject_refused: bool = True, mode: str = "600") -> None:
     """The instance main() talks to after deploy: `just-akash status/inject` shell-outs
-    and `ssh`, simulated in memory so every step passes and main() reaches its `finally`."""
+    and `ssh`, simulated in memory so every step passes and main() reaches its `finally`.
+    As in the real CLI, inject over ssh is refused and writes nothing."""
     files: dict[str, str] = {}
 
     def run(argv: list[str], timeout: int = 60, input_text: str | None = None):
@@ -234,6 +235,9 @@ def _offline_provider(monkeypatch) -> None:
             )
             return subprocess.CompletedProcess(argv, 0, body, "")
         if argv[:4] == ["uv", "run", "just-akash", "inject"]:
+            if argv[argv.index("--transport") + 1] == "ssh" and ssh_inject_refused:
+                refusal = "Error: the ssh host key cannot be verified"
+                return subprocess.CompletedProcess(argv, 1, "", refusal)
             env_file = argv[argv.index("--env-file") + 1]
             remote = argv[argv.index("--remote-path") + 1] if "--remote-path" in argv else None
             files[remote or "/run/secrets/.env"] = Path(env_file).read_text()
@@ -247,7 +251,7 @@ def _offline_provider(monkeypatch) -> None:
         elif remote.startswith("cat "):
             out = files.get(remote[4:], "")
         elif remote.startswith("stat "):
-            out = "600"
+            out = mode
         else:
             raise AssertionError(f"unexpected ssh command: {remote}")
         return subprocess.CompletedProcess(argv, 0, out, "")
@@ -266,6 +270,26 @@ def test_the_final_cleanup_closes_the_lease_after_a_passing_run(monkeypatch, e2e
     assert exit_info.value.code == 0, "every simulated step should pass"
     _destroyed_once(e2e, "main", "1001")
     assert not e2e["receipt"].exists()
+
+
+@pytest.mark.parametrize(
+    ("provider", "failure"),
+    [
+        ({"ssh_inject_refused": False}, "refusal: ssh inject was not refused"),
+        ({"mode": "644"}, "verify: file mode is not 600"),
+    ],
+)
+def test_a_broken_injection_guarantee_fails_the_run(
+    monkeypatch, e2e, capsys, provider, failure
+) -> None:
+    _offline_provider(monkeypatch, **provider)
+    e2e["verdicts"] = [True]
+    _just_up(monkeypatch, e2e, dseq="1001", outcome=(0, False))
+    with pytest.raises(SystemExit) as exit_info:
+        target.main()
+    assert exit_info.value.code == 1
+    assert failure in capsys.readouterr().out
+    _destroyed_once(e2e, "main", "1001")
 
 
 def test_an_unverified_final_closure_is_a_failure(monkeypatch, e2e, capsys) -> None:

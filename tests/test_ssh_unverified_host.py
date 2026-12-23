@@ -1,0 +1,269 @@
+"""ssh transport: nothing is sent to a host whose key cannot be verified (just-akash-xit).
+
+The lease carries no trusted ssh host key, so the ssh transport refuses secret injection
+and any piped or redirected input, before ssh starts. `exec` still runs when there is no
+input to lose, always with ssh's own stdin closed; `connect` still runs, with a warning.
+
+File descriptor 0 is really replaced in these tests; the ssh process never is started.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import os
+import pty
+import signal
+import socket
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from just_akash.transport import SSHTransport, TransportConfig
+from tests._creds import fake_api_key, fake_secret
+
+SSH_INFO = {"host": "h", "port": 22}
+SSH_CMD = ["ssh", "-p", "22", "root@h"]
+
+
+def _make_transport() -> SSHTransport:
+    t = SSHTransport(TransportConfig(dseq="123", api_key=fake_api_key()))
+    t._ssh_info = dict(SSH_INFO)
+    t._key_path = "/key"
+    return t
+
+
+@pytest.fixture
+def spawned(monkeypatch) -> list[tuple[list[str], dict]]:
+    """Every ssh process that would have been started, as (argv, kwargs)."""
+    calls: list[tuple[list[str], dict]] = []
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def execvp(_file, argv):
+        calls.append((argv, {}))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(os, "execvp", execvp)
+    return calls
+
+
+def _cli(monkeypatch, *args: str) -> object:
+    """Run the real CLI on a deployment with no lease, so the default transport falls back."""
+    from just_akash.cli import main
+
+    monkeypatch.setattr(sys, "argv", ["just-akash", *args])
+    monkeypatch.setenv("AKASH_API_KEY", "test-key")
+    with (
+        patch(
+            "just_akash.wallet_pool.select_client_for_dseq",
+            side_effect=lambda dseq, *, client_factory: client_factory("test-key"),
+        ),
+        patch("just_akash.api.AkashConsoleAPI") as api,
+        patch("just_akash.cli._require_ssh", return_value=(dict(SSH_INFO), list(SSH_CMD))),
+    ):
+        api.return_value.get_deployment.return_value = {"leases": []}
+        try:
+            main()
+        except SystemExit as e:
+            return e.code
+    return 0
+
+
+def _flags(entry: str) -> list[str]:
+    return ["--transport", "ssh"] if entry == "cli" else []
+
+
+def _warnings(err: str) -> list[str]:
+    return [line for line in err.splitlines() if line.startswith("Warning:")]
+
+
+def _assert_refusal_text(err: str) -> None:
+    for part in ("host key", "cannot be verified", "lease-shell", "status", "retry"):
+        assert part in err, f"{part!r} missing from the refusal: {err!r}"
+
+
+# ── exec: what file descriptor 0 is decides ───────────────────────────────────
+
+
+@contextlib.contextmanager
+def _stdin(kind: str, tmp_path: Path) -> Iterator[None]:
+    """Make file descriptor 0 the given kind of input, and restore it afterwards."""
+    peer = -1
+    if kind == "file":
+        path = tmp_path / "input"
+        path.write_text("content")
+        fd = os.open(path, os.O_RDONLY)
+    elif kind == "devnull":
+        fd = os.open(os.devnull, os.O_RDONLY)
+    elif kind == "terminal":
+        peer, fd = pty.openpty()
+    elif kind.startswith("socket"):
+        ours, theirs = socket.socketpair()
+        fd, peer = ours.detach(), theirs.detach()
+    else:
+        fd, peer = os.pipe()
+    if "data" in kind:
+        os.write(peer, b"content")
+    if "closed" in kind:
+        os.close(peer)
+        peer = -1
+    saved = os.dup(0)
+    os.dup2(fd, 0)
+    try:
+        yield
+    finally:
+        os.dup2(saved, 0)
+        for open_fd in (saved, fd, peer):
+            if open_fd >= 0:
+                os.close(open_fd)
+
+
+@contextlib.contextmanager
+def _time_limit(seconds: float = 5) -> Iterator[None]:
+    def expire(*_):
+        raise AssertionError("exec blocked on its stdin")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _exec(entry: str, kind: str, monkeypatch, capsys, tmp_path) -> tuple[object, str]:
+    """Run `exec` through one entry point; return (exit code, everything on stderr)."""
+    code: object = None
+    raised = ""
+    with _stdin(kind, tmp_path), _time_limit():
+        if entry == "transport":
+            try:
+                code = _make_transport().exec("cat")
+            except RuntimeError as e:
+                code, raised = 1, str(e)
+        else:
+            code = _cli(monkeypatch, "exec", "--dseq", "123", *_flags(entry), "cat")
+    return code, raised + capsys.readouterr().err
+
+
+@pytest.mark.parametrize("entry", ["cli", "cli-fallback", "transport"])
+class TestExecInput:
+    @pytest.mark.parametrize("kind", ["file", "pipe-data", "pipe-data-closed", "socket-data"])
+    def test_input_is_refused_before_ssh_starts(
+        self, monkeypatch, capsys, tmp_path, spawned, entry, kind
+    ):
+        code, err = _exec(entry, kind, monkeypatch, capsys, tmp_path)
+        assert spawned == [], "ssh was started although input was waiting"
+        assert code == 1
+        _assert_refusal_text(err)
+
+    @pytest.mark.parametrize("kind", ["pipe-idle", "socket-idle"])
+    def test_an_idle_open_pipe_runs_with_one_warning(
+        self, monkeypatch, capsys, tmp_path, spawned, entry, kind
+    ):
+        """Common in CI: the pipe is open and nobody writes. It must not block."""
+        code, err = _exec(entry, kind, monkeypatch, capsys, tmp_path)
+        assert code == 0, err
+        assert [kwargs.get("stdin") for _, kwargs in spawned] == [subprocess.DEVNULL]
+        assert len(_warnings(err)) == 1, err
+        assert "not sent" in _warnings(err)[0]
+
+    @pytest.mark.parametrize("kind", ["pipe-closed", "devnull", "terminal"])
+    def test_no_input_runs_silently(self, monkeypatch, capsys, tmp_path, spawned, entry, kind):
+        code, err = _exec(entry, kind, monkeypatch, capsys, tmp_path)
+        assert code == 0, err
+        assert [kwargs.get("stdin") for _, kwargs in spawned] == [subprocess.DEVNULL]
+        assert _warnings(err) == []
+
+
+@pytest.mark.parametrize(("broken", "warnings"), [("fstat", 0), ("read", 1)])
+def test_exec_still_runs_when_stdin_cannot_be_inspected(
+    monkeypatch, capsys, tmp_path, spawned, broken, warnings
+):
+    """A closed stdin has no input; one that fails to read gets the warning."""
+
+    def fail(*_):
+        raise OSError(errno.EBADF, "bad file descriptor")
+
+    with _stdin("pipe-data", tmp_path), monkeypatch.context() as patched:
+        patched.setattr(os, broken, fail)
+        code = _make_transport().exec("true")
+    assert code == 0
+    assert [kwargs.get("stdin") for _, kwargs in spawned] == [subprocess.DEVNULL]
+    assert len(_warnings(capsys.readouterr().err)) == warnings
+
+
+# ── inject: always refused ────────────────────────────────────────────────────
+
+
+class TestInjectRefused:
+    @pytest.mark.parametrize("entry", ["cli", "cli-fallback"])
+    def test_cli(self, monkeypatch, capsys, spawned, entry):
+        secret = fake_secret()
+        code = _cli(
+            monkeypatch, "inject", "--dseq", "123", *_flags(entry), "--env", f"NAME={secret}"
+        )
+        out, err = capsys.readouterr()
+        assert spawned == [], "ssh was started for a secret"
+        assert code == 1
+        _assert_refusal_text(err)
+        assert "refused secret" in err, "the trade-off must be stated"
+        assert "Falling back to SSH" not in err, "inject no longer falls back"
+        assert "Injected" not in out
+        assert secret not in out + err
+
+    @pytest.mark.parametrize("prepared", [True, False])
+    def test_transport(self, spawned, prepared):
+        secret = fake_secret()
+        transport = _make_transport()
+        if not prepared:
+            transport._ssh_info = transport._key_path = None
+        with pytest.raises(RuntimeError) as caught:
+            transport.inject("/run/secrets/.env", secret)
+        assert spawned == [], "ssh was started for a secret"
+        _assert_refusal_text(str(caught.value))
+        assert secret not in str(caught.value)
+
+
+# ── connect: runs, with one warning ───────────────────────────────────────────
+
+
+def _assert_connect_warned(err: str, spawned: list) -> None:
+    assert len(spawned) == 1, "connect must still start ssh"
+    assert len(_warnings(err)) == 1, err
+    assert "not verified" in _warnings(err)[0] and "secret" in _warnings(err)[0]
+
+
+class TestConnectWarns:
+    @pytest.mark.parametrize("entry", ["cli", "cli-fallback"])
+    def test_cli(self, monkeypatch, capsys, spawned, entry):
+        assert _cli(monkeypatch, "connect", "--dseq", "123", *_flags(entry)) == 0
+        _assert_connect_warned(capsys.readouterr().err, spawned)
+
+    def test_transport(self, capsys, spawned):
+        with pytest.raises(SystemExit):
+            _make_transport().connect()
+        _assert_connect_warned(capsys.readouterr().err, spawned)
+
+    def test_api_main(self, monkeypatch, capsys, spawned):
+        from just_akash.api import api_main
+
+        monkeypatch.setenv("AKASH_API_KEY", "test-key")
+        monkeypatch.setattr(sys, "argv", ["api", "connect", "--dseq", "123"])
+        with (
+            patch("just_akash.api.AkashConsoleAPI"),
+            patch("just_akash.api._extract_ssh_info", return_value=dict(SSH_INFO)),
+            patch("just_akash.api._find_ssh_key", return_value="/key"),
+            pytest.raises(SystemExit),
+        ):
+            api_main()
+        _assert_connect_warned(capsys.readouterr().err, spawned)

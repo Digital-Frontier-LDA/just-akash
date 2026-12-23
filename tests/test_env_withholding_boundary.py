@@ -46,7 +46,7 @@ from tests.test_env_withholding import (
 )
 from tests.test_inject_off_url import FakeProvider, _Session
 from tests.test_inject_off_url import _transport as _lease_shell
-from tests.test_ssh_inject_private import _make_transport as _ssh_transport
+from tests.test_ssh_unverified_host import _make_transport as _ssh_transport
 
 # Fields that exception classes build their text from, or keep a payload in.
 _CARRIER_FIELDS = ("object", "rcvd", "sent", "cmd", "output", "stderr", "body", "filename")
@@ -129,10 +129,6 @@ def _fake_transport(error: BaseException) -> MagicMock:
     transport.validate.return_value = True
     transport.inject.side_effect = error
     return transport
-
-
-def _ssh_ok(cmd, **kwargs):
-    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
 
 # ── 1. the same value through every command ───────────────────────────────────
@@ -225,16 +221,12 @@ def test_inject_unusable_env_file_names_the_option_only(
 # ── 3. inject: values and failures past the parsing ───────────────────────────
 
 
-@pytest.mark.parametrize("branch", ["lease-shell", "ssh"])
-def test_inject_non_utf8_env_value(monkeypatch, capsys, caplog, branch):
+def test_inject_non_utf8_env_value(monkeypatch, capsys, caplog):
     """A non-UTF-8 byte in argv arrives as a surrogate and cannot be encoded."""
     caplog.set_level(logging.DEBUG)
     body = _body()
     pair = f"HF_TOKEN={body}\udcff"
-    if branch == "ssh":
-        exc = _run_inject(monkeypatch, "--env", pair, ssh_run=_ssh_ok)
-    else:
-        exc = _run_inject(monkeypatch, "--env", pair, provider=FakeProvider())
+    exc = _run_inject(monkeypatch, "--env", pair, provider=FakeProvider())
     out, err = capsys.readouterr()
     assert isinstance(exc, SystemExit) and exc.code == 1, type(exc)
     assert "withheld" in err
@@ -308,24 +300,22 @@ def test_inject_interrupts_pass_through_with_the_switch_reset(monkeypatch, error
     assert not active()
 
 
-def test_inject_ssh_write_failure_withholds_remote_output(monkeypatch, capsys, caplog):
-    """Control for the write branch: mkdir succeeds, so the command that carries the value
-    is the one that fails."""
+@pytest.mark.parametrize("ending", ["", "\udcff"])
+def test_inject_ssh_refusal_names_no_value(monkeypatch, capsys, caplog, ending):
+    """ssh inject is refused before the value is encoded or any process starts."""
     caplog.set_level(logging.DEBUG)
     body = _body()
-    payloads: list[bytes] = []
+    started: list[Any] = []
 
     def run(cmd, **kwargs):
-        if "input" not in kwargs:
-            return _ssh_ok(cmd)
-        payloads.append(kwargs["input"])
-        return subprocess.CompletedProcess(cmd, 7, stdout=b"", stderr=f"sh: {body}".encode())
+        started.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
 
-    exc = _run_inject(monkeypatch, "--env", f"HF_TOKEN={body}", ssh_run=run)
+    exc = _run_inject(monkeypatch, "--env", f"HF_TOKEN={body}{ending}", ssh_run=run)
     out, err = capsys.readouterr()
-    assert payloads == [f"HF_TOKEN={body}\n".encode()], "the write must be reached"
+    assert started == []
     assert isinstance(exc, SystemExit) and exc.code == 1, type(exc)
-    assert "Error writing secrets" in err and "exit 7" in err, err
+    assert "host key" in err, err
     _assert_absent(body, out, err, caplog.text, *_exc_text(exc))
     assert not active()
 
@@ -333,27 +323,15 @@ def test_inject_ssh_write_failure_withholds_remote_output(monkeypatch, capsys, c
 # ── 4. SSHTransport.inject called directly ────────────────────────────────────
 
 
-@pytest.mark.parametrize("case", ["mkdir", "encode", "write"])
-def test_ssh_transport_inject_withholds_without_the_cli(case):
+@pytest.mark.parametrize("ending", ["\n", "\udcff"])
+def test_ssh_transport_inject_refusal_names_no_value(ending):
     body = _body()
-
-    def run(cmd, **kwargs):
-        if "input" in kwargs:
-            return subprocess.CompletedProcess(cmd, 7, stdout=b"", stderr=body.encode())
-        if case == "mkdir":
-            raise subprocess.CalledProcessError(255, cmd, stderr=body)
-        return _ssh_ok(cmd)
-
-    content = f"HF_TOKEN={body}" + ("\udcff" if case == "encode" else "\n")
     with (
-        patch("just_akash.transport.ssh._build_ssh_cmd", return_value=["ssh"]),
-        patch("just_akash.transport.ssh.subprocess.run", side_effect=run),
-        pytest.raises(Exception) as caught,  # noqa: B017 - the type is not the point
+        patch("just_akash.transport.ssh.subprocess.run") as run,
+        pytest.raises(RuntimeError, match="host key") as caught,
     ):
-        _ssh_transport().inject("/run/secrets/app.env", content)
-    assert "withheld" in str(caught.value)
-    if case == "write":
-        assert "exit 7" in str(caught.value)
+        _ssh_transport().inject("/run/secrets/app.env", f"HF_TOKEN={body}{ending}")
+    run.assert_not_called()
     _assert_absent(body, *_exc_text(caught.value))
     assert not active()
 
