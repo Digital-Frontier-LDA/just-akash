@@ -998,6 +998,16 @@ def _eligible_bidders(bids: list, preferred: list[str], backup: list[str]) -> li
     return seen
 
 
+def _shorten_provider(address: str) -> str:
+    """'akash1abcd…wxyz': first 10 and last 4 characters (GA D-20261223-126).
+
+    Names which candidate to fix without writing the full address into a
+    message, a log line or a diagnostic context."""
+    if len(address) < 15:
+        return address
+    return f"{address[:10]}…{address[-4:]}"
+
+
 def _enforce_owned_providers(
     preferred: list[str], backup: list[str]
 ) -> tuple[list[str], list[str]]:
@@ -1010,14 +1020,20 @@ def _enforce_owned_providers(
     named = list(dict.fromkeys(preferred + backup))
     bad = [p for p in named if not is_owned_provider(p)]
     if bad:
+        # No full address in the message or the diagnostic (public repo, GA D-20261223-126):
+        # the count, the position of the first refused one in the input list, and a
+        # shortened form say which candidate to fix without writing the address down.
+        first_position = named.index(bad[0]) + 1
+        short = _shorten_provider(bad[0])
         why = (
-            f"Provider(s) {', '.join(bad)} not one of our own providers "
-            "(just_akash/owned_providers.OWNED_PROVIDERS); refusing before anything is created."
+            f"{len(bad)} provider(s) not one of our own providers "
+            "(just_akash/owned_providers.OWNED_PROVIDERS); first refused at position "
+            f"{first_position} of the input list ({short}); refusing before anything is created."
         )
         # Typed, like the opt-out refusal above: a policy refusal is a config error, never a
-        # market/capacity condition (reader N5 on 27b39cd4). Name the first refused candidate,
-        # so the run says which one to fix (GA on 19:35Z).
-        emit(Code.CONFIG_ERROR, "error", why, provider=bad[0], refused_providers=len(bad))
+        # market/capacity condition (reader N5 on 27b39cd4). The context names the first
+        # refused candidate in shortened form, so the run says which one to fix (GA on 19:35Z).
+        emit(Code.CONFIG_ERROR, "error", why, provider=short, refused_providers=len(bad))
         raise RuntimeError(why)
     if not named:
         _log(
