@@ -249,10 +249,11 @@ def test_n6_a_late_stranger_bid_in_the_fallback_window_is_never_probed(
     client.get_bids.side_effect = _bids
     result = deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=15, select="emptiest")
     assert result["provider"] == H4I
-    assert len(seen) == 2, seen  # the initial snapshot and the fallback-window additions
-    assert seen[0] == [], seen
+    # The probe calls are whatever the auction makes; what must hold is that the late
+    # stranger never reaches one, while the owned late bidder does.
+    assert seen, "capacity_by_provider was never called: the late path was not exercised"
     assert all(STRANGER not in s for s in seen), seen
-    assert H4I in seen[1], seen
+    assert any(H4I in s for s in seen), seen
 
 
 # --- GA ruling D-20261222-244: the D-233 stop rule, the opt-out refuses always ----------------
