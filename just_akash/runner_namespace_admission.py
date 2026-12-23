@@ -51,14 +51,23 @@ WHAT IS MATCHED (the named needs, nothing else)
                          `compose up|run|start`. `docker compose version`
                          and `config` create no namespace and do not match
   testcontainers         the word testcontainers (imports, pip installs) —
-                         except right after `uninstall`
+                         except in an uninstall (the whole `uninstall ...`
+                         through the end of its command is dropped first,
+                         options and several packages included)
   unshare                unshare followed by a FLAG argument (-m, -U, --mount);
                          a bare mention of the word in prose does not match
 
-In a `run` block, quoted strings and `#` comments are dropped before
-matching (a mention inside them is not a command), and a backslash-newline
-continuation is joined first (it does not start a new command; a bare
-newline still does).
+In a `run` block, each step is judged on its own — no quote, comment or
+continuation state ever crosses steps: quoted strings and `#` comments are
+dropped before matching (a mention inside them is not a command); a
+backslash OUTSIDE quotes escapes the next character (so `\"` cannot open a
+string), keeping backslash-newline, which is joined first as a
+continuation; a `#` starts a comment only at the start of the text or
+after whitespace or one of ; & | ( ) — `$#`, `##` and `x#egg` are words,
+not comments; and if a quote is still open at the end of a step (an
+apostrophe in a heredoc, a truncated string), that step's RAW text
+(comments aside) is the match target instead — an unbalanced quote must
+not hide the rest of the step, and it must not unbalance the next one.
 
 WHAT IS DELIBERATELY NOT MATCHED (conservative — a false refusal costs a
 legitimate job its pool, a missed detection costs a 24-hour hang, and the
@@ -128,9 +137,12 @@ MAX_YAML_NESTING_DEPTH = 100
 #: unbounded (a merge-key bomb hangs the caller's own admission step),
 #: so any file carrying one is NOT CHECKED before it is parsed.
 _MERGE_KEY_RE = re.compile(r"<<\s*:")
-#: A control character in text this module prints: it must be escaped or a
-#: raw newline could open a `::` workflow-command line in the job log.
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+#: A character this module prints that must be escaped: C0 controls and
+#: DEL (a raw newline could open a `::` workflow-command line in the job
+#: log), the C1 block, the line/paragraph separators, and lone surrogates
+#: (a double-quoted YAML scalar may carry `\ud800`; a real UTF-8 stdout
+#: cannot encode one, so printing it unescaped is a crash).
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\x80-\x9f\u2028\u2029\ud800-\udfff]")
 #: This repo's reusable pool workflow, by path (any ref).
 POOL_WORKFLOW_BASENAMES = (
     ".github/workflows/runner-pool.yml",
@@ -182,11 +194,29 @@ def validate_workflow_path(path: str | None) -> str | None:
 # (need name, pattern). `[ \t]+` — not `\s+` — because a bare newline after
 # `docker` starts a NEW command, it does not continue `docker build`
 # (a backslash-newline IS a continuation; it is joined before matching).
-#: One option placed before the subcommand: a flag token (`-x`, `--flag`,
-#: optionally `=value`), optionally followed by its bare value word.
-_OPT_UNIT = r"(?:--[A-Za-z][A-Za-z0-9-]*(?:=\S+)?|-[A-Za-z0-9]+)(?:[ \t]+\S+)?"
+#: Options whose value is ALWAYS the following word: the value is consumed,
+#: so it can never be mistaken for the subcommand.
+_VALUE_TAKING_OPTS = (
+    r"--project-directory|--project-name|--profile|--file|--env-file|--context"
+    r"|--config|--host|--log-level|--builder|--root|-f|-p|-H|-c|-l"
+)
+#: One option placed before the subcommand: a value-taking option plus its
+#: value word, or any other flag (`-x`, `--flag`, optionally `=value`). A
+#: value word never contains whitespace or a shell operator.
+_OPT_UNIT = (
+    rf"(?:{_VALUE_TAKING_OPTS}[ \t]+[^ \t\n;&|]+|--?[A-Za-z][A-Za-z0-9-]*(?:=[^ \t\n;&|]+)?)"
+)
 #: Zero or more of those, each followed by the gap before the next token.
 _OPTS = rf"(?:{_OPT_UNIT}[ \t]+)*"
+#: A subcommand ends at a REAL word end — whitespace, end of line, or a
+#: shell operator — never mid-word (`build/` and `run-` are not
+#: subcommands). `$` needs MULTILINE.
+_SUBCMD_END = r"(?=[ \t]|$|[;&|)])"
+#: `uninstall ...` through the end of its command: dropped before matching,
+#: so `pip uninstall -y testcontainers` (options, irregular spacing or
+#: several packages) is not a need, and a need in a LATER command of the
+#: step is still seen.
+_UNINSTALL_RE = re.compile(r"\buninstall[ \t]+[^;&|\n]*")
 NEED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "container image build",
@@ -195,29 +225,43 @@ NEED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             + _OPTS
             + r"(?:buildx[ \t]+"
             + _OPTS
-            + r"(?:build|bake)|image[ \t]+build|build)\b"
+            + r"(?:build|bake)|image[ \t]+build|build)"
+            + _SUBCMD_END,
+            re.M,
         ),
     ),
-    ("container image build", re.compile(r"\bbuildah[ \t]+(?:bud|build)\b")),
+    (
+        "container image build",
+        re.compile(r"\bbuildah[ \t]+(?:bud|build)" + _SUBCMD_END, re.M),
+    ),
     (
         "docker/podman run",
-        re.compile(r"\b(?:docker|podman)[ \t]+" + _OPTS + r"(?:container[ \t]+run|run)\b"),
+        re.compile(
+            r"\b(?:docker|podman)[ \t]+" + _OPTS + r"(?:container[ \t]+run|run)" + _SUBCMD_END,
+            re.M,
+        ),
     ),
     # Compose only with a subcommand that creates a namespace: `version` and
     # `config` are clean, and a FILENAME (docker-compose.yml) is clean too.
     (
         "compose",
         re.compile(
-            r"\b(?:docker|podman)[ \t]+compose[ \t]+" + _OPTS + r"(?:up|run|start|build)\b"
+            r"\b(?:docker|podman)[ \t]+compose[ \t]+" + _OPTS + r"(?:up|run|start|build)"
+            + _SUBCMD_END,
+            re.M,
         ),
     ),
     (
         "compose",
-        re.compile(r"\b(?:docker|podman)-compose[ \t]+" + _OPTS + r"(?:up|run|start|build)\b"),
+        re.compile(
+            r"\b(?:docker|podman)-compose[ \t]+" + _OPTS + r"(?:up|run|start|build)" + _SUBCMD_END,
+            re.M,
+        ),
     ),
-    ("compose", re.compile(r"\bcompose[ \t]+(?:up|run|start)\b")),
-    # An uninstall of the package creates no namespace.
-    ("testcontainers", re.compile(r"(?<!uninstall[ \t])\btestcontainers\b")),
+    ("compose", re.compile(r"\bcompose[ \t]+(?:up|run|start)" + _SUBCMD_END, re.M)),
+    # An uninstall creates no namespace; the `uninstall ...` span is already
+    # dropped by _UNINSTALL_RE, so no lookbehind is needed here.
+    ("testcontainers", re.compile(r"\btestcontainers\b")),
     ("unshare", re.compile(r"\bunshare[ \t]+(?:-[A-Za-z][A-Za-z0-9]*|--[A-Za-z][\w-]*)")),
 )
 
@@ -250,10 +294,13 @@ class AdmissionDecision:
 
 @dataclass(frozen=True)
 class JobNeed:
-    """A consumer job and the named needs found in its visible run steps."""
+    """A consumer job, one of its steps, and the named needs found in it."""
 
     job: str
     needs: tuple[str, ...] = ()
+    #: Which step of the job proved the need (e.g. "step 2"); the refusal
+    #: names it (the CHANGELOG promises "naming each job and step").
+    step: str = ""
 
 
 @dataclass(frozen=True)
@@ -344,21 +391,19 @@ def _runs_on_class(runs_on: object, pool_ref: str) -> str:
     return "plain"
 
 
-def _shell_visible_text(text: str) -> str:
-    """The command text of a run block: quoted strings and comments removed.
+#: `#` starts a shell comment only at the start of the text or after
+#: whitespace or one of these (a `$#`, `##` or `x#egg` is a word, not a
+#: comment).
+_COMMENT_PRECEDERS = " \t\n;&|()"
 
-    A single- or double-quoted string is DATA — an echo argument, a test
-    label, a filename — not a command, and a `#` outside quotes starts a
-    comment to end of line. Both are dropped so a mention of a tool inside
-    them is not a match (a false refusal costs a legitimate job its pool).
-    A command substitution INSIDE quotes (`echo "$(docker run ...)"`) is a
-    deliberate blind spot — see the module docstring; an unquoted
-    `$(docker run ...)` is still scanned and still matches.
-    """
+
+def _strip_quotes_and_comments(text: str) -> tuple[str, bool]:
+    """Quoted strings and comments removed; True when a quote is still open."""
     out: list[str] = []
     in_single = in_double = in_comment = False
     i = 0
-    while i < len(text):
+    n = len(text)
+    while i < n:
         ch = text[i]
         if in_comment:
             if ch == "\n":
@@ -370,23 +415,74 @@ def _shell_visible_text(text: str) -> str:
                 in_single = False
             i += 1
         elif in_double:
-            if ch == "\\" and i + 1 < len(text) and text[i + 1] in ('"', "\\"):
+            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "\\"):
                 i += 2
             else:
                 if ch == '"':
                     in_double = False
                 i += 1
         else:
-            if ch == "'":
+            if ch == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                if nxt == "\n" or (nxt == "\r" and i + 2 < n and text[i + 2] == "\n"):
+                    # Backslash-newline is a continuation: keep it so the
+                    # join below can replace it with a space.
+                    out.append(ch)
+                    i += 1
+                else:
+                    # A backslash outside quotes escapes the next character:
+                    # `\"` cannot open a string.
+                    i += 2
+            elif ch == "'":
                 in_single = True
             elif ch == '"':
                 in_double = True
-            elif ch == "#":
+            elif ch == "#" and (i == 0 or text[i - 1] in _COMMENT_PRECEDERS):
                 in_comment = True
             else:
                 out.append(ch)
             i += 1
+    return "".join(out), in_single or in_double
+
+
+def _strip_comments_only(text: str) -> str:
+    """Comments removed, quotes left alone (the open-quote fallback)."""
+    out: list[str] = []
+    in_comment = False
+    for i, ch in enumerate(text):
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                out.append(ch)
+        elif ch == "#" and (i == 0 or text[i - 1] in _COMMENT_PRECEDERS):
+            in_comment = True
+        else:
+            out.append(ch)
     return "".join(out)
+
+
+def _shell_visible_text(text: str) -> str:
+    """The command text of ONE run step: quoted strings and comments removed.
+
+    A single- or double-quoted string is DATA — an echo argument, a test
+    label, a filename — not a command, and a `#` starts a comment only at
+    the start of the text or after whitespace or one of ; & | ( ). Both are
+    dropped so a mention of a tool inside them is not a match (a false
+    refusal costs a legitimate job its pool). Outside quotes a backslash
+    escapes the next character (keeping backslash-newline), so `\"` cannot
+    open a string. If a quote is still open at the end of the step (an
+    apostrophe in a heredoc, a truncated string), the step's RAW text
+    (comments aside) is returned instead: an unbalanced quote must not hide
+    the rest of the step. State is local to this call — it never crosses
+    steps (the caller passes one step at a time). A command substitution
+    INSIDE quotes (`echo "$(docker run ...)"`) is a deliberate blind spot —
+    see the module docstring; an unquoted `$(docker run ...)` is still
+    scanned and still matches.
+    """
+    kept, quote_open = _strip_quotes_and_comments(text)
+    if not quote_open:
+        return kept
+    return _strip_comments_only(text)
 
 
 def _max_bracket_depth(text: str) -> int:
@@ -419,13 +515,16 @@ def detect_namespace_needs(text: str) -> tuple[str, ...]:
     """Names of the named namespace needs found in one unit of step text.
 
     Deduplicated, in the canonical need order. Empty text finds nothing.
-    Quoted strings and shell comments are dropped first (a mention inside
-    them is not a command), and a backslash-newline continuation is joined
-    before matching — it does not start a new command.
+    Called PER STEP, so quote, comment and continuation state never crosses
+    steps. Quoted strings and shell comments are dropped first (a mention
+    inside them is not a command), a backslash-newline continuation is
+    joined before matching — it does not start a new command — and
+    `uninstall ...` through the end of its command is dropped (a pip
+    uninstall with options or several packages is not a need).
     """
     if not text:
         return ()
-    text = re.sub(r"\\\r?\n", " ", _shell_visible_text(text))
+    text = _UNINSTALL_RE.sub(" ", re.sub(r"\\\r?\n", " ", _shell_visible_text(text)))
     found = [name for name, pattern in NEED_PATTERNS if pattern.search(text)]
     return tuple(sorted(dict.fromkeys(found), key=_NEED_ORDER.index))
 
@@ -571,21 +670,34 @@ def _scan_consumer_jobs(
             )
             continue
         visible: list[str] = []
+        step_needs: list[JobNeed] = []
         for index, step in enumerate(steps, start=1):
             texts = step_command_texts(step)
             if texts:
                 visible.extend(texts)
             else:
                 not_visible.append(_not_visible_step(job_id, index, step))
+                continue
+            # Detect PER STEP and union: quote, comment and continuation
+            # state never crosses steps (an open quote in one step must not
+            # hide a need in the next).
+            found: list[str] = []
+            for text in texts:
+                for need in detect_namespace_needs(text):
+                    if need not in found:
+                        found.append(need)
+            if found:
+                found.sort(key=_NEED_ORDER.index)
+                step_needs.append(
+                    JobNeed(job=job_id, needs=tuple(found), step=f"step {index}")
+                )
         if not visible:
             not_read.append(
                 f"consumer job '{_escape_log_text(job_id)}' has only action or non-run steps; "
                 "its commands were not read"
             )
             continue
-        needs = detect_namespace_needs("\n".join(visible))
-        if needs:
-            job_needs.append(JobNeed(job=job_id, needs=needs))
+        job_needs.extend(step_needs)
     if job_needs:
         return WorkflowScan(
             checked=True,
@@ -604,9 +716,11 @@ def _scan_consumer_jobs(
 
 
 def workflow_refusal_message(job_needs: Iterable[JobNeed]) -> str:
-    """The refusal for a workflow scan: names every need and the job that needs it."""
+    """The refusal for a workflow scan: names every need, job and step."""
     named = "; ".join(
-        f"job '{_escape_log_text(job_need.job)}' needs "
+        f"job '{_escape_log_text(job_need.job)}'"
+        + (f" {job_need.step}" if job_need.step else "")
+        + " needs "
         + ", ".join(f"`{name}`" for name in job_need.needs)
         for job_need in job_needs
     )
