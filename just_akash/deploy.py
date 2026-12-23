@@ -34,6 +34,7 @@ from . import charter as charter_mod
 from ._confidential import (
     CREATE_ALREADY_EXISTS_UNRESOLVED,
     RECEIPT_CREATE_ALREADY_EXISTS,
+    WithheldError,
     active,
     canonical_dseq,
     diagnostic_context,
@@ -1087,10 +1088,13 @@ def _prepare_sdl_content(
     if env_vars:
         # Reject malformed entries before they become a broken SDL env line
         # (mirrors the `inject` command's validation).
-        for var in env_vars:
+        for position, var in enumerate(env_vars, start=1):
             key, sep, _ = var.partition("=")
             if not sep or not key:
-                raise RuntimeError(f"Invalid --env {var!r}: expected KEY=VALUE")
+                # Name the position and the expected shape only, never the value or a
+                # piece of it: a bare secret (or an empty-key pair) passed on the CLI
+                # would otherwise reach the exception and any traceback.
+                raise RuntimeError(f"Invalid --env #{position}: expected KEY=VALUE")
         sdl_content = _inject_env_into_sdl(sdl_content, env_vars)
         _log(logging.INFO, f"Injected {len(env_vars)} env var(s) into SDL (provider-visible)")
 
@@ -2689,10 +2693,10 @@ def deploy(
         )
         wait_s, courtesy_s, interval_s = _redeploy_poll_window()
         if deprioritize:
+            avoided = ", ".join(display(p, "address") for p in sorted(deprioritize))
             _log(
                 logging.INFO,
-                "  Preferring a provider other than "
-                f"{', '.join(sorted(deprioritize))} on the fresh order "
+                f"  Preferring a provider other than {avoided} on the fresh order "
                 f"(still leasable if nothing else bids within {courtesy_s:g}s)",
             )
         fresh = _poll_fresh_bid(str(new_dseq), wait_s, courtesy_s, interval_s, deprioritize)
@@ -2755,7 +2759,11 @@ def deploy(
             # Refused BEFORE the lease: the deposit formula is uact/block, and a guessed
             # conversion is how a budget silently ends up a factor of 10^6 wrong. Checked on
             # EVERY attempt: a stale-bid retry or the issue-#19 re-deploy can switch bids.
-            _log(logging.ERROR, f"Bid priced in {price_denom}, not uact — cannot size the charter")
+            _log(
+                logging.ERROR,
+                f"Bid priced in {display(price_denom, 'denom')}, not uact — "
+                "cannot size the charter",
+            )
             closed = _close_charter_deployment(client, str(dseq))
             outcome = (
                 "deployment closed before lease"
@@ -3257,6 +3265,10 @@ def deploy_main():
         )
         report_outcome_complete(args.receipt_operation_id, 0)
         sys.exit(0)
+    except WithheldError as e:
+        # No completion line: the create's outcome may be unknown (see WithheldError).
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     except RuntimeError as e:
         print(f"Error: {error_text(e)}", file=sys.stderr)
         report_outcome_complete(args.receipt_operation_id, 1)

@@ -32,7 +32,18 @@ def validate_sdl(sdl_content: str) -> None:
     try:
         data = yaml.safe_load(sdl_content)
     except yaml.YAMLError as e:
-        raise SDLValidationError(f"SDL is not valid YAML: {e}") from e
+        # Never format the parser error: its text quotes the offending source
+        # line, which for an --env SDL is the value itself. Report fixed text
+        # plus the error position only, and drop the cause, whose traceback
+        # carries the same line.
+        mark = getattr(e, "problem_mark", None)
+        if mark is None:
+            mark = getattr(e, "context_mark", None)
+        if mark is not None:
+            raise SDLValidationError(
+                f"SDL is not valid YAML: line {mark.line + 1}, column {mark.column + 1}"
+            ) from None
+        raise SDLValidationError("SDL is not valid YAML (unknown location)") from None
 
     if not isinstance(data, dict):
         raise SDLValidationError("SDL root must be a YAML mapping")

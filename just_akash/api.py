@@ -25,7 +25,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ._confidential import request_is_confidential, sanitize_exception, withheld_error
+from ._confidential import (
+    CREATE_ALREADY_EXISTS_UNRESOLVED,
+    RECEIPT_CREATE_ALREADY_EXISTS,
+    display,
+    raise_sanitized,
+    request_is_confidential,
+    sanitize_exception,  # noqa: F401 - kept for callers that import it from here
+    withheld_upstream_error,
+)
 
 logger = logging.getLogger("akash.api")
 
@@ -228,6 +236,16 @@ def _unwrap_data(response: Any) -> dict[str, Any]:
         return {}
     data = response.get("data", response)
     return data if isinstance(data, dict) else {}
+
+
+def withheld_error(error: object) -> str:
+    """Kept for callers that import it from here. Only the fixed classifications and the
+    two fixed "already exists" refusals pass: stricter than _confidential.withheld_error,
+    which also keeps our own local messages."""
+    message = str(error)
+    if message in (RECEIPT_CREATE_ALREADY_EXISTS, CREATE_ALREADY_EXISTS_UNRESOLVED):
+        return message
+    return withheld_upstream_error(message)
 
 
 class AkashAPIError(RuntimeError):
@@ -438,12 +456,21 @@ class AkashConsoleAPI:
             error_json: Any = None
             try:
                 error_json = json.loads(error_body)
-                error_msg = (
-                    error_json.get("message", error_body)
-                    if isinstance(error_json, dict)
-                    else error_body
-                )
             except json.JSONDecodeError:
+                error_json = None
+            if isinstance(error_json, dict):
+                message = error_json.get("message")
+                if isinstance(message, str):
+                    error_msg = message
+                elif message is None:
+                    # A null "message" carries no text: fall back to the body.
+                    error_msg = error_body
+                else:
+                    # A number, list or object "message" is a value, not text:
+                    # stringify it before use, so the failure handling below always
+                    # runs and no branch below sees a raw object.
+                    error_msg = str(message)
+            else:
                 error_msg = error_body
             # Structure recorded alongside the unchanged message. Cloudflare puts
             # these at the top level of its JSON error body; absent fields stay None
@@ -483,7 +510,7 @@ class AkashConsoleAPI:
                 # Legacy private SDL callers retain only the fixed classifications
                 # their existing retry decisions use. CIConsoleAPI above keeps its
                 # stronger, deliberately classification-free runtime protection.
-                error_msg = withheld_error(error_msg)
+                error_msg = withheld_upstream_error(error_msg)
                 error_body = ""
                 error_name = (
                     "origin_response_timeout" if error_name == "origin_response_timeout" else ""
@@ -513,8 +540,7 @@ class AkashConsoleAPI:
             if self._protect_runtime_payloads:
                 raise TimeoutError("Console request timed out; reconcile create outcome") from None
             if confidential:
-                sanitize_exception(e)
-                raise e from None
+                raise_sanitized(e)
             raise
         except urllib.error.URLError as e:
             logger.error(f"[{_ts()}] API {method} {log_endpoint} -> URLError")
@@ -526,8 +552,7 @@ class AkashConsoleAPI:
         except OSError as e:
             if confidential:
                 # Keep transport classification; no HTTP verdict was received.
-                sanitize_exception(e)
-                raise e from None
+                raise_sanitized(e)
             raise
 
     def _open_request(self, request: urllib.request.Request) -> Any:
@@ -709,7 +734,8 @@ class AkashConsoleAPI:
                 dseq = _extract_dseq(d)
                 if dseq is not None:
                     if dseq in seen:
-                        return None, f"dseq {dseq} repeated at skip={skip}", page_no
+                        shown = display(dseq, "dseq")
+                        return None, f"dseq {shown} repeated at skip={skip}", page_no
                     seen.add(dseq)
                 rows_out.append(d)
             # openmix-wxs8: on the LAST page a cap allows, a full page that states its own end
