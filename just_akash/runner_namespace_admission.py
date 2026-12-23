@@ -322,9 +322,9 @@ def validate_workflow_path(path: str | None) -> str | None:
     if "/" in name:
         return "the path is not a single file under .github/workflows/"
     if name.endswith(".yml"):
-        stem = name[: -4]
+        stem = name[:-4]
     elif name.endswith(".yaml"):
-        stem = name[: -5]
+        stem = name[:-5]
     else:
         return "the path does not end in .yml or .yaml"
     if not stem:

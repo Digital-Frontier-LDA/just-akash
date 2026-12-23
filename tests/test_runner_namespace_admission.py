@@ -34,9 +34,11 @@ def _wf(*run_lines: str) -> str:
 
 def _block_wf(cmd: str) -> str:
     """A workflow file with one job and a block-scalar run step."""
-    return "jobs:\n  work:\n    steps:\n      - run: |\n          " + cmd.replace(
-        "\n", "\n          "
-    ) + "\n"
+    return (
+        "jobs:\n  work:\n    steps:\n      - run: |\n          "
+        + cmd.replace("\n", "\n          ")
+        + "\n"
+    )
 
 
 @pytest.fixture
@@ -274,9 +276,12 @@ class TestScanWorkflow:
     def test_a_declaration_must_cover_every_need_of_the_tool(self):
         build = _wf("docker build .")
         assert rna.scan_workflow(build, frozenset({"container-build"})).findings
-        assert rna.scan_workflow(
-            build, frozenset({"container-build", "container-run", "compose"})
-        ).findings == ()
+        assert (
+            rna.scan_workflow(
+                build, frozenset({"container-build", "container-run", "compose"})
+            ).findings
+            == ()
+        )
         ns = _wf("echo hi | unshare -m true")
         assert rna.scan_workflow(ns, frozenset({"mount-namespace"})).findings
         assert (
@@ -304,9 +309,7 @@ class TestScanWorkflow:
             rna.ToolUse(
                 job="build", step=3, line=6, tool="podman", needs=rna.TOOL_NEEDS["podman"]
             ),
-            rna.ToolUse(
-                job="ns", step=1, line=9, tool="unshare", needs=rna.TOOL_NEEDS["unshare"]
-            ),
+            rna.ToolUse(job="ns", step=1, line=9, tool="unshare", needs=rna.TOOL_NEEDS["unshare"]),
         )
 
     def test_a_run_list_scans_each_command(self):
