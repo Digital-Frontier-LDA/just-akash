@@ -200,7 +200,7 @@ _FIXED_LOCAL_PATTERNS = (
     re.compile(r"receipt parent does not exist: .+"),
     re.compile(r"receipt path already exists; refusing to overwrite: .+"),
 )
-_API_ERROR_PREFIX = re.compile(r"API Error \(\d{3}\): ")
+_API_ERROR_PREFIX = re.compile(r"API Error \([0-9]{3}\): ")
 # Our own fixed operational wrappers. Their tail always carries the output of
 # error_text() (an already-classified refusal) or of display() (structurally
 # verified when active), never raw upstream prose: a tail that survives
