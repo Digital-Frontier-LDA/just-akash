@@ -24,7 +24,6 @@ from .deployment_receipt import (  # re-exported for callers and tests
 )
 from .provenance import run_id_of
 
-
 # How long a caller lets a paid create run as a child process. After an upstream timeout,
 # deploy waits, reads back and may POST once more (#266): two POSTs of ~125s, up to 180s of
 # waiting and an auction of up to 180s. Killing it before that leaves a submitting receipt
