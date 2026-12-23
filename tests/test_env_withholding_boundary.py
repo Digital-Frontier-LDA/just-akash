@@ -50,10 +50,18 @@ from tests.test_ssh_inject_private import _make_transport as _ssh_transport
 
 # Fields that exception classes build their text from, or keep a payload in.
 _CARRIER_FIELDS = (
-    "object", "rcvd", "sent", "cmd", "output", "stderr", "body", "filename",
+    "object",
+    "rcvd",
+    "sent",
+    "cmd",
+    "output",
+    "stderr",
+    "body",
+    "filename",
     # http.client keeps the remote status line / protocol in these (BadStatusLine,
     # UnknownProtocol); found by the kesk/j8qm read.
-    "line", "version",
+    "line",
+    "version",
 )
 
 
