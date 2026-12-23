@@ -65,6 +65,7 @@ from .deployment_receipt import (
     outcome_complete_line,
     prepare_receipt,
 )
+from .owned_providers import OWNED_PROVIDERS, is_owned_provider
 from .provenance import (
     CHARTER_ID_RE,
     CHARTER_SEPARATOR,
@@ -985,6 +986,64 @@ def _refuse_open_auction(wallet, client) -> None:
     )
 
 
+def _eligible_bidders(bids: list, preferred: list[str], backup: list[str]) -> list[str]:
+    """Distinct providers among `bids` (bid dicts or addresses) that the allowlist admits, in
+    first-seen order. Every capacity probe goes through this, so a provider the policy
+    excluded (FOREIGN) is never contacted (just-akash-nke, N6)."""
+    seen: list[str] = []
+    for b in bids:
+        pr = _extract_provider(b) if isinstance(b, dict) else b
+        if pr and pr not in seen and _classify_bid(pr, preferred, backup) != "FOREIGN":
+            seen.append(pr)
+    return seen
+
+
+def _shorten_provider(address: str) -> str:
+    """'akash1abcd…wxyz': first 10 and last 4 characters (GA D-20261223-126).
+
+    Names which candidate to fix without writing the full address into a
+    message, a log line or a diagnostic context."""
+    if len(address) < 15:
+        return address
+    return f"{address[:10]}…{address[-4:]}"
+
+
+def _enforce_owned_providers(
+    preferred: list[str], backup: list[str]
+) -> tuple[list[str], list[str]]:
+    """Owned-only (just-akash-nke, GA D-20261222-111/113/244), checked BEFORE create.
+
+    Every preferred and backup provider must be one of OWNED_PROVIDERS. With no allowlist the
+    auction is restricted to OWNED_PROVIDERS. There is no opt-out (deploy() refuses
+    --allow-third-party-providers until just-akash-at3).
+    """
+    named = list(dict.fromkeys(preferred + backup))
+    bad = [p for p in named if not is_owned_provider(p)]
+    if bad:
+        # No full address in the message or the diagnostic (public repo, GA D-20261223-126):
+        # the count, the position of the first refused one in the input list, and a
+        # shortened form say which candidate to fix without writing the address down.
+        first_position = named.index(bad[0]) + 1
+        short = _shorten_provider(bad[0])
+        why = (
+            f"{len(bad)} provider(s) not one of our own providers "
+            "(just_akash/owned_providers.OWNED_PROVIDERS); first refused at position "
+            f"{first_position} of the input list ({short}); refusing before anything is created."
+        )
+        # Typed, like the opt-out refusal above: a policy refusal is a config error, never a
+        # market/capacity condition (reader N5 on 27b39cd4). The context names the first
+        # refused candidate in shortened form, so the run says which one to fix (GA on 19:35Z).
+        emit(Code.CONFIG_ERROR, "error", why, provider=short, refused_providers=len(bad))
+        raise RuntimeError(why)
+    if not named:
+        _log(
+            logging.INFO,
+            "No provider allowlist: restricted to our own providers (OWNED_PROVIDERS)",
+        )
+        return list(OWNED_PROVIDERS), []
+    return preferred, backup
+
+
 def _resolve_tier(arg_value: list[str] | None, env_name: str) -> list[str]:
     """CLI args (when not None) override env var; trim & drop empties."""
     if arg_value is not None:
@@ -1364,7 +1423,20 @@ def deploy(
     quiet_wallet: bool | None = None,
     charter: Charter | None = None,
     recover_stale_on_conflict: bool = False,
+    allow_third_party_providers: bool = False,
 ) -> dict:
+    if allow_third_party_providers:
+        # GA D-20261222-244: the D-233 stop rule. Four reads each found an SDL that PyYAML and
+        # the Console's js-yaml read differently, so a GPU could pass a count of 0. The opt-out
+        # stays off until just-akash-at3 counts and submits the same canonical text.
+        why = (
+            "--allow-third-party-providers is disabled until just-akash-at3: our workloads take "
+            "bids only from our own providers (OWNED_PROVIDERS). Nothing was created."
+        )
+        # A typed code, so runner-pool.yml stops at once instead of retrying the refusal as an
+        # unclassified failure and reporting PROVIDER_CAPACITY (reader N5 on 27b39cd4).
+        emit(Code.CONFIG_ERROR, "error", why, option="--allow-third-party-providers")
+        raise RuntimeError(why)
     # deposit is user-controlled (--deposit); reject non-finite/non-positive
     # values before they reach json.dumps (which would emit invalid NaN/Infinity).
     if not math.isfinite(deposit) or deposit <= 0:
@@ -1505,7 +1577,7 @@ def deploy(
             # anything is created; the caller names the tier it wants.
             raise RuntimeError(
                 "AKASH_PROVIDERS_BACKUP is set but no longer read, and no preferred provider is "
-                "set: refusing to deploy with no allowlist. Name the providers with --provider "
+                "set: refusing rather than guess the tier. Name the providers with --provider "
                 "(or AKASH_PROVIDERS) and/or --backup-provider."
             )
         _log(
@@ -1513,9 +1585,13 @@ def deploy(
             "AKASH_PROVIDERS_BACKUP is set in the environment and ignored: the backup tier is "
             "only what --backup-provider names",
         )
-    has_allowlist = bool(preferred or backup)
-    if not has_allowlist:
+    named_allowlist = bool(preferred or backup)
+    if not named_allowlist:
         _refuse_open_auction(wallet, client)
+    # Owned-only (just-akash-nke): refuses before anything is created, and with no allowlist
+    # restricts the auction to our own providers, so any other bid is FOREIGN and rejected.
+    preferred, backup = _enforce_owned_providers(preferred, backup)
+    has_allowlist = bool(preferred or backup)
 
     _log(
         logging.INFO,
@@ -1529,8 +1605,8 @@ def deploy(
         )
     if backup:
         _log(logging.INFO, f"BACKUP_PROVIDERS ({len(backup)}): {display(backup, 'address_list')}")
-    if not has_allowlist:
-        _log(logging.INFO, "ALLOWED_PROVIDERS: (any — no allowlist set)")
+    if not named_allowlist:
+        _log(logging.INFO, "ALLOWED_PROVIDERS: our own providers only (no allowlist named)")
 
     # Step 1: Read + validate + transform SDL (resolve GPU variant first)
     sdl_path = _resolve_sdl_path(sdl_path, gpu)
@@ -1575,9 +1651,10 @@ def deploy(
             )
             wallet = rechecked
             client = wallet.client
-            # The guard holds for the wallet that CREATES: a swap onto a Flynn wallet with no
-            # allowlist is refused here, before the receipt (CodeRabbit, #477).
-            if not has_allowlist:
+            # The guards hold for the wallet that CREATES: a swap onto a Flynn wallet with no
+            # named allowlist is refused here, before the receipt (CodeRabbit, #477), and so
+            # is the third-party opt-out on a Flynn or unresolved account (nke, MiniMax B1).
+            if not named_allowlist:
                 _refuse_open_auction(wallet, client)
             _check_wallet_credit(client, budget)  # the probe described the OLD wallet
             if charter is not None:
@@ -1957,10 +2034,7 @@ def deploy(
     #   the same question.
     _capacity: dict[str, ProviderCapacity] | None = None
     if _selection is PreferredSelection.EMPTIEST:
-        providers_bidding = [
-            pr for pr in (_extract_provider(b) for b in bids if isinstance(b, dict)) if pr
-        ]
-        _capacity = capacity_by_provider(providers_bidding)
+        _capacity = capacity_by_provider(_eligible_bidders(bids, preferred, backup))
         _readable = sum(1 for c in _capacity.values() if c.available_fraction() is not None)
         # ⚠ SAY WHAT WAS MEASURED. If no provider's /status is readable the auction
         #   silently degrades to cheapest — correct behaviour, but invisible unless the
@@ -2051,11 +2125,7 @@ def deploy(
         #   EMPTIEST would silently ignore precisely the bid it was asked to consider.
         #   Fetch only the ADDITIONS, so the common case costs nothing.
         if _selection is PreferredSelection.EMPTIEST and _capacity is not None:
-            late = [
-                pr
-                for pr in {_extract_provider(b) for b in bids if isinstance(b, dict)}
-                if pr and pr not in _capacity
-            ]
+            late = [pr for pr in _eligible_bidders(bids, preferred, backup) if pr not in _capacity]
             if late:
                 _capacity.update(capacity_by_provider(late))
                 _log(
@@ -3188,6 +3258,15 @@ def deploy_main():
         default=None,
         help="Backup provider address (repeatable; overrides AKASH_PROVIDERS_BACKUP)",
     )
+    parser.add_argument(
+        "--allow-third-party-providers",
+        action="store_true",
+        dest="allow_third_party_providers",
+        help=(
+            "Disabled until just-akash-at3: refused before anything is created. Deploys "
+            "take bids only from our own providers."
+        ),
+    )
     parser.add_argument("--receipt-path")
     parser.add_argument("--receipt-operation-id")
     # Mirrors `just-akash deploy --recover-stale-on-conflict` (cli.py), #545.
@@ -3228,15 +3307,15 @@ def deploy_main():
             file=sys.stderr,
         )
         sys.exit(2)
-    # Without a preferred tier this flag inverts its own promise: has_allowlist becomes False
-    # and deploy() accepts a bid from ANY provider. Same guard as cli.py -- both entry points
-    # reach the same deploy(). Raised by Copilot on #145.
+    # Without a preferred tier this flag inverts its own promise: named_allowlist becomes False
+    # and deploy() accepts a bid from any of our providers. Same guard as cli.py -- both entry
+    # points reach the same deploy(). Raised by Copilot on #145.
     if args.no_backup_fallback and not _resolve_tier(args.preferred_providers, "AKASH_PROVIDERS"):
         print(
             "Error: --no-backup-fallback requires a preferred provider, and none is "
             "configured. Pass --provider or set AKASH_PROVIDERS. Without one there is no "
-            "allowlist at all, so the deploy would accept a bid from ANY provider -- the "
-            "opposite of what this flag promises.",
+            "allowlist at all, so the deploy would accept a bid from any of our providers -- "
+            "the opposite of what this flag promises.",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -3258,6 +3337,7 @@ def deploy_main():
             # [] means "no backups, ignore the environment"; None means "read
             # AKASH_PROVIDERS_BACKUP". See _resolve_tier.
             backup_providers=[] if args.no_backup_fallback else args.backup_providers,
+            allow_third_party_providers=args.allow_third_party_providers,
             receipt_path=args.receipt_path,
             receipt_operation_id=args.receipt_operation_id,
             charter=charter_mod.load_charter(args.charter),

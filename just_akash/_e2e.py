@@ -57,11 +57,31 @@ def _fail(msg: str) -> None:
 
 
 def resolve_tiers() -> tuple[list[str], list[str], list[str]]:
-    """Return (preferred, backup, union) parsed from env vars."""
+    """Return (preferred, backup, union) parsed from env vars.
+
+    The backup tier is filtered to OWNED_PROVIDERS (GA D-20261223-126): the env
+    tiers come from a secret nobody reviews here, and deploy is owned-only. A
+    dropped entry is said loudly; an empty backup list is allowed. The run
+    refuses when no owned PRIMARY is left — the backup tier never stands in
+    for a primary.
+    """
     pref = [p.strip() for p in os.environ.get("AKASH_PROVIDERS", "").split(",") if p.strip()]
-    backup = [
+    all_backup = [
         p.strip() for p in os.environ.get("AKASH_PROVIDERS_BACKUP", "").split(",") if p.strip()
     ]
+    backup = [p for p in all_backup if is_owned_provider(p)]
+    dropped = len(all_backup) - len(backup)
+    if dropped:
+        line = f"{dropped} of {len(all_backup)} backups dropped, not ours"
+        if not backup:
+            line += "; running with primaries only"
+        print(f"  {RED}*** {line}{RESET}", flush=True)
+    if not any(is_owned_provider(p) for p in pref):
+        _fail(
+            "No owned PRIMARY provider is configured (AKASH_PROVIDERS must name at least "
+            "one of OWNED_PROVIDERS) — refusing; the backup tier never stands in for a primary"
+        )
+        sys.exit(1)
     return pref, backup, pref + backup
 
 

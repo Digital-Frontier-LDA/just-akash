@@ -150,6 +150,43 @@ def run(
     )
 
 
+class ProviderLatencyTimeout(Exception):
+    """A lease-shell operation spent its budget and the provider did not answer.
+
+    #391 / ruling D-20261223-099: a spent timeout is a measured OUTCOME — the
+    provider did not answer within the budget — and it is not an exec defect.
+    A real exec failure is a non-zero exit, bad output, or a transport error,
+    and none of those ever becomes this. The message carries the command label
+    and the budget, and nothing else: never command output, never env values.
+    """
+
+    def __init__(self, operation: str, budget_s: int) -> None:
+        self.operation = operation
+        self.budget_s = budget_s
+        super().__init__(
+            f"provider latency: {operation} did not answer within the {budget_s}s budget"
+        )
+
+
+def run_labeled(argv: list[str], *, operation: str, timeout: int) -> subprocess.CompletedProcess:
+    """`run` with a spent budget translated into the typed latency outcome.
+
+    `run` raises `subprocess.TimeoutExpired` when the budget is spent; that is
+    the provider not answering in time, so it is raised here as
+    `ProviderLatencyTimeout` — named, self-describing, and separate from a real
+    exec failure, which passes through untouched. No retry; the budget is
+    unchanged.
+
+    ⛔ `from None`: the `TimeoutExpired` it replaces CARRIES the partial output
+    flushed before the kill. Chaining it would put that output under the typed
+    outcome, which exists precisely to report the budget with no output.
+    """
+    try:
+        return run(argv, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ProviderLatencyTimeout(operation, timeout) from None
+
+
 #: The deployment SUMMARY line, `DSEQ: 12345` (deploy.py's closing `print`). It is
 #: block-buffered — stdout is a pipe here, not a tty — so it is the FIRST thing lost
 #: when the child is killed. Authoritative when it arrives, absent when it matters.
@@ -831,7 +868,12 @@ def main():
         log_step(4, f"exec: echo hello from lease-shell (DSEQ={dseq})")
 
         if not failures:
-            r = run(_cmd_exec("echo hello from lease-shell", dseq), timeout=30)
+            # #391: a spent 30s budget here is provider latency, not an exec defect.
+            r = run_labeled(
+                _cmd_exec("echo hello from lease-shell", dseq),
+                operation="exec: echo hello from lease-shell",
+                timeout=30,
+            )
             if r.returncode == 0 and "hello from lease-shell" in r.stdout:
                 log_pass("exec: output verified")
             else:
@@ -865,8 +907,9 @@ def main():
                     env_file = tmp.name
 
                 remote_path = "/tmp/e2e-test.env"
-                r = run(
+                r = run_labeled(
                     _cmd_inject(env_file, remote_path, dseq),
+                    operation="inject",
                     timeout=30,
                 )
                 if r.returncode != 0:
@@ -878,7 +921,11 @@ def main():
                 else:
                     log_pass("inject: env file uploaded")
 
-                    r = run(_cmd_exec(f"cat {remote_path}", dseq), timeout=30)
+                    r = run_labeled(
+                        _cmd_exec(f"cat {remote_path}", dseq),
+                        operation=f"exec: cat {remote_path}",
+                        timeout=30,
+                    )
                     if (
                         r.returncode == 0
                         and "injected_value" in r.stdout
@@ -892,7 +939,11 @@ def main():
                         )
                         failures.append("inject_verify_failed")
 
-                    r = run(_cmd_exec(f"stat -c %a {remote_path}", dseq), timeout=30)
+                    r = run_labeled(
+                        _cmd_exec(f"stat -c %a {remote_path}", dseq),
+                        operation=f"exec: stat -c %a {remote_path}",
+                        timeout=30,
+                    )
                     perms = r.stdout.strip()
                     if r.returncode == 0 and perms == "600":
                         log_pass("inject: file permissions are 600")
@@ -1017,6 +1068,15 @@ def main():
                     log_fail("SSH cross-check timed out")
                     failures.append("ssh_crosscheck_timeout")
 
+    except ProviderLatencyTimeout as e:
+        # #391 / D-20261223-099: a spent budget is a MEASURED OUTCOME — the provider
+        # did not answer within the budget — not an "unexpected error" and not an
+        # exec defect. The named outcome carries the command label and the budget
+        # and nothing else (no output, no env values); no retry; the 30s budget is
+        # unchanged. A real exec failure (non-zero exit, bad output, transport
+        # error) never reaches here — it is judged at its own step.
+        log_fail(str(e))
+        failures.append(str(e))
     except Exception as e:
         log_fail(f"Unexpected error: {e}")
         failures.append(str(e))

@@ -396,6 +396,15 @@ def main():
     # call site, and anything that later exports AKASH_PROVIDERS_BACKUP silently re-arms the
     # fallback. The intent belongs in the command, where it can be read and tested.
     deploy_p.add_argument(
+        "--allow-third-party-providers",
+        action="store_true",
+        dest="allow_third_party_providers",
+        help=(
+            "Disabled until just-akash-at3: refused before anything is created. Deploys "
+            "take bids only from our own providers."
+        ),
+    )
+    deploy_p.add_argument(
         "--no-backup-fallback",
         action="store_true",
         dest="no_backup_fallback",
@@ -951,10 +960,12 @@ def main():
             )
             sys.exit(2)
         # --no-backup-fallback with NO preferred tier would INVERT its own promise. deploy()
-        # computes has_allowlist = bool(preferred or backup); emptying backup while preferred
-        # is also empty makes that False, which means "no allowlist -- accept a bid from ANY
-        # provider". The flag would then take a deploy that was constrained to the backup tier
-        # and let it land literally anywhere, spending escrow on a provider nobody named.
+        # computes named_allowlist = bool(preferred or backup) from the tiers the caller NAMED;
+        # emptying backup while preferred is also empty makes that False, which means "no
+        # allowlist -- accept a bid from any of our providers" (owned-only since
+        # just-akash-nke). The flag would then take a
+        # deploy that was constrained to the backup tier and let it land on a provider
+        # nobody named.
         #
         # Resolved with _resolve_tier rather than by testing args.preferred_providers, because
         # the preferred tier may come from AKASH_PROVIDERS. Reusing the real resolver keeps
@@ -966,8 +977,8 @@ def main():
             print(
                 "Error: --no-backup-fallback requires a preferred provider, and none is "
                 "configured. Pass --provider or set AKASH_PROVIDERS. Without one there is "
-                "no allowlist at all, so the deploy would accept a bid from ANY provider -- "
-                "the opposite of what this flag promises.",
+                "no allowlist at all, so the deploy would accept a bid from any of our "
+                "providers -- the opposite of what this flag promises.",
                 file=sys.stderr,
             )
             sys.exit(2)
@@ -1002,6 +1013,7 @@ def main():
                 # The flag has to produce the former, which is why it cannot just leave the
                 # argument unset.
                 backup_providers=[] if args.no_backup_fallback else args.backup_providers,
+                allow_third_party_providers=getattr(args, "allow_third_party_providers", False),
                 deposit=args.deposit,
                 select=args.select,
                 already_selected=args.already_selected,

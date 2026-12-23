@@ -22,11 +22,13 @@ REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github" / "workflows" / "runner-pool.yml"
 
 # One whole UPPER_SNAKE name: a token, never a substring of a longer token.
-_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+_NAME = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*(?![A-Za-z0-9_])")
 # The single declarative sentence; everything after it is prose.
 _DECLARED = re.compile(r"One of (.*?)(?:[—–-])\s*or empty on success", re.DOTALL)
-_LITERAL = re.compile(r"failure_reason=([A-Z][A-Z0-9_]*)")
-_REASON_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])REASON=([A-Z][A-Z0-9_]*)")
+_LITERAL = re.compile(r"failure_reason=([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])")
+_REASON_ASSIGN = re.compile(r"(?<![A-Za-z0-9_])REASON=([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])")
+# The one way a REASON= assignment reaches the caller.
+_EMITS_REASON_VAR = re.compile(r"failure_reason=\$\{?REASON\}?\b.*GITHUB_OUTPUT")
 
 
 def _name_token(token: str) -> bool:
@@ -60,14 +62,21 @@ def _declared_names(description: str) -> set[str]:
 def _workflow_own_reasons(text: str, members: set[str]) -> set[str]:
     """Reasons the workflow writes itself, derived from its text.
 
-    A literal `failure_reason=NAME` or an assignment `REASON=NAME` on a line
-    that is not a comment, minus the Code members (those belong to the pin).
+    A literal `failure_reason=NAME` on a non-comment line that writes
+    GITHUB_OUTPUT, or an assignment `REASON=NAME` when the workflow emits
+    `failure_reason=${REASON}` to GITHUB_OUTPUT, minus the Code members
+    (those belong to the pin).
     """
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    emits_reason_var = any(_EMITS_REASON_VAR.search(line) for line in lines)
     found: set[str] = set()
-    for line in text.splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        for pattern in (_LITERAL, _REASON_ASSIGN):
+    for line in lines:
+        patterns = []
+        if "GITHUB_OUTPUT" in line:
+            patterns.append(_LITERAL)
+        if emits_reason_var:
+            patterns.append(_REASON_ASSIGN)
+        for pattern in patterns:
             for match in pattern.finditer(line):
                 if _name_token(match.group(1)):
                     found.add(match.group(1))
@@ -109,6 +118,12 @@ def test_the_parser_reads_only_the_one_of_list() -> None:
     assert _declared_names(planted) == {"ALPHA_BIRD", "GAMMA_FISH", "DELTA_LION"}
     lone = "Nothing useful. One of MEGA_ALPHA_BIRD, GAMMA_FISH — or empty on success."
     assert _declared_names(lone) == {"MEGA_ALPHA_BIRD", "GAMMA_FISH"}
+    # A lowercase or digit prefix garbles a name; it must not still count as declared.
+    garbled = "Nothing useful. One of xALPHA_BIRD, 9DELTA_LION, GAMMA_FISH — or empty on success."
+    assert _declared_names(garbled) == {"GAMMA_FISH"}
+    # A garbled END must not yield a shorter name by backtracking either.
+    tail = "Nothing useful. One of ALPHA_BIRDx, DELTA_LION9x, GAMMA_FISH — or empty on success."
+    assert _declared_names(tail) == {"GAMMA_FISH"}
 
 
 @pytest.mark.parametrize(
@@ -134,6 +149,28 @@ def test_the_comparison_reports_missing_members_and_stale_names() -> None:
     )
     assert undeclared == ["GAMMA_FISH"]
     assert stale == ["STALE_REASON"]
+
+
+def test_own_reasons_count_only_writes_that_reach_the_output() -> None:
+    """A literal counts only on a line that writes GITHUB_OUTPUT, and a
+    REASON= assignment only when the workflow emits failure_reason=${REASON}.
+
+    Otherwise a declared name the workflow no longer emits would survive the
+    stale check because its literal lingers on some other line.
+    """
+    members: set[str] = set()
+    emitted = 'echo "failure_reason=EMITTED_ONE" >> "$GITHUB_OUTPUT"\n'
+    lingering = 'MSG="failure_reason=LINGERING_ONE is retired"\n'
+    commented = '# echo "failure_reason=COMMENTED_ONE" >> "$GITHUB_OUTPUT"\n'
+    assigned = "REASON=VIA_VAR\n"
+    assert _workflow_own_reasons(emitted + lingering + commented + assigned, members) == {
+        "EMITTED_ONE"
+    }
+    via = 'echo "failure_reason=${REASON}" >> "$GITHUB_OUTPUT"\n'
+    assert _workflow_own_reasons(assigned + via, members) == {"VIA_VAR"}
+    # Garbled ends yield nothing, not a shorter name.
+    garbled = 'echo "failure_reason=EMITTED_ONEx" >> "$GITHUB_OUTPUT"\nREASON=VIA_VARx\n'
+    assert _workflow_own_reasons(garbled + via, members) == set()
 
 
 # --------------------------------------------------------------------------- #
