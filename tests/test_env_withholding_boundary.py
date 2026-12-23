@@ -421,7 +421,7 @@ def test_console_text_shaped_like_a_local_message_is_withheld(monkeypatch, capsy
     _assert_absent(body, out, err, caplog.text, *_exc_text(caught.value))
 
 
-_REMOTE_DIGITS = "123456789012345678901234"
+_REMOTE_DIGITS = "12345678" * 3
 _REMOTE_API_PREFIX = f"API Error ({_REMOTE_DIGITS}): "
 _PRIVATE_SDL = "credentials: {host: docker.io}\n"
 _DIRECT_CALLS = [
@@ -485,6 +485,23 @@ def test_lease_retry_runs_after_a_console_status_prefix(monkeypatch, tmp_path, c
     assert client.create_lease.call_count == 2, repr(result)
     client.create_deployment.assert_called_once()
     assert _REMOTE_DIGITS not in out + err
+
+
+@pytest.mark.parametrize(
+    "status, kept",
+    [
+        ("400", True),
+        (_REMOTE_DIGITS, False),
+        ("\u0664\u0660\u0660", False),  # three digits, not ASCII
+    ],
+    ids=["real", "long", "non-ascii"],
+)
+def test_only_a_three_digit_ascii_status_prefix_is_kept(status, kept):
+    """`real` is a control."""
+    prefix = f"API Error ({status}): "
+    fixed = "credential-bearing operation failed (details withheld)"
+    shown = _confidential.withheld_error(f"{prefix}rejected")
+    assert shown == (prefix + fixed if kept else fixed)
 
 
 # ── the names just_akash.api has always exported ─────────────────────────────
