@@ -1679,10 +1679,9 @@ def _check_exec(dseq: str) -> bool:
     return ok
 
 
-def _inject_and_read(dseq: str, transport: str, key: str = "") -> bool:
+def _inject_and_read(dseq: str, transport: str) -> bool:
     """Inject an env file over ``transport`` then read it back via exec."""
     remote = f"/tmp/smoke-inject-{transport}.env"  # path is inside the probe container
-    key_args = ["--key", key] if key else []
     with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as f:
         f.write("SMOKE_SECRET=injected_ok\nSECOND_VAR=hello_world\n")  # pragma: allowlist secret
         env_file = f.name
@@ -1701,7 +1700,6 @@ def _inject_and_read(dseq: str, transport: str, key: str = "") -> bool:
                 remote,
                 "--transport",
                 transport,
-                *key_args,
             ],
             timeout=60,
         )
@@ -1724,7 +1722,6 @@ def _inject_and_read(dseq: str, transport: str, key: str = "") -> bool:
                     dseq,
                     "--transport",
                     transport,
-                    *key_args,
                 ],
                 timeout=45,
             )
@@ -1771,7 +1768,7 @@ def _check_stream(dseq: str, command: str) -> bool:
 
 
 def _check_ssh(dseq: str, key: str) -> bool:
-    """exec + inject over the SSH transport (provider port-forwarding)."""
+    """exec over the SSH transport (provider port-forwarding). Inject is refused over ssh."""
     r = _run(
         [
             "uv",
@@ -1788,9 +1785,7 @@ def _check_ssh(dseq: str, key: str) -> bool:
         ],
         timeout=45,
     )
-    if not (r.returncode == 0 and "SSH_OK" in (r.stdout or "")):
-        return False
-    return _inject_and_read(dseq, "ssh", key)
+    return r.returncode == 0 and "SSH_OK" in (r.stdout or "")
 
 
 def _check_connect(dseq: str, key: str) -> bool:

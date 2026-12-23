@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-E2E test: inject secrets via SSH transport, verify via SSH.
+E2E test: ssh inject is refused; inject secrets via lease-shell, verify via SSH.
 
 Flow:
   1. Validate environment (API key, providers, SSH key)
   2. Deploy SSH-enabled instance
   3. Wait for SSH readiness
-  4. Inject secrets via SSH transport (--transport ssh)
-  5. Verify secrets exist, have correct values, and file has 600 permissions
-  6. Cleanup
+  4. Check that inject over SSH is refused (--transport ssh)
+  5. Inject secrets via lease-shell
+  6. Verify via SSH that they exist, have correct values, and the file has 600 permissions
+  7. Cleanup
 
 Requires: AKASH_API_KEY, AKASH_PROVIDERS, SSH_PUBKEY.
 
@@ -286,7 +287,7 @@ def main():
 
     print(f"\n{BOLD}{'=' * 60}{RESET}")
     print(f"{BOLD}  Akash Secrets Injection E2E Test{RESET}")
-    print(f"{BOLD}  (SSH inject → SSH verify){RESET}")
+    print(f"{BOLD}  (lease-shell inject → SSH verify){RESET}")
     print(f"{BOLD}{'=' * 60}{RESET}")
 
     # ── Step 1: Validate environment ───────────────────
@@ -445,9 +446,6 @@ def main():
             failures.append("ssh: not ready")
             return _finish(failures, dseq_ref)
 
-        # ── Step 4: Inject secrets via SSH ───────────────────
-        log_step(4, "Inject secrets via SSH")
-
         # Generated per-run (issue #38 item 3): no static secret literal for
         # detect-secrets to anchor on, and it still round-trips through the vars.
         env_name = "E2E_TEST_" + secrets.token_hex(3).upper()
@@ -460,20 +458,22 @@ def main():
                 f.write(f"{env_name}={env_val}\n")
                 f.write("ANOTHER_VAR=hello_world\n")
 
-            inject_cmd = [
-                "uv",
-                "run",
-                "just-akash",
-                "inject",
-                "--dseq",
-                str(dseq),
-                "--env-file",
-                env_file,
-                "--transport",
-                "ssh",
-            ]
-            log_info(f"Running: {shlex.join(inject_cmd)}")
-            r = run(inject_cmd, timeout=60)
+            inject_cmd = ["uv", "run", "just-akash", "inject", "--dseq", str(dseq)]
+            inject_cmd += ["--env-file", env_file, "--transport"]
+
+            # ── Step 4: inject over SSH is refused ───────────────
+            log_step(4, "Check that inject over SSH is refused")
+            r = run([*inject_cmd, "ssh"], timeout=60)
+            if r.returncode != 0 and "host key" in r.stderr:
+                log_pass("SSH inject refused")
+            else:
+                log_fail(f"SSH inject was not refused (exit {r.returncode}): {r.stderr.strip()}")
+                failures.append("refusal: ssh inject was not refused")
+
+            # ── Step 5: Inject secrets via lease-shell ───────────
+            log_step(5, "Inject secrets via lease-shell")
+            log_info(f"Running: {shlex.join([*inject_cmd, 'lease-shell'])}")
+            r = run([*inject_cmd, "lease-shell"], timeout=60)
             print(r.stdout)
             if r.stderr:
                 print(r.stderr)
@@ -482,15 +482,15 @@ def main():
                 log_fail(f"Inject failed (exit {r.returncode}): {r.stderr.strip()}")
                 failures.append("inject: failed")
             elif "Injected" in r.stdout:
-                log_pass("Secrets injected via SSH")
+                log_pass("Secrets injected via lease-shell")
             else:
                 log_fail(f"Unexpected inject output: {r.stdout.strip()}")
                 failures.append("inject: unexpected output")
         finally:
             os.unlink(env_file)
 
-        # ── Step 5: Verify secrets via SSH ─────────────────
-        log_step(5, "Verify secrets via SSH")
+        # ── Step 6: Verify secrets via SSH ─────────────────
+        log_step(6, "Verify secrets via SSH")
 
         if "inject" not in [f.split(":")[0] for f in failures]:
             verify_cmd = [
@@ -546,7 +546,8 @@ def main():
                     if perms == "600":
                         log_pass("File permissions are 600")
                     else:
-                        log_info(f"File permissions: {perms} (expected 600)")
+                        log_fail(f"File permissions: {perms} (expected 600)")
+                        failures.append("verify: file mode is not 600")
                 else:
                     log_fail("Secret value not found in /run/secrets/.env")
                     log_info(f"Content: {secrets_content[:200]}")
@@ -556,75 +557,6 @@ def main():
                 failures.append("verify: timeout")
         else:
             log_info("Skipping verification (inject failed)")
-
-        # ── Step 6: Cross-check: inject via lease-shell, verify via SSH ──
-        log_step(6, "Cross-check: inject via lease-shell, verify via SSH")
-
-        if "inject" not in [f.split(":")[0] for f in failures]:
-            ls_val = "lease-shell-" + secrets.token_hex(8)
-            fd2, env_file2 = tempfile.mkstemp(suffix=".env", prefix="akash-test-ls-")
-            try:
-                with os.fdopen(fd2, "w") as f:
-                    f.write(f"CROSSCHECK_KEY={ls_val}\n")
-
-                remote_path2 = "/tmp/e2e-lease-shell-crosscheck.env"
-                inject_cmd2 = [
-                    "uv",
-                    "run",
-                    "just-akash",
-                    "inject",
-                    "--dseq",
-                    str(dseq),
-                    "--env-file",
-                    env_file2,
-                    "--remote-path",
-                    remote_path2,
-                    "--transport",
-                    "lease-shell",
-                ]
-                log_info(f"Running: {shlex.join(inject_cmd2)}")
-                r2 = run(inject_cmd2, timeout=30)
-                if r2.returncode != 0:
-                    log_fail(
-                        f"Lease-shell inject failed (exit {r2.returncode}): {r2.stderr.strip()}"
-                    )
-                    failures.append("crosscheck: lease-shell inject failed")
-                else:
-                    verify_crosscheck = [
-                        "ssh",
-                        "-o",
-                        "StrictHostKeyChecking=no",
-                        "-o",
-                        "UserKnownHostsFile=/dev/null",
-                        "-o",
-                        "BatchMode=yes",
-                        "-i",
-                        ssh_key,
-                        "-p",
-                        ssh_port,
-                        f"root@{ssh_host}",
-                        f"cat {remote_path2}",
-                    ]
-                    try:
-                        xr = subprocess.run(
-                            verify_crosscheck,
-                            capture_output=True,
-                            text=True,
-                            timeout=15,
-                        )
-                        if xr.returncode == 0 and ls_val in xr.stdout:
-                            log_pass("Lease-shell inject verified via SSH — both transports work")
-                        else:
-                            log_fail(f"Cross-check verify failed: {xr.stderr.strip()}")
-                            log_info(f"Content: {xr.stdout[:200]}")
-                            failures.append("crosscheck: value missing")
-                    except subprocess.TimeoutExpired:
-                        log_fail("Cross-check SSH verify timed out")
-                        failures.append("crosscheck: timeout")
-            finally:
-                os.unlink(env_file2)
-        else:
-            log_info("Skipping cross-check (inject failed)")
     finally:
         # ── Step 7: Cleanup (always runs, idempotent) ─────────────
         # If _finish() already cleaned up via early-exit, dseq_ref["dseq"]

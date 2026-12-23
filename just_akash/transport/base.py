@@ -2,7 +2,7 @@
 Abstract transport interface for just-akash shell commands.
 
 All transports implement: prepare(), exec(), inject(), connect(), validate().
-SSHTransport: wraps existing SSH subprocess logic (v1.4 behavior).
+SSHTransport: exec and connect over an SSH subprocess; inject() always refuses.
 LeaseShellTransport: WebSocket-based (stub in Phase 6; implemented in Phase 7).
 """
 
