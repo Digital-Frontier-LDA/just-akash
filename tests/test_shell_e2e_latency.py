@@ -188,9 +188,10 @@ def test_every_lease_shell_exec_and_inject_call_translates_its_own_timeout():
             continue
         kwargs = {k.arg: k.value for k in node.keywords}
         timeout = kwargs.get("timeout")
+        operation = kwargs.get("operation")
         labeled.append(
             (
-                ast.get_source_segment(src, kwargs.get("operation")) or "",
+                (ast.get_source_segment(src, operation) or "") if operation is not None else "",
                 timeout.value if isinstance(timeout, ast.Constant) else None,
             )
         )
@@ -209,8 +210,7 @@ def test_every_lease_shell_exec_and_inject_call_translates_its_own_timeout():
             f"run_labeled calls: {labeled}"
         )
     assert all(timeout == 30 for _, timeout in labeled), (
-        "a lease-shell operation lost its 30s budget in main: "
-        f"{[t for _, t in labeled]}"
+        f"a lease-shell operation lost its 30s budget in main: {[t for _, t in labeled]}"
     )
 
 

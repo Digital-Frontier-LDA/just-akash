@@ -945,7 +945,7 @@ def test_the_tmp_derived_candidate_never_reaches_a_shell_interpolation():
         and isinstance(n.func, ast.Name)
         and n.func.id in ("run", "run_labeled")
     ]
-    ids = {n.func.id for n in shell_calls}
+    ids = {n.func.id for n in shell_calls if isinstance(n.func, ast.Name)}
     assert "run" in ids and "run_labeled" in ids, (
         f"expected both bare run() (the status probes) and run_labeled() "
         f"(the lease-shell exec/inject, whose budget #391 pins) in main; found "
