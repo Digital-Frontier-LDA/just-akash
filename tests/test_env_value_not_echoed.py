@@ -91,9 +91,7 @@ def _run_cli(monkeypatch, argv, *, patch_deploy_api: bool = False):
         # A fake lease-shell transport keeps the inject lease-shell path deterministic and
         # network-free: validate() is True, inject() records without printing. The
         # no-equals cases never reach it (they exit in the validation loop first).
-        fake_transport = stack.enter_context(
-            patch("just_akash.transport.make_transport")
-        )
+        fake_transport = stack.enter_context(patch("just_akash.transport.make_transport"))
         fake_transport.return_value.validate.return_value = True
         if patch_deploy_api:
             stack.enter_context(patch("just_akash.deploy.AkashConsoleAPI"))
