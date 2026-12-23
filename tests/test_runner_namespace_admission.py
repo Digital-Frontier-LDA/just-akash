@@ -287,7 +287,9 @@ class TestProbe:
         with pytest.raises(FileNotFoundError):
             os.stat(script)
 
-    def test_a_planted_file_or_symlink_at_the_script_path_is_absent_and_untouched(self, probe_env, tmp_path):
+    def test_a_planted_file_or_symlink_at_the_script_path_is_absent_and_untouched(
+        self, probe_env, tmp_path
+    ):
         # A shared TMPDIR: whatever already sits at the probe's path must not be
         # written through (a symlink would point the write at another file).
         target = tmp_path / "victim"
