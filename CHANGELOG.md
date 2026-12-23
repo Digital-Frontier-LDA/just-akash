@@ -14,6 +14,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **The e2e harness keeps only owned backups (GA D-20261223-126).** A non-owned `AKASH_PROVIDERS_BACKUP` entry is dropped with a loud line (an empty backup tier is allowed, and the run refuses before deploy when no owned primary is left).
 - **The owned-only refusal no longer lists the refused addresses.** The message and the `CONFIG_ERROR` diagnostic give the count, the position of the first refused provider in the input list, and a shortened form (first 10 and last 4 characters) instead of the full addresses.
 
+### Fixed (create after an upstream timeout)
+
+- **A create that ends in an upstream timeout is read back before anything else is sent (#266).** `deploy` waits `retry_after` (120s when absent, at most 180s), then reads both the chain and the Console listing. One deployment proven to be this run's is adopted, with no second create. If both listings are readable and hold nothing that could be ours, the create is sent once more, and that answer is final. Anything else fails as before. `retryable: true` alone still never causes a second create, and other errors are unchanged.
+- A lease request leaves out `manifest` when it is not known (an adopted deployment); the Console uses the definition it recorded.
+- The e2e and smoke callers let a paid create run for 660s (was 300s and 420s), so they do not kill it during the read-back.
+
 ### Security (inject)
 
 - `deploy`, `update` and `inject`: on runs that pass `--env` or `--env-file`, error, log and traceback text that could carry input is withheld (the HTTP status, our code and the DSEQ are still shown). YAML errors give line and column only. `inject`'s errors name the position or the option, and it no longer prints the output of its remote directory command. Receipts store only transaction ids of exactly 64 hex characters.
