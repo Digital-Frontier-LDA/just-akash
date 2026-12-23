@@ -451,7 +451,15 @@ class AkashConsoleAPI:
                 )
                 return result
         except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8", errors="replace" if confidential else "strict")
+            try:
+                raw_body = e.read()
+            except (HTTPException, OSError):
+                # The status is known, only the error's body is not. As below, a command's
+                # own boundary handles this one, so a create's outcome stays unknown there.
+                if not confidential or active():
+                    raise
+                raw_body = b""
+            error_body = raw_body.decode("utf-8", errors="replace" if confidential else "strict")
             elapsed_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
             logger.error(
                 f"[{_ts()}] API {method} {log_endpoint} -> HTTP {e.code} ({elapsed_ms}ms)"

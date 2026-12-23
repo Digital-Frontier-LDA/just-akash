@@ -126,3 +126,37 @@ def test_a_create_inside_deploy_keeps_its_receipt_pending(monkeypatch, tmp_path,
     assert receipt["state"] == "submitting"
     assert not outcome_complete_reported(out, OPERATION)
     _assert_absent(remote, out, err, *_exc_text(exc))
+
+
+def test_a_public_call_still_raises_an_unreadable_error_body(monkeypatch):
+    """Control."""
+    error = IncompleteRead(b"x")
+
+    def open_request(request, **_kwargs):
+        raise _cut_off_error(request.full_url, error)
+
+    client = AkashConsoleAPI("test-key")
+    monkeypatch.setattr(client, "_open_request", open_request)
+    with pytest.raises(IncompleteRead) as caught:
+        client.get_deployment("42")
+    assert caught.value is error and error.partial == b"x"
+
+
+def test_an_unreadable_error_body_inside_deploy_keeps_its_receipt_pending(
+    monkeypatch, tmp_path, capsys
+):
+    """Control: the body could have said that the deployment already exists."""
+    remote = _body()
+
+    class Console(FakeConsole):
+        def _fail(self, url: str, payload: Any) -> Any:
+            raise _cut_off_error(url, IncompleteRead(self.text.encode()))
+
+    console = Console(remote, fail_at=1)
+    exc = _run(monkeypatch, tmp_path, "deploy", "x", console)
+    out, err = capsys.readouterr()
+    assert console.calls[1] == CREATE and console.failed
+    receipt = json.loads((tmp_path / "receipt" / "receipt.json").read_text())
+    assert receipt["state"] == "submitting"
+    assert not outcome_complete_reported(out, OPERATION)
+    _assert_absent(remote, out, err, *_exc_text(exc))
