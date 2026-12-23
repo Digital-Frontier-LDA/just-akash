@@ -30,6 +30,7 @@ from ._confidential import (
     RECEIPT_CREATE_ALREADY_EXISTS,
     display,
     raise_sanitized,
+    raise_unchained,
     request_is_confidential,
     sanitize_exception,  # noqa: F401 - kept for callers that import it from here
     withheld_upstream_error,
@@ -515,14 +516,17 @@ class AkashConsoleAPI:
                 error_name = (
                     "origin_response_timeout" if error_name == "origin_response_timeout" else ""
                 )
-            raise AkashAPIError(
+            api_error = AkashAPIError(
                 f"API Error ({e.code}): {error_msg}",
                 status=e.code,
                 body=error_body,
                 retryable=retryable,
                 retry_after=retry_after,
                 error_name=error_name,
-            ) from (None if confidential else e)
+            )
+            if confidential:
+                raise_unchained(api_error)
+            raise api_error from e
         except TimeoutError as e:
             # ⛔ TRANSPORT, UNKNOWN OUTCOME (#368). The endpoint connected and then
             # went silent past CONSOLE_HTTP_TIMEOUT: whether the request was applied
@@ -538,16 +542,18 @@ class AkashConsoleAPI:
             elapsed_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
             logger.error(f"[{_ts()}] API {method} {log_endpoint} -> TIMEOUT after {elapsed_ms}ms")
             if self._protect_runtime_payloads:
-                raise TimeoutError("Console request timed out; reconcile create outcome") from None
+                raise_unchained(
+                    TimeoutError("Console request timed out; reconcile create outcome")
+                )
             if confidential:
                 raise_sanitized(e)
             raise
         except urllib.error.URLError as e:
             logger.error(f"[{_ts()}] API {method} {log_endpoint} -> URLError")
             if self._protect_runtime_payloads:
-                raise RuntimeError("Connection error: Console request failed") from None
+                raise_unchained(RuntimeError("Connection error: Console request failed"))
             if confidential:
-                raise RuntimeError("Connection error: details withheld") from None
+                raise_unchained(RuntimeError("Connection error: details withheld"))
             raise RuntimeError(f"Connection error: {e}") from e
         except OSError as e:
             if confidential:
