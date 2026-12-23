@@ -313,32 +313,61 @@ def _clear_fields(error: Exception) -> bool:
             continue
         fields[name] = type(value)() if type(value) in (str, bytes, list, dict) else None
         found = True
-    if isinstance(error, (AttributeError, NameError, StopIteration)):
-        # These built-in fields are not in __dict__; `obj` is the object that was read.
-        for name in ("name", "obj", "value"):
-            if getattr(error, name, None) is not None:
-                setattr(error, name, None)
     return found
+
+
+# Fields that built-in classes keep outside __dict__. `obj` is the object that was read.
+_BUILTIN_FIELDS: tuple[tuple[type[Exception], tuple[str, ...]], ...] = (
+    (AttributeError, ("name", "obj")),
+    (NameError, ("name",)),
+    (StopIteration, ("value",)),
+    (ImportError, ("name", "path", "name_from")),
+    (SyntaxError, ("filename", "text", "print_file_and_line")),
+    (OSError, ("filename", "filename2")),
+    (UnicodeError, ("object", "reason", "encoding")),
+)
+
+
+def _clear_builtin_fields(error: Exception, text: str) -> None:
+    """Empty the fields above; ``text`` is the fixed text that takes a message's place."""
+    for base, names in _BUILTIN_FIELDS:
+        if not isinstance(error, base):
+            continue
+        for name in names:
+            value = getattr(error, name, None)
+            if value is not None:
+                # str() of a UnicodeError needs these fields to keep their type.
+                setattr(error, name, type(value)() if base is UnicodeError else None)
+    if isinstance(error, (ImportError, SyntaxError)):
+        error.msg = text  # their str() reads it before args
 
 
 def sanitize_exception(error: Exception) -> Exception:
     """Return an exception that is safe to print, log or raise in place of ``error``.
 
-    Our own and the built-in classes stay the same object, with every field that may hold
+    Our own and most built-in classes stay the same object, with every field that may hold
     text emptied. UnicodeError keeps its whole input, and some classes (YAML, websocket
     close, subprocess) build their text from other fields: those are replaced by their
     built-in base class with fixed text, or by WithheldError when they have none the
     callers know. So is any library class that kept text in a field (a malformed status
-    line, a JSON error's document). The original's args and chain are cleaned too.
+    line, a JSON error's document). The original's args, chain and built-in fields are
+    cleaned too, for a caller that ignores the return value.
     To raise the result, use raise_sanitized.
     """
     text = withheld_error(error)
     error.args = (text,)
     error.__cause__ = None
     error.__context__ = None
+    _clear_builtin_fields(error, text)
+    if isinstance(error, OSError):
+        # OSError.__str__ may use this slot instead of args. Keep errno, but not an
+        # untrusted strerror echo (including a socket exception's reason).
+        error.strerror = "details withheld" if error.errno is not None else None
+    package = type(error).__module__.partition(".")[0]
     replace = isinstance(error, UnicodeError) or type(error).__str__ not in _ARGS_ONLY_STR
-    if not replace and _clear_fields(error):
-        replace = type(error).__module__.partition(".")[0] not in ("builtins", "just_akash")
+    # A library class with its own str() keeps its __dict__: it may be classified again.
+    if (not replace or package == "builtins") and _clear_fields(error):
+        replace = replace or package not in ("builtins", "just_akash")
     if replace:
         for base in (
             UnicodeError,
@@ -351,12 +380,6 @@ def sanitize_exception(error: Exception) -> Exception:
             if isinstance(error, base):
                 return base(text)
         return WithheldError(text)
-    if isinstance(error, OSError):
-        # OSError.__str__ may use these slots instead of args. Keep errno, but not
-        # untrusted strerror/filename echoes (including a socket exception's reason).
-        error.strerror = "details withheld" if error.errno is not None else None
-        error.filename = None
-        error.filename2 = None
     return error
 
 
