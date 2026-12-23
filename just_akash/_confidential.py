@@ -208,6 +208,7 @@ _FIXED_LOCAL_MESSAGES = frozenset(
         "create returned a DSEQ outside uint64; submitting receipt retained",
         "AKASH_API_KEY or AKASH_API_KEYS must be set",
         "No deployment selected",
+        "the Console listed a deployment without a valid DSEQ; pass --dseq",
     }
 )
 _FIXED_LOCAL_PATTERNS = (
