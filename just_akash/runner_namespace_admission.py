@@ -438,9 +438,14 @@ def _strip_quotes_and_comments(text: str) -> tuple[str, bool]:
                 i += 2
                 continue
             elif ch == "'":
+                # One placeholder word per quoted string: a quoted option VALUE
+                # must still fill the value's place, or the option would eat the
+                # subcommand. What is inside the quotes stays hidden.
                 in_single = True
+                out.append("_")
             elif ch == '"':
                 in_double = True
+                out.append("_")
             elif ch == "#" and (i == 0 or text[i - 1] in _COMMENT_PRECEDERS):
                 in_comment = True
             else:
