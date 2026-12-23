@@ -575,6 +575,20 @@ def _job_label(job_id: object) -> str:
     return text[:80]
 
 
+#: GitHub-hosted label families: a job only on these never runs on the pool.
+_HOSTED_LABEL = re.compile(r"(ubuntu|windows|macos)-[A-Za-z0-9._-]+")
+
+
+def _runs_on_hosted(runs_on: object) -> bool:
+    """True only for a literal label, or list of labels, that are all
+    GitHub-hosted. An expression, self-hosted, a missing runs-on or any
+    other shape is scanned (it may be the pool)."""
+    labels = [runs_on] if isinstance(runs_on, str) else runs_on
+    if not isinstance(labels, list) or not labels:
+        return False
+    return all(isinstance(label, str) and _HOSTED_LABEL.fullmatch(label) for label in labels)
+
+
 def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> WorkflowScan:
     """(c) ONE text rule over one caller workflow file's text: every run step
     of every job is judged by `tool_uses`; a tool word whose needs are not
@@ -616,7 +630,7 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
         if not isinstance(job, dict):
             unread = unread or f"job '{_escape_log_text(label)}' is not a mapping"
             continue
-        if "uses" in job and "steps" not in job:
+        if ("uses" in job and "steps" not in job) or _runs_on_hosted(job.get("runs-on")):
             continue
         steps = job.get("steps")
         if not isinstance(steps, list):
