@@ -15,10 +15,15 @@ unsupported need, and no silent fallback to hosted runners.
 
 This module is the pure function half of that ruling. It judges only what it
 is shown — the job's step texts — so it can run before any lease, provider
-selection or wallet is touched. Nothing calls this module yet; the
-runner-pool workflow wiring (a person's edit, two readers) is a later,
-separate change, and this file changes no provider, wallet or SDL
-behaviour.
+selection or wallet is touched. Nothing calls this module yet: GA ruling
+D-20261223-112 has the caller pass only the PATH of its own workflow file,
+and a workflow step (a later, separate PR) fetches that file at github.sha
+with the job token and hands its TEXT to this module, which parses it with
+`yaml.safe_load` as data only — nothing in the file is executed — and scans
+only the run steps of the jobs that run on the pool (see
+`admit_workflow`). The CLI takes the path and the text from environment
+variables or a file argument, never from a shell-interpolated string. This
+file changes no provider, wallet or SDL behaviour.
 
 WHAT IS MATCHED (the named needs, nothing else)
 
@@ -60,12 +65,66 @@ import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+import yaml
+
 #: Exit code of the CLI when the job is refused at admission.
 REFUSAL_EXIT = 3
 #: Exit code of the CLI when the steps manifest is unusable (fail closed).
 BAD_INPUT_EXIT = 2
 #: The failure_reason the workflow writes when this module refuses a job.
 FAILURE_REASON = "JOB_REQUIRES_NAMESPACES"
+
+# GA D-20261223-112: the caller passes only the PATH of its own workflow
+# file; a workflow step (a later, separate PR) fetches that file at
+# github.sha with the job token and hands its TEXT to this module.
+#: The only workflow paths the CLI accepts.
+WORKFLOW_PATH_PREFIX = ".github/workflows/"
+#: Environment variable carrying the workflow path.
+WORKFLOW_PATH_ENV = "ADMISSION_WORKFLOW_PATH"
+#: Environment variable carrying the workflow's text.
+WORKFLOW_TEXT_ENV = "ADMISSION_WORKFLOW_TEXT"
+#: This repo's reusable pool workflow, by path (any ref).
+POOL_WORKFLOW_BASENAMES = (
+    ".github/workflows/runner-pool.yml",
+    ".github/workflows/runner-pool.yaml",
+)
+#: The pool job output a consumer's runs-on must reference
+#: (runner-pool.yml `on.workflow_call.outputs.runner-targets`).
+POOL_OUTPUT = "runner-targets"
+
+
+def validate_workflow_path(path: str | None) -> str | None:
+    """GA D-20261223-112: accept only `.github/workflows/<name>.yml|.yaml`.
+
+    One segment under `.github/workflows/`; no '..', no leading '/', no
+    backslash, no NUL or newline. Returns None when the path is
+    acceptable, otherwise a reason that names the shape — never the path
+    itself (#568).
+    """
+    if path is None or not path:
+        return "no path given"
+    if "\0" in path:
+        return "the path contains a NUL byte"
+    if "\n" in path or "\r" in path:
+        return "the path contains a newline"
+    if "\\" in path:
+        return "the path contains a backslash"
+    if path.startswith("/"):
+        return "the path is absolute"
+    if ".." in path:
+        return "the path contains '..'"
+    if not path.startswith(WORKFLOW_PATH_PREFIX):
+        return "the path is not under .github/workflows/"
+    name = path[len(WORKFLOW_PATH_PREFIX) :]
+    if not name or "/" in name:
+        return "the path is not a single file under .github/workflows/"
+    for ext in (".yml", ".yaml"):
+        if name.endswith(ext):
+            if len(name) == len(ext):
+                return "the workflow file name is empty"
+            return None
+    return "the path does not end in .yml or .yaml"
+
 
 # (need name, pattern). `[ \t]+` — not `\s+` — because a newline after
 # `docker` starts a NEW command, it does not continue `docker build`.
@@ -108,6 +167,96 @@ class AdmissionDecision:
             "to hosted runners; run this job off the pool or remove the matching "
             "step."
         )
+
+
+@dataclass(frozen=True)
+class JobNeed:
+    """A consumer job and the named needs found in its visible run steps."""
+
+    job: str
+    needs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkflowScan:
+    """The outcome of scanning one caller workflow file's text.
+
+    When `checked` is false, `not_checked_reason` says why — and the
+    file's steps have NOT been checked (never admitted, passed or safe).
+    When it is true, `job_needs` names each consumer job and the needs its
+    visible run steps require (empty when none was found), and
+    `not_visible` notes the action and non-run steps that were not scanned.
+    """
+
+    checked: bool
+    not_checked_reason: str = ""
+    consumers: tuple[str, ...] = ()
+    job_needs: tuple[JobNeed, ...] = ()
+    not_visible: tuple[str, ...] = ()
+
+    @property
+    def refused(self) -> bool:
+        return self.checked and bool(self.job_needs)
+
+
+def _not_checked(reason: str) -> WorkflowScan:
+    return WorkflowScan(checked=False, not_checked_reason=reason)
+
+
+def _not_visible_step(job_id: str, index: int, step: object) -> str:
+    """Why a consumer step was not scanned — an action, or no run text."""
+    if isinstance(step, dict) and isinstance(step.get("uses"), str):
+        return f"job '{job_id}' step {index} uses {step['uses']}"
+    return f"job '{job_id}' step {index}"
+
+
+def _pool_call_reference(uses: object) -> str | None:
+    """If a job's `uses` calls this repo's runner-pool workflow, the reference.
+
+    Accepted forms (any ref, including none): `./<path>`,
+    `<owner>/<repo>/<path>` and bare `<path>`, where `<path>` is
+    `.github/workflows/runner-pool.yml|.yaml`. Anything else — another
+    workflow, a nested reusable call, any other segment count — is not
+    recognisable as this pool and is not one.
+    """
+    if not isinstance(uses, str):
+        return None
+    ref = uses.strip()
+    at = ref.rfind("@")
+    if at > 0:
+        ref = ref[:at].rstrip()
+    for base in POOL_WORKFLOW_BASENAMES:
+        if ref == base or ref == "./" + base:
+            return ref
+        if ref.endswith("/" + base):
+            prefix = ref[: -len(base) - 1]
+            parts = prefix.split("/")
+            if len(parts) == 2 and all(parts) and not prefix.startswith("."):
+                return ref
+    return None
+
+
+def _runs_on_class(runs_on: object, pool_ref: str) -> str:
+    """'consumer', 'plain' or 'untieable' for one job's `runs-on`.
+
+    A consumer's `runs-on` contains the literal
+    `needs.<pooljob>.outputs.runner-targets` reference, directly or wrapped
+    in an expression such as `fromJSON(...)`. A plain literal `runs-on`
+    names no pool output, so the job is not a consumer and its steps are
+    ignored. Anything computed in a way that cannot be tied to the pool job
+    — another expression, a matrix, a non-string value — is 'untieable':
+    the scan refuses to claim the file is covered.
+    """
+    if runs_on is None:
+        return "plain"
+    values = runs_on if isinstance(runs_on, list) else [runs_on]
+    if any(isinstance(value, str) and pool_ref in value for value in values):
+        return "consumer"
+    if any(not isinstance(value, str) for value in values):
+        return "untieable"
+    if any("${{" in value for value in values):
+        return "untieable"
+    return "plain"
 
 
 def detect_namespace_needs(text: str) -> tuple[str, ...]:
@@ -162,6 +311,102 @@ def admit_job(steps: Iterable[str | dict[str, object]] | None) -> AdmissionDecis
     return AdmissionDecision(admitted=True)
 
 
+def admit_workflow(text: str | None) -> WorkflowScan:
+    """Scan one caller workflow file's text for pool consumers needing namespaces.
+
+    GA D-20261223-112: the caller passes only the PATH of its own workflow
+    file; a workflow step (a later, separate PR) fetches that file at
+    github.sha with the job token and hands its TEXT here. The text is
+    data: it is parsed with `yaml.safe_load` and nothing in it is executed.
+    The scan finds the one job that calls this repo's runner-pool
+    workflow (any ref) and looks only at the jobs whose `runs-on`
+    references that pool job's `runner-targets` output. It never claims
+    more than "this file has a job that calls the pool": the called
+    workflow cannot know the caller's job names.
+    """
+    if text is None or not text.strip():
+        return _not_checked("no workflow file text was given")
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return _not_checked("the workflow file is not valid YAML")
+    if not isinstance(doc, dict):
+        return _not_checked("the workflow file is not a YAML mapping")
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        return _not_checked("no `jobs` mapping in the workflow file")
+    if not jobs:
+        return _not_checked("the `jobs` mapping is empty")
+    for job_id, job in jobs.items():
+        if not isinstance(job_id, str) or not isinstance(job, dict):
+            return _not_checked(f"job {job_id!r} is not a mapping")
+    pool_jobs = [job_id for job_id, job in jobs.items() if _pool_call_reference(job.get("uses"))]
+    if not pool_jobs:
+        return _not_checked("no job in this file calls runner-pool.yml")
+    if len(pool_jobs) > 1:
+        return _not_checked("two or more jobs in this file call runner-pool.yml")
+    pool_ref = f"needs.{pool_jobs[0]}.outputs.{POOL_OUTPUT}"
+    consumers: list[str] = []
+    untied: list[str] = []
+    for job_id, job in jobs.items():
+        if job_id == pool_jobs[0]:
+            continue
+        which = _runs_on_class(job.get("runs-on"), pool_ref)
+        if which == "consumer":
+            consumers.append(job_id)
+        elif which == "untieable":
+            untied.append(
+                f"job '{job_id}' runs-on is computed and cannot be tied to the pool job"
+            )
+    if untied:
+        return _not_checked("; ".join(untied))
+    if not consumers:
+        return _not_checked("no consumer job found (no job's runs-on references the pool output)")
+    return _scan_consumer_jobs(jobs, consumers)
+
+
+def _scan_consumer_jobs(jobs: dict[str, dict[str, object]], consumers: list[str]) -> WorkflowScan:
+    """Scan only the consumer jobs' steps; note what a file read cannot see."""
+    job_needs: list[JobNeed] = []
+    not_visible: list[str] = []
+    for job_id in consumers:
+        steps = jobs[job_id].get("steps")
+        if not isinstance(steps, list) or not steps:
+            return _not_checked(f"consumer job '{job_id}' has no visible run steps to scan")
+        visible: list[str] = []
+        for index, step in enumerate(steps, start=1):
+            texts = step_command_texts(step)
+            if texts:
+                visible.extend(texts)
+            else:
+                not_visible.append(_not_visible_step(job_id, index, step))
+        if not visible:
+            return _not_checked(f"consumer job '{job_id}' has no visible run steps to scan")
+        needs = detect_namespace_needs("\n".join(visible))
+        if needs:
+            job_needs.append(JobNeed(job=job_id, needs=needs))
+    return WorkflowScan(
+        checked=True,
+        consumers=tuple(consumers),
+        job_needs=tuple(job_needs),
+        not_visible=tuple(not_visible),
+    )
+
+
+def workflow_refusal_message(job_needs: Iterable[JobNeed]) -> str:
+    """The refusal for a workflow scan: names every need and the job that needs it."""
+    named = "; ".join(
+        f"job '{job_need.job}' needs " + ", ".join(f"`{name}`" for name in job_need.needs)
+        for job_need in job_needs
+    )
+    return (
+        f"REFUSED at admission: {named}, which the Akash runner pool cannot create — pool "
+        "runners have no CAP_SYS_ADMIN and cannot unshare user or mount namespaces, and no "
+        "SDL stanza can grant it. No lease will be created and there is no fallback to "
+        "hosted runners; run those jobs off the pool or remove the matching steps."
+    )
+
+
 def _load_steps(raw: str) -> list[str | dict[str, object]]:
     """Parse the manifest: a JSON array of strings and/or step mappings."""
     text = (raw or "").strip()
@@ -179,9 +424,70 @@ def _load_steps(raw: str) -> list[str | dict[str, object]]:
     return doc
 
 
+def _main_workflow(path: str | None, text_file: str | None, text_env: str | None) -> int:
+    """GA D-20261223-112 CLI: the caller's workflow path + text (env or file).
+
+    The text comes from an environment variable or a file argument — never
+    from a shell-interpolated string. Anything not checkable exits 0 with a
+    loud NOT CHECKED line and a reason; it never says admitted, passed or
+    safe.
+    """
+    if path is None or not path:
+        print("NOT CHECKED: no workflow path was given")
+        return 0
+    bad = validate_workflow_path(path)
+    if bad:
+        print(f"NOT CHECKED: the workflow path is not usable: {bad}")
+        return 0
+    if text_env is not None:
+        text = text_env
+    elif text_file is not None:
+        try:
+            with open(text_file, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            print("NOT CHECKED: the workflow file text could not be read")
+            return 0
+    else:
+        print("NOT CHECKED: no workflow file text was given")
+        return 0
+    scan = admit_workflow(text)
+    if not scan.checked:
+        print(f"NOT CHECKED: {scan.not_checked_reason}")
+        return 0
+    if scan.job_needs:
+        message = workflow_refusal_message(scan.job_needs)
+        print(f"::error title=Pool admission refused::{message}", file=sys.stderr)
+        out = os.environ.get("GITHUB_OUTPUT")
+        if out:
+            with open(out, "a", encoding="utf-8") as fh:
+                fh.write(f"failure_reason={FAILURE_REASON}\n")
+        return REFUSAL_EXIT
+    names = ", ".join(f"'{job_id}'" for job_id in scan.consumers)
+    print(
+        f"no namespace need found in the visible steps of the pool consumer job(s) {names} "
+        "(a file read cannot see inside scripts, composite actions, or images)"
+    )
+    for item in scan.not_visible:
+        print(f"not visible to this scan: {item} (action and non-run steps are never scanned)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Refuse a pool job whose steps need namespaces, before any lease exists."
+    )
+    ap.add_argument(
+        "--workflow-path",
+        default=None,
+        help="path of the caller's own workflow file (.github/workflows/<name>.yml|.yaml); "
+        f"or environment {WORKFLOW_PATH_ENV}. GA D-20261223-112.",
+    )
+    ap.add_argument(
+        "--workflow-text-file",
+        default=None,
+        help="file containing the workflow's text; the text may instead come from "
+        f"environment {WORKFLOW_TEXT_ENV} — never from a shell-interpolated string",
     )
     source = ap.add_mutually_exclusive_group()
     source.add_argument(
@@ -189,6 +495,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     source.add_argument("--steps-file", default=None, help="read the JSON array from this file")
     args = ap.parse_args(argv)
+
+    # GA D-20261223-112: workflow inputs (env var or file argument) select
+    # the workflow-file mode; the legacy --steps mode is unchanged.
+    path_arg = args.workflow_path
+    text_file = args.workflow_text_file
+    path_env = os.environ.get(WORKFLOW_PATH_ENV)
+    text_env = os.environ.get(WORKFLOW_TEXT_ENV)
+    if any(value is not None for value in (path_arg, text_file, path_env, text_env)):
+        path = path_arg if path_arg is not None else path_env
+        return _main_workflow(path, text_file, text_env)
 
     try:
         if args.steps_file is not None:
