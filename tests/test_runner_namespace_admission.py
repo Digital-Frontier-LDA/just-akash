@@ -403,11 +403,11 @@ class TestFreeMemoryBytes:
 
     def _fake_paths(self, monkeypatch, tmp_path, **contents):
         for const in (
-            rna.MEMINFO_PATH,
-            rna.CGROUP_V2_MEMORY_MAX,
-            rna.CGROUP_V2_MEMORY_CURRENT,
-            rna.CGROUP_V1_MEMORY_LIMIT,
-            rna.CGROUP_V1_MEMORY_USAGE,
+            "MEMINFO_PATH",
+            "CGROUP_V2_MEMORY_MAX",
+            "CGROUP_V2_MEMORY_CURRENT",
+            "CGROUP_V1_MEMORY_LIMIT",
+            "CGROUP_V1_MEMORY_USAGE",
         ):
             path = tmp_path / const
             if const in contents:
@@ -1011,8 +1011,9 @@ class TestNotChecked:
         # are never dropped.
         scan = rna.scan_workflow(
             "jobs:\n"
-            f"  0x{'f' * 4000}:\n"
-            "    steps:\n"
+            # An explicit key: PyYAML refuses implicit keys over 1024 chars.
+            f"  ? 0x{'f' * 4000}\n"
+            "  : steps:\n"
             "      - run: pytest -q\n"
             "  work:\n"
             "    steps:\n"
@@ -1067,7 +1068,7 @@ class TestNotChecked:
 
     def test_max_bracket_depth_never_goes_below_zero(self):
         assert rna._max_bracket_depth("]]}" * 3 + "]]}") == 0
-        assert rna._max_bracket_depth("]][][][") == 2
+        assert rna._max_bracket_depth("]][[") == 2
 
     def test_python_tags_are_not_checked_and_execute_nothing(self, tmp_path):
         # Pins yaml.safe_load: under an unsafe loader this tag would create
