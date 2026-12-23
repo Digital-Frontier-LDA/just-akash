@@ -866,7 +866,7 @@ def test_quote_state_never_crosses_steps_a_later_build_is_seen():
         _wf(
             POOL_JOB
             + _consumer(
-                '      - run: V=$(jq .version package.json | tr -d \")\n'
+                '      - run: V=$(jq .version package.json | tr -d ")\n'
                 "      - run: docker build -t app .\n"
             )
         )
@@ -884,7 +884,7 @@ def test_an_unbalanced_quote_does_not_expose_the_next_steps_strings():
         _wf(
             POOL_JOB
             + _consumer(
-                '      - run: V=$(jq .version package.json | tr -d \")\n'
+                '      - run: V=$(jq .version package.json | tr -d ")\n'
                 '      - run: echo "docker run is unsupported"\n'
             )
         )
@@ -1030,8 +1030,7 @@ def test_cli_workflow_mode_prints_a_lone_surrogate_in_uses_without_a_traceback(
     fixture = tmp_path / "ci.yml"
     fixture.write_text(
         _wf(
-            POOL_JOB
-            + "  work:\n    needs: pool\n"
+            POOL_JOB + "  work:\n    needs: pool\n"
             '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
             "    steps:\n"
             '      - uses: "x\\ud800"\n'

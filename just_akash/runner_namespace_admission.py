@@ -246,7 +246,9 @@ NEED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "compose",
         re.compile(
-            r"\b(?:docker|podman)[ \t]+compose[ \t]+" + _OPTS + r"(?:up|run|start|build)"
+            r"\b(?:docker|podman)[ \t]+compose[ \t]+"
+            + _OPTS
+            + r"(?:up|run|start|build)"
             + _SUBCMD_END,
             re.M,
         ),
@@ -688,9 +690,7 @@ def _scan_consumer_jobs(
                         found.append(need)
             if found:
                 found.sort(key=_NEED_ORDER.index)
-                step_needs.append(
-                    JobNeed(job=job_id, needs=tuple(found), step=f"step {index}")
-                )
+                step_needs.append(JobNeed(job=job_id, needs=tuple(found), step=f"step {index}"))
         if not visible:
             not_read.append(
                 f"consumer job '{_escape_log_text(job_id)}' has only action or non-run steps; "
