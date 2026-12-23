@@ -1071,3 +1071,27 @@ def test_a_quoted_option_value_does_not_turn_a_later_option_into_the_value():
 
 def test_a_mention_inside_quotes_stays_hidden():
     assert rna.admit_job(['echo "docker run is unsupported"']).admitted
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'docker compose "--file=$F" up -d',
+        'docker compose "--profile=ci" up',
+        'docker "--context=$CTX" build .',
+        "pip install testcontainers'>=4'",
+        'pip install testcontainers"[postgres]"',
+    ],
+)
+def test_the_quote_placeholder_hides_no_need(cmd):
+    # Read at 7b446c01, B1: a word-character placeholder glued onto a package
+    # name broke its word end, and a quoted literal option stopped the option run.
+    assert not rna.admit_job([cmd]).admitted, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    ['docker "$CMD"', 'docker compose "$X"', 'docker compose -f "$F" config', 'docker pull "build"'],
+)
+def test_the_quote_placeholder_refuses_nothing_new(cmd):
+    assert rna.admit_job([cmd]).admitted, cmd
