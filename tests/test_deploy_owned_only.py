@@ -228,32 +228,43 @@ def test_n6_both_emptiest_capacity_probes_go_through_the_eligible_filter():
 def test_n6_a_late_stranger_bid_in_the_fallback_window_is_never_probed(
     MockAPI, mock_time, tmp_path, monkeypatch
 ):
-    # CodeRabbit thread: the source-text pin above cannot prove the runtime path. A
-    # stranger bid that first appears in the fallback window must never reach a
-    # capacity probe, while the owned late bidder still deploys.
+    # CodeRabbit thread: the source-text pin above cannot prove the runtime path.
+    # The late snapshot is only reached when the FIRST evaluation returns COLLECTING:
+    # the one owned bidder present in the collection window bids with a closed state,
+    # so it is rejected and the auction keeps polling. Only in the fallback window do
+    # the stranger and the second owned bidder H6I first appear — the late probe must
+    # fetch capacity for H6I and never for the stranger.
     seen: list[list[str]] = []
     monkeypatch.setattr(
         deploy_mod,
         "capacity_by_provider",
         lambda providers, *a, **k: seen.append(list(providers)) or {},
     )
-    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I, bids=())
+    client, sdl = _run(
+        MockAPI, mock_time, tmp_path, monkeypatch, providers=f"{H4I},{H6I}", bids=()
+    )
     polls = {"n": 0}
 
     def _bids(_dseq):
         polls["n"] += 1
-        # The first poll (collection window) sees nothing; the stranger and the owned
-        # bidder both appear only in the fallback window.
-        return [] if polls["n"] == 1 else [_make_bid(STRANGER, 1), _make_bid(H4I, 2)]
+        if polls["n"] <= 5:
+            # The collection window runs exactly 5 polls under _time_mock (each poll
+            # consumes two ticks of the +1 clock). Our owned H4I is the only bidder
+            # but its bid is closed, so the first evaluation returns COLLECTING.
+            return [{**_make_bid(H4I, 51), "state": "closed"}]
+        # Fallback window: H4I's bid turns open, and the stranger plus the second
+        # owned bidder H6I appear for the first time.
+        return [_make_bid(H4I, 51), _make_bid(STRANGER, 1), _make_bid(H6I, 60)]
 
     client.get_bids.side_effect = _bids
     result = deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=15, select="emptiest")
-    assert result["provider"] == H4I
-    # The probe calls are whatever the auction makes; what must hold is that the late
-    # stranger never reaches one, while the owned late bidder does.
-    assert seen, "capacity_by_provider was never called: the late path was not exercised"
+    assert result["provider"] in (H4I, H6I), result
+    # Two probes: the initial snapshot (the owned H4I present at the first evaluation)
+    # and the late-arrival probe for the bidder that first appeared in the fallback.
+    assert seen[0] == [H4I], seen
+    assert len(seen) >= 2, "the late block did not run: no second capacity probe"
+    assert H6I in seen[1], seen
     assert all(STRANGER not in s for s in seen), seen
-    assert any(H4I in s for s in seen), seen
 
 
 # --- GA ruling D-20261222-244: the D-233 stop rule, the opt-out refuses always ----------------
