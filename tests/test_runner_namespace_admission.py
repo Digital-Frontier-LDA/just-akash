@@ -16,8 +16,8 @@ module holds three checks:
   tool word counts only as the first word of a simple command, after
   leading VAR=value words and sudo/env/exec/command/time/nohup. A tool word
   anywhere else (a path, a file name, an argument, a quoted string) never
-  counts. A step that calls a script hides its needs from any reader:
-  declare them; the probe is the backstop.
+  counts. The rule is a hint and can miss a need (a tool inside a script,
+  sh -c, eval, quoting); the in-lease probe is the proof.
 """
 
 from __future__ import annotations
@@ -323,7 +323,8 @@ class TestProbe:
 
     def test_a_disk_reading_that_cannot_be_made_is_missing(self, probe_env, capsys):
         probe_env.state["disk"] = 0
-        code = rna.main(["probe", "--require", "disk:1M"])
+        # With a lease size given, so the failed reading alone makes it missing.
+        code = rna.main(["probe", "--require", "disk:1M", "--lease-storage", "500G"])
         assert code == rna.REFUSAL_EXIT
         assert "missing: disk:1M" in capsys.readouterr().err
 
@@ -414,13 +415,15 @@ class TestFreeMemoryBytes:
                 path.write_text(contents[const])
             monkeypatch.setattr(rna, const, str(path))
 
-    def test_reads_meminfo_when_no_cgroup_limit_is_visible(self, monkeypatch, tmp_path):
+    def test_no_visible_cgroup_limit_reads_as_zero(self, monkeypatch, tmp_path):
+        # Without a limit file the lease's memory is unknown: 0 (missing),
+        # never the host's MemAvailable (200 GiB here).
         self._fake_paths(
             monkeypatch,
             tmp_path,
-            MEMINFO_PATH="MemTotal: 1000000 kB\nMemAvailable: 12345 kB\n",
+            MEMINFO_PATH="MemTotal: 268435456 kB\nMemAvailable: 209715200 kB\n",
         )
-        assert rna._free_memory_bytes() == 12345 * 1024
+        assert rna._free_memory_bytes() == 0
 
     def test_a_cgroup_v2_limit_bounds_the_host_free_memory(self, monkeypatch, tmp_path):
         # The host shows 97 GiB free; the lease cgroup allows 16 GiB and
@@ -461,7 +464,7 @@ class TestFreeMemoryBytes:
             tmp_path,
             MEMINFO_PATH="MemAvailable: 12345 kB\n",
             CGROUP_V2_MEMORY_MAX="garbage\n",
-            CGROUP_V2_MEMORY_CURRENT="1 kB\n",
+            CGROUP_V2_MEMORY_CURRENT="1024\n",
         )
         assert rna._free_memory_bytes() == 0
 
@@ -470,18 +473,31 @@ class TestFreeMemoryBytes:
             monkeypatch,
             tmp_path,
             MEMINFO_PATH="MemAvailable: 12345 kB\n",
-            CGROUP_V2_MEMORY_MAX="1 kB\n",
-            CGROUP_V2_MEMORY_CURRENT="2 kB\n",
+            CGROUP_V2_MEMORY_MAX="1024\n",
+            CGROUP_V2_MEMORY_CURRENT="2048\n",
         )
         assert rna._free_memory_bytes() == 0
 
     def test_a_malformed_meminfo_line_reads_as_zero(self, monkeypatch, tmp_path):
         # 'MemAvailable:' with no number is a malformed line: 0, never a crash.
-        self._fake_paths(monkeypatch, tmp_path, MEMINFO_PATH="MemTotal: 1 kB\nMemAvailable:\n")
+        # The cgroup headroom is visible, so the 0 comes from meminfo.
+        self._fake_paths(
+            monkeypatch,
+            tmp_path,
+            MEMINFO_PATH="MemTotal: 1 kB\nMemAvailable:\n",
+            CGROUP_V2_MEMORY_MAX="17179869184\n",
+            CGROUP_V2_MEMORY_CURRENT="0\n",
+        )
         assert rna._free_memory_bytes() == 0
 
     def test_a_meminfo_without_mem_available_reads_as_zero(self, monkeypatch, tmp_path):
-        self._fake_paths(monkeypatch, tmp_path, MEMINFO_PATH="MemTotal: 1 kB\n")
+        self._fake_paths(
+            monkeypatch,
+            tmp_path,
+            MEMINFO_PATH="MemTotal: 1 kB\n",
+            CGROUP_V2_MEMORY_MAX="17179869184\n",
+            CGROUP_V2_MEMORY_CURRENT="0\n",
+        )
         assert rna._free_memory_bytes() == 0
 
 
@@ -955,8 +971,132 @@ def test_kept_from_the_old_suite_a_first_word_tool_is_still_refused(cmd, tool):
 
 # --------------------------------------------------------------------------
 # Kept from today: the path check, the parse caps, the escaping, and the
-# CLI with the same exit codes (3 refused, 2 bad input, 0 otherwise).
+# CLI exit codes (3 refused, 2 bad input, 4 not checked, 0 otherwise).
 # --------------------------------------------------------------------------
+
+
+# A caller of the reusable runner pool: the job that calls it has `uses` and
+# no steps; the work job needs it.
+_POOL_JOB = "  pool:\n    uses: org/repo/.github/workflows/runner-pool.yml@v1\n"
+
+
+def _build_job(cmd: str) -> str:
+    return (
+        "  build:\n"
+        "    needs: pool\n"
+        "    runs-on: ${{ fromJSON(needs.pool.outputs.runner-targets) }}\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        f"      - run: {cmd}\n"
+    )
+
+
+def _scan_cli(monkeypatch, text: str) -> int:
+    """The scan CLI's exit code for one workflow text, nothing declared."""
+    monkeypatch.delenv(rna.DECLARES_NEEDS_ENV, raising=False)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setenv(rna.WORKFLOW_TEXT_ENV, text)
+    return rna.main(["--workflow-path", ".github/workflows/ci.yml"])
+
+
+class TestPoolCallers:
+    @pytest.mark.parametrize("pool_first", [True, False])
+    def test_a_clean_pool_caller_is_checked(self, monkeypatch, capsys, pool_first):
+        jobs = [_POOL_JOB, _build_job("pytest -q")]
+        text = "jobs:\n" + "".join(jobs if pool_first else reversed(jobs))
+        assert rna.scan_workflow(text).checked
+        assert _scan_cli(monkeypatch, text) == 0
+        assert "NOT CHECKED" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("pool_first", [True, False])
+    def test_a_pool_caller_that_builds_an_image_is_refused(self, monkeypatch, capsys, pool_first):
+        jobs = [_POOL_JOB, _build_job("docker build .")]
+        text = "jobs:\n" + "".join(jobs if pool_first else reversed(jobs))
+        assert _scan_cli(monkeypatch, text) == 3
+        assert "'build' step 2" in capsys.readouterr().err
+
+
+# Jobs the scan cannot read, and the reason it must give.
+_UNREADABLE_JOBS = [
+    ("  junk: 42\n", "job 'junk' is not a mapping"),
+    ("  junk:\n    steps: pytest -q\n", "job 'junk' has no steps list"),
+    ("  junk:\n    runs-on: x\n", "job 'junk' has no steps list"),
+    ("  junk:\n    uses: org/repo/x.yml@v1\n    steps: 42\n", "job 'junk' has no steps list"),
+]
+
+
+class TestUnreadableJobs:
+    @pytest.mark.parametrize("junk", [junk for junk, _ in _UNREADABLE_JOBS])
+    @pytest.mark.parametrize("junk_first", [True, False])
+    def test_a_finding_beside_an_unreadable_job_is_refused(
+        self, monkeypatch, capsys, junk, junk_first
+    ):
+        jobs = [junk, _build_job("docker build .")]
+        text = "jobs:\n" + "".join(jobs if junk_first else reversed(jobs))
+        assert _scan_cli(monkeypatch, text) == 3
+        assert "'build' step 2" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(("junk", "reason"), _UNREADABLE_JOBS)
+    @pytest.mark.parametrize("clean", ["", _build_job("pytest -q")])
+    def test_an_unreadable_job_without_a_finding_exits_four(
+        self, monkeypatch, capsys, junk, reason, clean
+    ):
+        assert _scan_cli(monkeypatch, "jobs:\n" + junk + clean) == 4
+        assert f"NOT CHECKED: {reason}" in capsys.readouterr().out
+
+
+class TestScanBounds:
+    """Alias fan-out makes a small file mean a huge scan: every step visited
+    and every character of run text counts, and past a cap the scan stops."""
+
+    @staticmethod
+    def _spy(monkeypatch) -> list[int]:
+        scanned: list[int] = []
+
+        def spy_tool_uses(text):
+            scanned.append(len(text))
+            return ()
+
+        monkeypatch.setattr(rna, "tool_uses", spy_tool_uses)
+        return scanned
+
+    @staticmethod
+    def _fan_out(step: str) -> str:
+        """100 aliased steps in each of 1000 jobs: 100,000 step visits."""
+        jobs = "".join(f"  j{n:04d}:\n    steps: *st\n" for n in range(1000))
+        return "run_steps: &st\n" + f"  - {step}\n" * 100 + "jobs:\n" + jobs
+
+    def test_run_steps_stop_at_the_step_cap(self, monkeypatch):
+        scanned = self._spy(monkeypatch)
+        scan = rna.scan_workflow(self._fan_out("run: pytest -q"))
+        assert not scan.checked
+        assert "too large to scan" in scan.not_checked_reason
+        assert len(scanned) <= 10_000
+
+    def test_steps_without_a_run_count_too(self):
+        scan = rna.scan_workflow(self._fan_out("uses: actions/checkout@v4"))
+        assert not scan.checked
+        assert "too large to scan" in scan.not_checked_reason
+
+    def test_the_items_of_a_run_list_count_too(self):
+        # 20 steps, each with the same 1000 items that are not even text.
+        text = "r: &r [" + "0, " * 999 + "0]\njobs:\n  work:\n    steps:\n"
+        scan = rna.scan_workflow(text + "      - run: *r\n" * 20)
+        assert not scan.checked
+        assert "too large to scan" in scan.not_checked_reason
+
+    def test_a_big_text_stops_at_the_character_cap(self, monkeypatch):
+        scanned = self._spy(monkeypatch)
+        text = f"t: &t {'x' * 300_000}\njobs:\n  work:\n    steps:\n" + "      - run: *t\n" * 10
+        scan = rna.scan_workflow(text)
+        assert not scan.checked
+        assert "too large to scan" in scan.not_checked_reason
+        assert sum(scanned) <= 2_000_000
+
+    def test_a_finding_before_the_cap_is_still_refused(self):
+        fan_out = self._fan_out("run: pytest -q")
+        text = fan_out.replace("jobs:\n", "jobs:\n" + _build_job("docker build ."))
+        assert rna.scan_workflow(text).refused
 
 
 class TestNotChecked:
@@ -995,16 +1135,6 @@ class TestNotChecked:
         assert not scan.checked
         assert "merge key" in scan.not_checked_reason
 
-    def test_alias_fan_out_is_bounded_and_not_checked(self):
-        # One aliased steps list, referenced by a thousand jobs: the
-        # (job, step, run-line) visits fan out past the cap and the scan
-        # stops as NOT CHECKED instead of spinning.
-        steps = "run_steps: &st\n" + "  - run: pytest -q\n" * 101
-        jobs = "jobs:\n" + "".join(f"  j{n:04d}:\n    steps: *st\n" for n in range(1000))
-        scan = rna.scan_workflow(steps + jobs)
-        assert not scan.checked
-        assert "too large" in scan.not_checked_reason
-
     def test_a_non_string_job_id_is_kept_and_other_findings_survive(self):
         # 4000 hex digits parse as a giant int; the id prints as str() cut to
         # 80 chars (never repr, which would raise), and other jobs' findings
@@ -1035,17 +1165,6 @@ class TestNotChecked:
         )
         assert scan.checked
         assert [finding.job for finding in scan.findings] == ["work"]
-
-    def test_a_job_value_that_is_not_a_mapping_is_not_checked(self):
-        text = "jobs:\n  a: 42\n  work:\n    steps:\n      - run: docker build .\n"
-        scan = rna.scan_workflow(text)
-        assert not scan.checked
-        assert "not a mapping" in scan.not_checked_reason
-
-    def test_steps_that_are_not_a_list_is_not_checked(self):
-        scan = rna.scan_workflow("jobs:\n  work:\n    steps: docker build .\n")
-        assert not scan.checked
-        assert "steps" in scan.not_checked_reason
 
     def test_oversized_text_is_not_checked(self):
         scan = rna.scan_workflow("a: 1\n" + "# padding line\n" * 300_000)
@@ -1188,25 +1307,28 @@ class TestCli:
         code = rna.main(
             ["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]
         )
-        assert code == 0
+        assert code == 4
         assert "NOT CHECKED" in capsys.readouterr().out
         assert sizes == [rna.MAX_WORKFLOW_TEXT_CHARS + 1]
 
     def test_workflow_mode_text_from_env(self, monkeypatch):
-        monkeypatch.delenv(rna.WORKFLOW_PATH_ENV, raising=False)
         monkeypatch.delenv(rna.DECLARES_NEEDS_ENV, raising=False)
         monkeypatch.setenv(rna.WORKFLOW_TEXT_ENV, _wf("docker build ."))
         assert rna.main(["--workflow-path", ".github/workflows/ci.yaml"]) == rna.REFUSAL_EXIT
 
-    def test_workflow_mode_not_checked_lines(self, capsys, monkeypatch):
-        monkeypatch.delenv(rna.WORKFLOW_PATH_ENV, raising=False)
+    def test_workflow_mode_not_checked_lines_exit_four(self, tmp_path, capsys, monkeypatch):
         monkeypatch.delenv(rna.DECLARES_NEEDS_ENV, raising=False)
         monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV, raising=False)
-        assert rna.main([]) == 0
-        assert rna.main(["--workflow-path", ".github/workflows/../../etc/passwd"]) == 0
+        good = ["--workflow-path", ".github/workflows/ci.yml"]
+        assert rna.main([]) == 4
+        assert rna.main(["--workflow-path", ".github/workflows/../../etc/passwd"]) == 4
+        assert rna.main(good) == 4
+        assert rna.main([*good, "--workflow-text-file", str(tmp_path / "no-such-file")]) == 4
+        monkeypatch.setenv(rna.WORKFLOW_TEXT_ENV, "jobs: [unclosed")
+        assert rna.main(good) == 4
         out = capsys.readouterr().out
         lines = [line for line in out.splitlines() if line]
-        assert len(lines) == 2, out
+        assert len(lines) == 5, out
         for line in lines:
             assert line.startswith("NOT CHECKED"), line
             assert ".github/workflows/../../etc/passwd" not in line
