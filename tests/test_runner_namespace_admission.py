@@ -201,3 +201,332 @@ def test_cli_bad_manifest_fails_closed(tmp_path, capsys, monkeypatch):
     assert rna.main(["--steps", json.dumps({"run": "x"})]) == 2  # not a list
     assert rna.main(["--steps", json.dumps(["ok", 5])]) == 2  # bad entry
     assert "Bad job steps manifest" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# GA D-20261223-112: the caller passes only the PATH of its own workflow
+# file; a later workflow step fetches that file at github.sha with the job
+# token and hands its TEXT here. Path validation, pool/consumer discovery
+# and the CLI. The text is data — parsed with yaml.safe_load, never run.
+# --------------------------------------------------------------------------
+
+POOL_JOB = (
+    "  pool:\n"
+    "    uses: acme/widgets/.github/workflows/runner-pool.yml@main\n"
+    "    with:\n"
+    "      tag-prefix: acme\n"
+)
+
+CONSUMER_PLAIN = (
+    "  work:\n"
+    "    needs: pool\n"
+    '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+    "    steps:\n"
+    "      - run: pytest -q\n"
+    "      - run: docker pull alpine:3.0\n"
+)
+
+CONSUMER_BUILDS = (
+    "  work:\n"
+    "    needs: pool\n"
+    '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+    "    steps:\n"
+    "      - run: docker build -t app .\n"
+)
+
+
+def _wf(jobs: str) -> str:
+    """A workflow file's text, from an indented `jobs:` body."""
+    return f"jobs:\n{jobs}\n"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/workflows/ci.yml",
+        ".github/workflows/ci.yaml",
+        ".github/workflows/e2e-shell.yaml",
+    ],
+)
+def test_workflow_path_accepts_single_segment_workflow_files(path):
+    assert rna.validate_workflow_path(path) is None
+
+
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [
+        (None, "no path given"),
+        ("", "no path given"),
+        ("ci.yml", "not under .github/workflows/"),
+        (".github/ci.yml", "not under .github/workflows/"),
+        (".github/workflows/ci", "does not end in .yml or .yaml"),
+        (".github/workflows/ci.txt", "does not end in .yml or .yaml"),
+        (".github/workflows/.yml", "file name is empty"),
+        (".github/workflows/sub/ci.yml", "not a single file"),
+        (".github/workflows/../ci.yml", "contains '..'"),
+        (".github/workflows/ci..yml", "contains '..'"),
+        ("/github/workflows/ci.yml", "absolute"),
+        (".github\\workflows\\ci.yml", "backslash"),
+        (".github/workflows/ci\nyml", "newline"),
+        (".github/workflows/ci\r\nyml", "newline"),
+        (".github/workflows/ci\0yml", "NUL"),
+    ],
+)
+def test_workflow_path_rejects_everything_else(path, reason):
+    bad = rna.validate_workflow_path(path)
+    assert bad is not None
+    assert reason in bad
+    # #568 discipline: the reason names the shape, never the input value.
+    assert (path or "N/A") not in bad
+
+
+def test_workflow_scan_admits_a_plain_pool_caller():
+    scan = rna.admit_workflow(_wf(POOL_JOB + CONSUMER_PLAIN))
+    assert scan.checked
+    assert not scan.refused
+    assert scan.job_needs == ()
+    assert scan.consumers == ("work",)
+    assert scan.not_visible == ()
+
+
+def test_workflow_scan_pool_call_any_ref_relative_and_yaml_variant():
+    for uses in (
+        "acme/widgets/.github/workflows/runner-pool.yml@v2.1.0",
+        "acme/widgets/.github/workflows/runner-pool.yml",  # no ref: default branch
+        "./.github/workflows/runner-pool.yml@main",
+        "acme/widgets/.github/workflows/runner-pool.yaml@main",
+    ):
+        jobs = (
+            f"  pool:\n    uses: {uses}\n"
+            "  work:\n    needs: pool\n"
+            '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+            "    steps:\n      - run: pytest -q\n"
+        )
+        scan = rna.admit_workflow(_wf(jobs))
+        assert scan.checked, uses
+        assert scan.consumers == ("work",)
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        # The pool call lives in a reusable workflow from another
+        # repository: this file has no job that calls the pool, and the
+        # called workflow cannot know the caller's job names.
+        "  caller:\n    uses: acme/tools/.github/workflows/pool-caller.yml@main\n",
+        "  work:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest -q\n",
+    ],
+)
+def test_workflow_scan_no_pool_job_is_not_checked(jobs):
+    scan = rna.admit_workflow(_wf(jobs))
+    assert not scan.checked
+    assert "runner-pool" in scan.not_checked_reason
+
+
+def test_workflow_scan_two_pool_jobs_is_not_checked():
+    jobs = (
+        "  pool1:\n    uses: acme/widgets/.github/workflows/runner-pool.yml@main\n"
+        "  pool2:\n    uses: acme/gadgets/.github/workflows/runner-pool.yaml@dev\n"
+    )
+    scan = rna.admit_workflow(_wf(jobs))
+    assert not scan.checked
+    assert "two or more" in scan.not_checked_reason
+
+
+def test_workflow_scan_refuses_a_consumer_that_builds_and_names_it():
+    scan = rna.admit_workflow(_wf(POOL_JOB + CONSUMER_BUILDS))
+    assert scan.checked
+    assert scan.refused
+    assert scan.job_needs == (rna.JobNeed(job="work", needs=("container image build",)),)
+    message = rna.workflow_refusal_message(scan.job_needs)
+    assert "work" in message
+    assert "container image build" in message
+    assert "no lease" in message.lower()
+    assert "no fallback" in message.lower()
+
+
+def test_workflow_scan_non_consumer_job_steps_are_ignored():
+    jobs = (
+        POOL_JOB
+        + CONSUMER_PLAIN
+        + "  hosted:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: docker build -t app .\n"
+    )
+    scan = rna.admit_workflow(_wf(jobs))
+    assert scan.checked
+    assert not scan.refused
+    assert scan.consumers == ("work",)
+
+
+@pytest.mark.parametrize(
+    "runs_on",
+    [
+        '    runs-on: "${{ needs.setup.outputs.labels }}"\n',
+        '    runs-on: "${{ matrix.os }}"\n',
+        "    runs-on: {os: linux}\n",
+        "    runs-on: [ubuntu-latest, 42]\n",
+    ],
+)
+def test_workflow_scan_runs_on_untieable_to_the_pool_is_not_checked(runs_on):
+    jobs = POOL_JOB + f"  work:\n    needs: pool\n{runs_on}    steps:\n      - run: pytest -q\n"
+    scan = rna.admit_workflow(_wf(jobs))
+    assert not scan.checked
+    assert "cannot be tied" in scan.not_checked_reason
+
+
+def test_workflow_scan_no_consumer_found_is_not_checked():
+    jobs = POOL_JOB + "  hosted:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest -q\n"
+    scan = rna.admit_workflow(_wf(jobs))
+    assert not scan.checked
+    assert "no consumer job found" in scan.not_checked_reason
+    # The pool call alone, with no consumer at all.
+    assert not rna.admit_workflow(_wf(POOL_JOB)).checked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "   \n",
+        "just a string",
+        "- a\n- b\n",
+        "jobs: [unclosed",
+        "on: {}\nname: ci\n",
+        "jobs: {}\n",
+        "jobs:\n  work: 42\n",
+    ],
+)
+def test_workflow_scan_unusable_text_is_not_checked(text):
+    scan = rna.admit_workflow(text)
+    assert not scan.checked
+    assert scan.not_checked_reason
+
+
+def test_workflow_scan_consumer_with_only_action_steps_is_not_checked():
+    jobs = (
+        POOL_JOB
+        + "  work:\n    needs: pool\n"
+        '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+    )
+    scan = rna.admit_workflow(_wf(jobs))
+    assert not scan.checked
+    assert "work" in scan.not_checked_reason
+
+
+def test_workflow_scan_action_steps_are_noted_not_visible_never_a_pass():
+    jobs = (
+        POOL_JOB
+        + "  work:\n    needs: pool\n"
+        '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "      - run: pytest -q\n"
+        "      - uses: acme/build@v1\n"
+    )
+    scan = rna.admit_workflow(_wf(jobs))
+    assert scan.checked
+    assert not scan.refused
+    assert scan.not_visible == (
+        "job 'work' step 1 uses actions/checkout@v4",
+        "job 'work' step 3 uses acme/build@v1",
+    )
+
+
+def test_workflow_scan_names_every_need_and_every_job():
+    jobs = (
+        POOL_JOB
+        + "  work:\n    needs: pool\n"
+        '    runs-on: "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+        "    steps:\n      - run: docker build -t app .\n"
+        + "  other:\n    needs: pool\n"
+        "    runs-on:\n"
+        '      - "${{ fromJSON(needs.pool.outputs.runner-targets) }}"\n'
+        "    steps:\n"
+        "      - run: unshare -m make-ns.sh\n"
+        "      - run: podman run --rm app\n"
+    )
+    scan = rna.admit_workflow(_wf(jobs))
+    assert scan.refused
+    assert scan.job_needs == (
+        rna.JobNeed(job="work", needs=("container image build",)),
+        rna.JobNeed(job="other", needs=("docker/podman run", "unshare")),
+    )
+    message = rna.workflow_refusal_message(scan.job_needs)
+    for token in ("work", "other", "container image build", "docker/podman run", "unshare", "no lease", "no fallback"):
+        assert token in message, token
+
+
+def test_cli_workflow_mode_refuses_with_the_reason(tmp_path, capsys, monkeypatch):
+    for env in (rna.WORKFLOW_PATH_ENV, rna.WORKFLOW_TEXT_ENV):
+        monkeypatch.delenv(env, raising=False)
+    fixture = tmp_path / "ci.yml"
+    fixture.write_text(_wf(POOL_JOB + CONSUMER_BUILDS), encoding="utf-8")
+    out = tmp_path / "gh_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    code = rna.main(
+        ["--workflow-path", ".github/workflows/ci.yml", "--workflow-text-file", str(fixture)]
+    )
+    assert code == rna.REFUSAL_EXIT
+    err = capsys.readouterr().err
+    assert "REFUSED at admission" in err
+    assert "container image build" in err
+    assert "'work'" in err
+    assert out.read_text() == "failure_reason=JOB_REQUIRES_NAMESPACES\n"
+
+
+def test_cli_workflow_mode_text_from_env_and_clean_scan(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv(rna.WORKFLOW_PATH_ENV, raising=False)
+    monkeypatch.setenv(rna.WORKFLOW_TEXT_ENV, _wf(POOL_JOB + CONSUMER_PLAIN))
+    assert rna.main(["--workflow-path", ".github/workflows/ci.yaml"]) == 0
+    out = capsys.readouterr().out
+    assert "no namespace need found in the visible steps" in out
+    assert "'work'" in out
+    lowered = out.lower()
+    for word in ("admitted", "passed", "safe"):
+        assert word not in lowered, word
+
+
+def test_cli_workflow_mode_path_from_env(capsys, monkeypatch):
+    monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV, raising=False)
+    monkeypatch.setenv(rna.WORKFLOW_PATH_ENV, ".github/workflows/ci.yml")
+    assert rna.main([]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("NOT CHECKED: no workflow file text was given")
+
+
+def test_cli_workflow_mode_not_checked_lines(capsys, monkeypatch):
+    monkeypatch.delenv(rna.WORKFLOW_PATH_ENV, raising=False)
+    monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV, raising=False)
+    # No path: the text env alone still selects workflow mode.
+    monkeypatch.setenv(rna.WORKFLOW_TEXT_ENV, _wf(POOL_JOB + CONSUMER_PLAIN))
+    assert rna.main([]) == 0
+    # Bad path: the reason, never the value.
+    assert rna.main(["--workflow-path", ".github/workflows/../../etc/passwd"]) == 0
+    # No text at all.
+    monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV)
+    assert rna.main(["--workflow-path", ".github/workflows/ci.yml"]) == 0
+    # Unreadable text file.
+    assert (
+        rna.main(
+            [
+                "--workflow-path",
+                ".github/workflows/ci.yml",
+                "--workflow-text-file",
+                "/no/such/file",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    lines = [line for line in out.splitlines() if line]
+    assert len(lines) == 4, out
+    for line in lines:
+        assert line.startswith("NOT CHECKED"), line
+        lowered = line.lower()
+        for word in ("admitted", "passed", "safe"):
+            assert word not in lowered, (word, line)
+    assert ".github/workflows/../../etc/passwd" not in out
