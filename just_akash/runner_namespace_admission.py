@@ -204,7 +204,8 @@ _VALUE_TAKING_OPTS = (
 #: value word, or any other flag (`-x`, `--flag`, optionally `=value`). A
 #: value word never contains whitespace or a shell operator.
 _OPT_UNIT = (
-    rf"(?:(?:{_VALUE_TAKING_OPTS})[ \t]+[^ \t\n;&|]+|--?[A-Za-z][A-Za-z0-9-]*(?:=[^ \t\n;&|]+)?)"
+    rf"(?:(?:{_VALUE_TAKING_OPTS})[ \t]+[^ \t\n;&|]+"
+    rf"|(?!(?:{_VALUE_TAKING_OPTS})(?=[ \t]|$))--?[A-Za-z][A-Za-z0-9-]*(?:=[^ \t\n;&|]+)?)"
 )
 #: Zero or more of those, each followed by the gap before the next token.
 _OPTS = rf"(?:{_OPT_UNIT}[ \t]+)*"
@@ -427,14 +428,15 @@ def _strip_quotes_and_comments(text: str) -> tuple[str, bool]:
             if ch == "\\" and i + 1 < n:
                 nxt = text[i + 1]
                 if nxt == "\n" or (nxt == "\r" and i + 2 < n and text[i + 2] == "\n"):
-                    # Backslash-newline is a continuation: keep it so the
-                    # join below can replace it with a space.
+                    # Backslash-newline is a continuation: keep both so the
+                    # join below can replace them with a space.
                     out.append(ch)
                     i += 1
-                else:
-                    # A backslash outside quotes escapes the next character:
-                    # `\"` cannot open a string.
-                    i += 2
+                    continue
+                # A backslash outside quotes escapes the next character:
+                # `\"` cannot open a string.
+                i += 2
+                continue
             elif ch == "'":
                 in_single = True
             elif ch == '"':
