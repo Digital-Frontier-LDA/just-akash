@@ -421,6 +421,94 @@ def test_console_text_shaped_like_a_local_message_is_withheld(monkeypatch, capsy
     _assert_absent(body, out, err, caplog.text, *_exc_text(caught.value))
 
 
+_REMOTE_DIGITS = "123456789012345678901234"
+_REMOTE_API_PREFIX = f"API Error ({_REMOTE_DIGITS}): "
+_PRIVATE_SDL = "credentials: {host: docker.io}\n"
+_DIRECT_CALLS = [
+    ("create_deployment", (_PRIVATE_SDL,)),
+    ("update_deployment", ("42", _PRIVATE_SDL)),
+    ("create_lease", ("42", FAKE_PROVIDER, _PRIVATE_SDL)),
+]
+
+
+def _direct_call_error(monkeypatch, method: str, args: tuple, message: str) -> AkashAPIError:
+    """The error a direct client call raises when the Console answers 400 with `message`."""
+    client = AkashConsoleAPI("test-key")
+
+    def open_request(request, **_kwargs):
+        raise _http_error(request.full_url, 400, json.dumps({"message": message}))
+
+    monkeypatch.setattr(client, "_open_request", open_request)
+    with pytest.raises(AkashAPIError) as caught:
+        getattr(client, method)(*args)
+    return caught.value
+
+
+@pytest.mark.parametrize("method, args", _DIRECT_CALLS)
+def test_only_the_real_http_status_is_shown(monkeypatch, capsys, caplog, method, args):
+    """A status written in the Console's own message is not the response's status."""
+    caplog.set_level(logging.DEBUG)
+    error = _direct_call_error(monkeypatch, method, args, f"{_REMOTE_API_PREFIX}rejected")
+    out, err = capsys.readouterr()
+    for text in (str(error), repr(error), out, err, caplog.text, *_exc_text(error)):
+        assert _REMOTE_DIGITS not in text
+    assert error.status == 400
+    assert str(error).startswith("API Error (400): ")
+    # Our own wrapping of that error still shows the real status.
+    assert _confidential.withheld_error(error).startswith("API Error (400): ")
+
+
+@pytest.mark.parametrize("marker", _confidential._RETRY_MARKERS)
+@pytest.mark.parametrize("method, args", _DIRECT_CALLS)
+def test_retry_phrases_survive_a_console_status_prefix(monkeypatch, method, args, marker):
+    """The phrase is a control; the absent digits are the change."""
+    error = _direct_call_error(monkeypatch, method, args, f"{_REMOTE_API_PREFIX}{marker}")
+    assert marker in str(error).lower()
+    assert marker in _confidential.withheld_error(error).lower()
+    assert _REMOTE_DIGITS not in str(error)
+
+
+def test_lease_retry_runs_after_a_console_status_prefix(monkeypatch, tmp_path, capsys):
+    """Control for the decision: the error a real create_lease raises is retried."""
+    method, args = _DIRECT_CALLS[2]
+    message = f"{_REMOTE_API_PREFIX}JWT has invalid claims"
+    error = _direct_call_error(monkeypatch, method, args, message)
+    result, client, _ = _deploy_mocked(
+        monkeypatch,
+        tmp_path,
+        "cpu-web",
+        ["MODE=open"],
+        bids=[_make_bid(FAKE_PROVIDER, 100)],
+        lease_error=[error, {"data": {"lease": "created"}}],
+    )
+    out, err = capsys.readouterr()
+    assert client.create_lease.call_count == 2, repr(result)
+    client.create_deployment.assert_called_once()
+    assert _REMOTE_DIGITS not in out + err
+
+
+# ── the names just_akash.api has always exported ─────────────────────────────
+
+
+def test_api_module_keeps_both_withholding_names():
+    from just_akash.api import sanitize_exception, withheld_error
+
+    body = _body()
+    assert withheld_error(CREATE_ALREADY_EXISTS_UNRESOLVED) == CREATE_ALREADY_EXISTS_UNRESOLVED
+    assert "already exists" in withheld_error(RuntimeError(f"already exists {body}"))
+    for message in (body, f"receipt path already exists; refusing to overwrite: {body}"):
+        _assert_absent(body, withheld_error(RuntimeError(message)))
+    # A caller that ignores the return value still gets its own exception cleaned.
+    for error in (
+        RuntimeError(body),
+        UnicodeEncodeError("utf-8", body, 0, 1, "bad"),
+        subprocess.CalledProcessError(1, [body], body, body),
+    ):
+        error.__cause__ = ValueError(body)
+        _assert_absent(body, *_exc_text(sanitize_exception(error)), repr(error.args))
+        assert error.__cause__ is None and error.__context__ is None
+
+
 # ── 7. receipt: only a 64-hex transaction id is stored, on every run ──────────
 
 
