@@ -25,7 +25,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ._confidential import raise_sanitized, request_is_confidential, withheld_upstream_error
+from ._confidential import (
+    display,
+    raise_sanitized,
+    request_is_confidential,
+    withheld_upstream_error,
+)
 
 logger = logging.getLogger("akash.api")
 
@@ -716,7 +721,8 @@ class AkashConsoleAPI:
                 dseq = _extract_dseq(d)
                 if dseq is not None:
                     if dseq in seen:
-                        return None, f"dseq {dseq} repeated at skip={skip}", page_no
+                        shown = display(dseq, "dseq")
+                        return None, f"dseq {shown} repeated at skip={skip}", page_no
                     seen.add(dseq)
                 rows_out.append(d)
             # openmix-wxs8: on the LAST page a cap allows, a full page that states its own end

@@ -934,6 +934,7 @@ def main():
 
     # ── deploy ─────────────────────────────────────────
     if args.command == "deploy":
+        from ._confidential import WithheldError
         from .deploy import _resolve_tier, deploy
         from .sdl_validate import SDLValidationError
 
@@ -1016,15 +1017,11 @@ def main():
 
             report_outcome_complete(args.receipt_operation_id, 0)
             sys.exit(0)
-        except SDLValidationError as e:
-            # A post-injection SDL that fails validation (e.g. a value that breaks its
-            # YAML) is a ValueError, and a raw traceback would print it. Its message is
-            # fixed text only (line and column, or a fixed refusal): report it like a
-            # RuntimeError.
+        except (SDLValidationError, WithheldError) as e:
+            # Reported without a traceback, and without the completion line: that line lets
+            # a caller reconcile a "submitting" receipt, and neither class says how the
+            # create ended. The text is already safe to print (see withheld_scope).
             print(f"Error: {e}", file=sys.stderr)
-            from .deploy import report_outcome_complete
-
-            report_outcome_complete(args.receipt_operation_id, 1)
             sys.exit(1)
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
@@ -1050,8 +1047,8 @@ def main():
             )
             sys.exit(0)
         except SDLValidationError as e:
-            # Its message is fixed text only (line and column, or a fixed refusal):
-            # report it, never a traceback.
+            # Report it, never a traceback. The text is already safe to print (see
+            # withheld_scope).
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
         except RuntimeError as e:

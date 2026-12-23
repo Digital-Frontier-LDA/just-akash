@@ -270,6 +270,15 @@ def error_text(error: object) -> str:
     return withheld_error(error)
 
 
+class WithheldError(RuntimeError):
+    """Stands in for an exception class that carries input and is not a RuntimeError.
+
+    The CLIs report it like any error, but without deploy's completion line: such a
+    failure (a response cut off mid-read, say) leaves the create's outcome unknown, so a
+    "submitting" receipt must stay pending.
+    """
+
+
 # str() of these classes reads only args (and, for OSError, the slots cleared below).
 # Any other class builds its text from its own fields, so new args would not clean it.
 _ARGS_ONLY_STR = (BaseException.__str__, OSError.__str__, KeyError.__str__)
@@ -280,15 +289,16 @@ def sanitize_exception(error: Exception) -> Exception:
 
     Usually the same object, with its echo-bearing fields removed. UnicodeError keeps its
     whole input, and some classes (YAML, websocket close, subprocess) build their text
-    from other fields: those are replaced by their built-in base class with fixed text.
+    from other fields: those are replaced by their built-in base class with fixed text,
+    or by WithheldError when they have none the callers know.
     To raise the result, use raise_sanitized.
     """
     text = withheld_error(error)
     if isinstance(error, UnicodeError) or type(error).__str__ not in _ARGS_ONLY_STR:
-        for base in (UnicodeError, yaml.YAMLError, OSError, ValueError):
+        for base in (UnicodeError, yaml.YAMLError, OSError, ValueError, RuntimeError):
             if isinstance(error, base):
                 return base(text)
-        return RuntimeError(text)
+        return WithheldError(text)
     error.args = (text,)
     if isinstance(error, OSError):
         # OSError.__str__ may use these slots instead of args. Keep errno, but not

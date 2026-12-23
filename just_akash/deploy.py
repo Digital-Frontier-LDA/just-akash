@@ -34,6 +34,7 @@ from . import charter as charter_mod
 from ._confidential import (
     CREATE_ALREADY_EXISTS_UNRESOLVED,
     RECEIPT_CREATE_ALREADY_EXISTS,
+    WithheldError,
     active,
     canonical_dseq,
     diagnostic_context,
@@ -3264,6 +3265,10 @@ def deploy_main():
         )
         report_outcome_complete(args.receipt_operation_id, 0)
         sys.exit(0)
+    except WithheldError as e:
+        # No completion line: the create's outcome may be unknown (see WithheldError).
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     except RuntimeError as e:
         print(f"Error: {error_text(e)}", file=sys.stderr)
         report_outcome_complete(args.receipt_operation_id, 1)
