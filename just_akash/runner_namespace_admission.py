@@ -22,6 +22,7 @@ import contextlib
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -44,7 +45,20 @@ WORKFLOW_TEXT_ENV = "ADMISSION_WORKFLOW_TEXT"
 #: Parse caps: text size and raw bracket nesting; a merge key anywhere.
 MAX_WORKFLOW_TEXT_CHARS = 1_000_000
 MAX_YAML_NESTING_DEPTH = 100
+#: The bound on (job, step, run-line) visits: alias fan-out cannot stall
+#: the scan, past the cap the file is NOT CHECKED 'too large'.
+MAX_SCAN_VISITS = 100_000
+#: The env var carrying the lease's storage size to the probe, alongside
+#: `probe --lease-storage`. Not given or unreadable = disk missing.
+LEASE_STORAGE_ENV = "RUNNER_POOL_LEASE_STORAGE"
 _MERGE_KEY_RE = re.compile(r"<<\s*:")
+#: The files the memory probe reads; /proc/meminfo is the HOST's free
+#: memory, the cgroup limit headroom (v2, else v1) is the lease's.
+MEMINFO_PATH = "/proc/meminfo"
+CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
+CGROUP_V2_MEMORY_CURRENT = "/sys/fs/cgroup/memory.current"
+CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+CGROUP_V1_MEMORY_USAGE = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
 #: Printed values escape these: C0/DEL (a raw newline could open a `::`
 #: workflow-command line), the C1 block, U+2028/U+2029, lone surrogates.
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\x80-\x9f\u2028\u2029\ud800-\udfff]")
@@ -102,11 +116,15 @@ class Decision:
 def parse_amount(raw: str) -> int | None:
     """The byte count a need amount names: a non-zero integer plus G or M
     ('8G', '256M'). None for anything else — '0G' included, which asks for
-    nothing and gets nothing."""
+    nothing and gets nothing, and amounts over twelve digits, which no
+    lease size can be (an int() past the digit limit would crash)."""
     match = _AMOUNT_RE.fullmatch(raw.strip())
-    if match is None:
+    if match is None or len(match.group(1)) > 12:
         return None
-    return int(match.group(1)) * _AMOUNT_MULTIPLIERS[match.group(2)]
+    try:
+        return int(match.group(1)) * _AMOUNT_MULTIPLIERS[match.group(2)]
+    except (ValueError, OverflowError):
+        return None
 
 
 def _split_declared(part: str) -> tuple[str, str | None]:
@@ -181,37 +199,115 @@ def _unshare_ok(flag: str) -> bool:
     return proc.returncode == 0
 
 
-def _free_memory_bytes() -> int:
+def _meminfo_available_bytes() -> int:
+    """MemAvailable in bytes from /proc/meminfo; 0 when the line is missing
+    or malformed — the host's number, which the cgroup headroom bounds."""
     try:
-        with open("/proc/meminfo", encoding="ascii") as fh:
+        with open(MEMINFO_PATH, encoding="ascii") as fh:
             for line in fh:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except (OSError, ValueError):
+                    parts = line.split()
+                    if len(parts) < 2:
+                        return 0
+                    return int(parts[1]) * 1024
+    except (OSError, ValueError, UnicodeDecodeError):
         return 0
     return 0
 
 
-def _device_readable(path: str) -> bool:
-    """A direct check that reads as absent when it could not test."""
+def _cgroup_file_value(path: str) -> int | str | None:
+    """The int or the word 'max' in one cgroup file; None when the file is
+    absent or cannot be parsed."""
     try:
-        return os.access(path, os.R_OK)
-    except (OSError, ValueError):
-        return False
+        with open(path, encoding="ascii") as fh:
+            raw = fh.read().strip()
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if raw == "max":
+        return "max"
+    try:
+        return int(raw)
+    except ValueError:
+        return None
 
 
-def _path_exists(path: str) -> bool:
-    """A direct check that reads as absent when it could not test."""
+def _cgroup_memory_headroom() -> int | None:
+    """The headroom under the cgroup memory limit: None when no limit file
+    is visible (no cgroup limit bounds the host number), 0 when a limit
+    file is visible but cannot be parsed — fail closed."""
     try:
-        return os.path.exists(path)
+        if os.path.exists(CGROUP_V2_MEMORY_MAX):
+            limit = _cgroup_file_value(CGROUP_V2_MEMORY_MAX)
+            current = _cgroup_file_value(CGROUP_V2_MEMORY_CURRENT)
+            if limit == "max":
+                return None
+            if limit is None or current is None:
+                return 0
+            return max(0, limit - current)
+        if os.path.exists(CGROUP_V1_MEMORY_LIMIT):
+            limit = _cgroup_file_value(CGROUP_V1_MEMORY_LIMIT)
+            current = _cgroup_file_value(CGROUP_V1_MEMORY_USAGE)
+            if limit is None or current is None:
+                return 0
+            return max(0, limit - current)
+    except (OSError, ValueError):
+        return 0
+    return None
+
+
+def _free_memory_bytes() -> int:
+    """The memory the runner really has: the smaller of /proc/meminfo
+    MemAvailable (the host's) and the cgroup limit headroom (the lease's:
+    v2 memory.max - memory.current, else v1). Every reading that could not
+    be made reads as 0, never as the host's number."""
+    available = _meminfo_available_bytes()
+    headroom = _cgroup_memory_headroom()
+    if headroom is None:
+        return available
+    return min(available, headroom)
+
+
+def _device_openable(path: str) -> bool:
+    """A direct check: the device counts only if it can be opened for read
+    and write. os.access reads the permission bits, which a device cgroup
+    (or a mode-000 node) can deny on a real open; any error is absent."""
+    try:
+        fd = os.open(path, os.O_RDWR)
     except (OSError, ValueError):
         return False
+    with contextlib.suppress(OSError):
+        os.close(fd)
+    return True
+
+
+def _docker_socket_connectible() -> bool:
+    """A direct check: the socket counts only if an AF_UNIX connect to it
+    succeeds within the short timeout. A leftover file with no daemon is
+    absent; any error is absent."""
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except (OSError, ValueError):
+        return False
+    try:
+        sock.settimeout(PROBE_TIMEOUT_S)
+        sock.connect(DOCKER_SOCKET)
+    except (OSError, ValueError):
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            sock.close()
+    return True
 
 
 def _workspace_free_bytes() -> int:
     """Free bytes on the job's workspace (GITHUB_WORKSPACE, else cwd).
     0 when the probe could not measure — fail closed."""
-    path = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
+    path = os.environ.get("GITHUB_WORKSPACE")
+    if not path:
+        try:
+            path = os.getcwd()
+        except (OSError, ValueError):
+            return 0
     try:
         return shutil.disk_usage(path).free
     except OSError:
@@ -257,15 +353,20 @@ def probe_runner() -> ProbeResult:
     installs anything. container-build, container-run and compose need a
     working container daemon, not just a socket: no direct check, reported
     absent."""
-    tmpdir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    tmpdir = os.environ.get("TMPDIR")
+    if not tmpdir:
+        try:
+            tmpdir = tempfile.gettempdir()
+        except (OSError, ValueError):
+            tmpdir = ""
     exec_tmp = bool(tmpdir) and _tmpdir_executable(tmpdir)
     return ProbeResult(
         needs={
             "mount-namespace": _unshare_ok("-m"),
             "user-namespace": _unshare_ok("-U"),
-            "kvm": _device_readable(KVM_DEVICE),
-            "fuse": _path_exists(FUSE_DEVICE),
-            "docker-socket": _path_exists(DOCKER_SOCKET),
+            "kvm": _device_openable(KVM_DEVICE),
+            "fuse": _device_openable(FUSE_DEVICE),
+            "docker-socket": _docker_socket_connectible(),
             "exec-tmp": exec_tmp,
         },
         free_memory_bytes=_free_memory_bytes(),
@@ -274,27 +375,90 @@ def probe_runner() -> ProbeResult:
     )
 
 
-#: (c) The simple-command separators: newlines, `;`, `&&`, `||`, `|`; a
-#: leading VAR=value word; the launcher words a tool may sit behind.
-_SIMPLE_COMMAND_SPLIT = re.compile(r"&&|\|\||[;|\n]")
+#: (c) The simple-command separators: newlines, `;`, `&&`, `||`, `|`, `|&`,
+#: and a single '&' — but never the '&' inside 2>&1, >& or &> (a '>' on
+#: either side makes it a redirect, not a separator).
+_SIMPLE_COMMAND_SPLIT = re.compile(r"&&|\|\||\|&|\||(?<!>)&(?![>])|[;\n]")
 _ASSIGN_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _LAUNCHERS = frozenset({"sudo", "env", "exec", "command", "time", "nohup"})
+#: Words that can sit before the first word of a simple command without
+#: being that word: shell metachars and the shell's control words.
+_SKIP_WORDS = frozenset({"(", "{", "!", "then", "do", "else", "elif", "if", "while", "until"})
+
+
+def _skip_assignment(words: list[str], i: int) -> int:
+    """Past one leading VAR=value word. A quoted value may hold spaces
+    ('FOO="a b"'), so the words up to and including the closing quote are
+    part of the value, not command words."""
+    word = words[i]
+    value = word.split("=", 1)[1]
+    i += 1
+    quote = None
+    if value.startswith('"'):
+        quote = '"'
+        if len(value) > 1 and value.endswith('"') and not value.endswith("\\\""):
+            return i
+    elif value.startswith("'"):
+        quote = "'"
+        if len(value) > 1 and value.endswith("'"):
+            return i
+    if quote is None:
+        return i
+    while i < len(words) and quote not in words[i]:
+        i += 1
+    return i + 1
+
+
+def _first_command_word(words: list[str]) -> str | None:
+    """The first word of the simple command, or None. Skips '(' '{' '!' and
+    the control words, leading VAR=value words (a quoted value may hold
+    spaces), the launchers and their option words, and, for env,
+    VAR=value words."""
+    i = 0
+    after_launcher = False
+    while i < len(words):
+        word = words[i]
+        if word in _SKIP_WORDS:
+            after_launcher = False
+            i += 1
+            continue
+        if word in _LAUNCHERS:
+            after_launcher = True
+            i += 1
+            continue
+        # A VAR=value word is never the tool: the leading ones, and the
+        # ones a launcher (env) may carry; a quoted value may hold spaces.
+        if _ASSIGN_WORD.match(word):
+            i = _skip_assignment(words, i)
+            continue
+        if word.startswith("-") and after_launcher:
+            i += 1
+            continue
+        break
+    if i >= len(words):
+        return None
+    return words[i]
 
 
 def tool_uses(text: str) -> tuple[str, ...]:
     """(c) The tool words that count in one run step's text. A tool word
     counts only as the FIRST word of a simple command, after leading
-    `VAR=value` words and sudo/env/exec/command/time/nohup. No tokenizer, no
-    subcommand list, no quote stripping: a tool word anywhere else (a path,
-    a file name, an argument, a quoted string) never counts."""
+    `VAR=value` words, '(' '{' '!', the control words, and sudo/env/
+    exec/command/time/nohup (with their option words; for env, VAR=value
+    words too). The first word counts by its basename with a leading
+    backslash removed. No tokenizer, no subcommand list, no quote
+    stripping: a tool word anywhere else (a path, a file name, an argument,
+    a quoted string) never counts."""
     found: list[str] = []
     for part in _SIMPLE_COMMAND_SPLIT.split(text):
-        words = part.split()
-        i = 0
-        while i < len(words) and (_ASSIGN_WORD.match(words[i]) or words[i] in _LAUNCHERS):
-            i += 1
-        if i < len(words) and words[i] in TOOL_NEEDS and words[i] not in found:
-            found.append(words[i])
+        word = _first_command_word(part.split())
+        if word is None:
+            continue
+        base = word[1:] if word.startswith("\\") else word
+        if "/" in base:
+            base = base.rsplit("/", 1)[-1]
+        if base in TOOL_NEEDS and base not in found:
+            found.append(base)
     return tuple(found)
 
 
@@ -332,6 +496,22 @@ def _escape_log_text(value: str) -> str:
     return _CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", value)
 
 
+class _MergeKeyError(ValueError):
+    """A YAML merge key anywhere: the loader refuses it before any alias
+    expansion, which a text regex could not see ('!!merge', '? <<')."""
+
+
+class _NoMergeLoader(yaml.SafeLoader):
+    """A SafeLoader that refuses merge key nodes (the tag '<<', '!!merge'
+    and '? <<' all become) — SafeLoader otherwise expands them."""
+
+    def flatten_mapping(self, node):
+        for key_node, _value in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise _MergeKeyError("merge key")
+        super().flatten_mapping(node)
+
+
 def _max_bracket_depth(text: str) -> int:
     depth = peak = 0
     for ch in text:
@@ -340,7 +520,8 @@ def _max_bracket_depth(text: str) -> int:
             if depth > peak:
                 peak = depth
         elif ch in "]}":
-            depth -= 1
+            # Never below 0: unmatched closers must not cancel a later peak.
+            depth = max(0, depth - 1)
     return peak
 
 
@@ -366,11 +547,28 @@ def _line_of(raw_lines: list[str], text: str, after: int) -> int:
     return 0
 
 
+def _job_label(job_id: object) -> str:
+    """The job id as printed text: strings as they are, anything else as
+    str() truncated to 80 chars — never repr (a huge int's repr can raise
+    past the digit limit)."""
+    if isinstance(job_id, str):
+        return job_id[:80]
+    try:
+        text = str(job_id)
+    except ValueError:
+        text = f"<{type(job_id).__name__}>"
+    return text[:80]
+
+
 def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> WorkflowScan:
     """(c) ONE text rule over one caller workflow file's text: every run step
     of every job is judged by `tool_uses`; a tool word whose needs are not
     all in `declared` (the job's RUNNER_POOL_DECLARES_NEEDS) is a finding.
-    The text is data: `yaml.safe_load` under the caps; nothing is executed."""
+    The text is data: parsed under the caps by a SafeLoader subclass that
+    refuses merge keys; nothing is executed. Job ids that are not strings
+    (a YAML boolean, a giant int) are kept and printed as str() cut to 80
+    chars; findings in other jobs are never dropped. A job value that is
+    not a mapping, or steps that is not a list, is NOT CHECKED."""
     if text is None or not text.strip():
         return _not_checked("no workflow file text was given")
     if len(text) > MAX_WORKFLOW_TEXT_CHARS:
@@ -383,7 +581,12 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     if _max_bracket_depth(text) > MAX_YAML_NESTING_DEPTH:
         return _not_checked("the workflow file is nested too deeply to scan")
     try:
-        doc = yaml.safe_load(text)
+        doc = yaml.load(text, Loader=_NoMergeLoader)
+    except _MergeKeyError:
+        return _not_checked(
+            "the workflow file uses a YAML merge key, whose alias expansion "
+            "this scan refuses to bound"
+        )
     except Exception:
         return _not_checked("the workflow file is not valid YAML")
     if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
@@ -391,20 +594,26 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     raw = text.splitlines()
     findings: list[ToolUse] = []
     cursor = 0
+    visits = 0
     for job_id, job in doc["jobs"].items():
-        if not isinstance(job_id, str) or not isinstance(job, dict):
-            return _not_checked(f"job {job_id!r} is not a mapping")
+        label = _job_label(job_id)
+        if not isinstance(job, dict):
+            return _not_checked(f"job '{_escape_log_text(label)}' is not a mapping")
         steps = job.get("steps")
         if not isinstance(steps, list):
-            continue
+            return _not_checked(f"job '{_escape_log_text(label)}' has no steps list")
         for index, step in enumerate(steps, start=1):
             for text_ in _step_texts(step):
+                # Alias fan-out bound: the (job, step, run-line) visits.
+                visits += 1
+                if visits > MAX_SCAN_VISITS:
+                    return _not_checked("the workflow file is too large to scan")
                 line = _line_of(raw, text_, cursor)
                 cursor = max(cursor, line)
                 for tool in tool_uses(text_):
                     needs = TOOL_NEEDS[tool]
                     if not set(needs) <= declared:
-                        findings.append(ToolUse(job_id, index, line, tool, needs))
+                        findings.append(ToolUse(label, index, line, tool, needs))
     return WorkflowScan(checked=True, findings=tuple(findings))
 
 
@@ -461,6 +670,17 @@ def _declared_from_env() -> frozenset[str]:
 
 
 def _main_scan(path: str | None, text_file: str | None, text_env: str | None) -> int:
+    # (a) first: a declared need the pool cannot give is not the way past
+    # the rule — an unknown or impossible need refuses before anything else.
+    declared = _declared_from_env()
+    decision = check_declared(declared)
+    if not decision.admitted:
+        print(f"REFUSED at admission: {decision.reason}", file=sys.stderr)
+        out = os.environ.get("GITHUB_OUTPUT")
+        if out:
+            with open(out, "a", encoding="utf-8") as fh:
+                fh.write(f"failure_reason={FAILURE_REASON}\n")
+        return REFUSAL_EXIT
     if not path:
         print("NOT CHECKED: no workflow path was given")
         return 0
@@ -472,15 +692,16 @@ def _main_scan(path: str | None, text_file: str | None, text_env: str | None) ->
         text = text_env
     elif text_file is not None:
         try:
+            # Bounded read: at most the cap plus one, never the whole file.
             with open(text_file, encoding="utf-8") as fh:
-                text = fh.read()
+                text = fh.read(MAX_WORKFLOW_TEXT_CHARS + 1)
         except (OSError, UnicodeDecodeError):
             print("NOT CHECKED: the workflow file text could not be read")
             return 0
     else:
         print("NOT CHECKED: no workflow file text was given")
         return 0
-    scan = scan_workflow(text, _declared_from_env())
+    scan = scan_workflow(text, declared)
     if not scan.checked:
         print(f"NOT CHECKED: {scan.not_checked_reason}")
         return 0
@@ -502,7 +723,12 @@ def _main_scan(path: str | None, text_file: str | None, text_env: str | None) ->
     return 0
 
 
-def _main_probe(require: str | None) -> int:
+def _main_probe(require: str | None, lease_storage: str | None = None) -> int:
+    # The lease's storage size bounds the disk answer: the filesystem behind
+    # the workspace may be the node's, not the lease's. Not given or
+    # unreadable = disk missing.
+    lease_raw = lease_storage or os.environ.get(LEASE_STORAGE_ENV) or ""
+    lease_bytes = parse_amount(lease_raw) if lease_raw else None
     required: list[tuple[str, str | None, str]] = []
     if require is not None:
         for part in dict.fromkeys(p.strip() for p in require.split(",") if p.strip()):
@@ -515,14 +741,24 @@ def _main_probe(require: str | None) -> int:
     result = probe_runner()
     print(f"free memory: {result.free_memory_bytes} bytes")
     print(f"free disk on workspace: {result.workspace_free_bytes} bytes")
+    if lease_bytes is None:
+        print("lease storage: not given")
+    else:
+        print(f"lease storage: {lease_bytes} bytes")
     print(f"tmpdir executable: {'yes' if result.tmpdir_executable else 'no'}")
     missing: list[str] = []
     for name, amount, part in required:
         if name in ("memory", "disk"):
             # An amount that can't be read never reads as "asks for 0":
-            # could not test -> missing.
+            # could not test -> missing. The disk answer is the smaller of
+            # the workspace free space and the lease's storage size.
             wanted = parse_amount(amount) if amount is not None else None
-            have = result.free_memory_bytes if name == "memory" else result.workspace_free_bytes
+            if name == "memory":
+                have = result.free_memory_bytes
+            elif lease_bytes is None:
+                have = 0
+            else:
+                have = min(result.workspace_free_bytes, lease_bytes)
             present = wanted is not None and have >= wanted
         else:
             present = result.has(name)
@@ -544,9 +780,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workflow-path", default=None)
     ap.add_argument("--workflow-text-file", default=None)
     ap.add_argument("--require", default=None)
+    ap.add_argument("--lease-storage", default=None)
     args = ap.parse_args(argv)
     if args.command == "probe":
-        return _main_probe(args.require)
+        return _main_probe(args.require, args.lease_storage)
     return _main_scan(
         args.workflow_path, args.workflow_text_file, os.environ.get(WORKFLOW_TEXT_ENV)
     )
