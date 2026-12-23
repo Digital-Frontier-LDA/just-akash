@@ -282,7 +282,6 @@ def _update_mocked(
             dseq="42",
             sdl_path=_write_sdl(tmp_path, placement_key),
             env_vars=pairs,
-            api_key="test-key",  # pragma: allowlist secret
         )
         return result, client
     except BaseException as e:  # noqa: BLE001
@@ -403,10 +402,10 @@ class TestUpdateYamlValueShapes:
         body = _body()
         value = "\n".join(
             [
-                "-----BEGIN PRIVATE KEY-----",  # pragma: allowlist secret
+                "-----BEGIN TEST BLOCK-----",
                 body + "ab" * 20,  # 64 chars, the marker at the start of the line
                 "cd" * 32,
-                "-----END PRIVATE KEY-----",
+                "-----END TEST BLOCK-----",
             ]
         )
         exc, client = _update_mocked(
