@@ -7,19 +7,22 @@ fresh random marker stands for the remote text.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
+import socket
 import urllib.error
 from email.message import Message
-from http.client import BadStatusLine
+from http.client import BadStatusLine, RemoteDisconnected
 from typing import Any
 
 import pytest
 
 from just_akash._confidential import WithheldError, active, sanitize_exception, withheld_scope
-from just_akash.api import AkashConsoleAPI, CIConsoleAPI
+from just_akash.api import AkashAPIError, AkashConsoleAPI, CIConsoleAPI
 from just_akash.chain import ChainCorroborationUnreachable
 from just_akash.charter import CharterInvalid
+from just_akash.owner_lookup import OWNER_LOOKUP_UNREACHABLE, OwnerLookupUnresolved
 from tests.test_env_withholding import RUN_ID, _assert_absent, _body, _update_mocked
 from tests.test_env_withholding_boundary import _exc_text
 
@@ -119,3 +122,65 @@ def test_a_direct_console_call_keeps_no_hidden_context(monkeypatch, client_class
         client.create_deployment("credentials: {host: docker.io}\n")
     assert caught.value.__cause__ is None and caught.value.__context__ is None
     _assert_absent(body, *_fields(caught.value), *_exc_text(caught.value))
+
+
+# ── controls: what callers decide on is kept ──────────────────────────────────
+
+
+def test_api_error_metadata_is_kept():
+    """Control."""
+    error = AkashAPIError(
+        "API Error (524): x",
+        status=524,
+        body="x",
+        retryable=True,
+        retry_after=0,
+        error_name="origin_response_timeout",
+    )
+    with pytest.raises(AkashAPIError) as caught, withheld_scope(True):
+        raise error
+    kept = caught.value
+    assert (kept.status, kept.retryable, kept.retry_after) == (524, True, 0)
+    assert kept.is_upstream_timeout() and kept.error_name == "origin_response_timeout"
+    assert kept.body == ""
+
+
+def test_lookup_verdict_is_kept():
+    """Control."""
+    with pytest.raises(OwnerLookupUnresolved) as caught, withheld_scope(True):
+        raise OwnerLookupUnresolved(OWNER_LOOKUP_UNREACHABLE, "x")
+    assert caught.value.verdict == OWNER_LOOKUP_UNREACHABLE
+
+
+@pytest.mark.parametrize(
+    ("error", "base"),
+    [
+        (RemoteDisconnected("closed"), ConnectionError),
+        (ConnectionResetError(errno.ECONNRESET, "x"), ConnectionResetError),
+        (TimeoutError("x"), TimeoutError),
+        (socket.gaierror(socket.EAI_NONAME, "x"), socket.gaierror),
+    ],
+)
+def test_transport_errors_keep_their_kind_and_errno(error, base):
+    """Control."""
+    number = error.errno
+    with pytest.raises(base) as caught, withheld_scope(True):
+        raise error
+    assert caught.value.errno == number
+
+
+def test_a_public_run_is_unchanged(monkeypatch):
+    """Control: outside withholding the object, its fields and its cause are untouched."""
+    error = BadStatusLine("x")
+    with pytest.raises(BadStatusLine) as caught, withheld_scope(False):
+        raise error
+    assert caught.value is error and error.line == "x"
+
+    def refuse(request, **_kwargs):
+        raise urllib.error.HTTPError(request.full_url, 400, "x", Message(), io.BytesIO(b"{}"))
+
+    client = AkashConsoleAPI("test-key")
+    monkeypatch.setattr(client, "_open_request", refuse)
+    with pytest.raises(AkashAPIError) as raised:
+        client.get_deployment("42")
+    assert isinstance(raised.value.__cause__, urllib.error.HTTPError)
