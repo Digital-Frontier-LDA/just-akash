@@ -18,6 +18,7 @@ in-lease probe is the backstop.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shutil
@@ -223,10 +224,14 @@ def _tmpdir_executable(tmpdir: str) -> bool:
     run with a short timeout, and deleted. Any error — a noexec mount, a
     missing interpreter, a non-zero exit, a timeout — reads as absent."""
     script = os.path.join(tmpdir, EXEC_TMP_SCRIPT)
+    created = False
     try:
-        with open(script, "w", encoding="ascii") as fh:
+        # O_EXCL + O_NOFOLLOW: never write through a file or symlink that is
+        # already there (a shared TMPDIR); it reads as absent instead.
+        fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+        created = True
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
             fh.write("#!/bin/sh\nexit 0\n")
-        os.chmod(script, 0o755)
         proc = subprocess.run(  # noqa: S603 - a fixed script, no shell
             [script],  # noqa: S607 - the runner's own TMPDIR
             timeout=PROBE_TIMEOUT_S,
@@ -237,10 +242,9 @@ def _tmpdir_executable(tmpdir: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     finally:
-        try:
-            os.unlink(script)
-        except OSError:
-            pass
+        if created:
+            with contextlib.suppress(OSError):
+                os.unlink(script)
     return proc.returncode == 0
 
 
