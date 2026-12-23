@@ -166,6 +166,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - `exec-reliability-investigation.md` (just-akash-9uz): rows 5-6 of the remediation table and the guardrail paragraph no longer describe a retry in the smoke `exec` check — `_check_exec` runs the exec once (the retry-on-empty proposal was rejected in v1.17.0). The retry-exhaustion wording is replaced with what the code has: the transport drain recovers only in-flight frames, not stdout dropped upstream; the smoke run's evidence is the `FRAME-TRACE` line (`recovered=N`), not the `flaky-pass` marker; row 5's 45 s is the exec check's subprocess timeout; row 6's quarantine is the configured `SMOKE_QUARANTINE_PROVIDERS` list, with no failure-count gate in code.
 
+### Diagnostics (e2e lease-shell)
+
+- **A spent lease-shell exec budget is a provider-latency outcome, not an exec defect (#391).** In `test_shell_e2e`, a lease-shell exec/inject call that hits its 30s timeout now fails with the typed `ProviderLatencyTimeout` — command label and budget, never command output or env values — reported as its own named outcome instead of `Unexpected error: ... timed out after 30 seconds`; a real exec failure (non-zero exit, bad output, transport error) still reports as an exec failure. No retry, no budget change, and the CLI's own `exec` timeout mapping is a separate decision (noted in the #391 handback).
+
 ## [1.50.0] — 2026-10-20
 
 ### Changed
