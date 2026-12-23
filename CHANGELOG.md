@@ -115,6 +115,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   common finalized state height and complete agreeing deployment/group/lease populations.
   Registered observations refuse redirects and missing height echoes. Financial
   settlement remains separate; runner migration and durable broker wiring remain gated.
+- **`just_akash.runner_namespace_admission` refuses a pool job at admission when its steps need Linux namespaces (GA D-20261223-099, #398).** A pure function over the job's step texts — no lease, provider or wallet is touched — matching only the named needs: container image build (`docker`/`podman` build and buildx build/bake, `buildah bud`/`build`, including `--isolation=chroot`, which still needs the mount namespace), `docker`/`podman run`, compose (`docker compose`, `docker-compose`, `podman[-]compose`, bare `compose up|run|start`), testcontainers, and `unshare` with a flag argument. A refusal names the need(s) and promises no lease and no fallback to hosted runners; deliberately not matched are pulls/logins/exec/ps, image references, `kind`/`minikube`/`k3d`/`nerdctl`/kaniko, and `uses`/`with`/`env` values (only each step's `run` text is a command). `python -m just_akash.runner_namespace_admission` exits 3 on refusal and writes `failure_reason=JOB_REQUIRES_NAMESPACES` to `GITHUB_OUTPUT`, 2 on an unreadable or malformed steps manifest (fail closed), 0 on admission.
 
 ### Fixed
 
