@@ -122,9 +122,7 @@ class TestResolveTiers:
             resolve_tiers()
         assert "no owned primary" in capsys.readouterr().out.lower()
 
-    def test_the_backup_tier_is_filtered_but_preferred_passes_through(
-        self, monkeypatch, capsys
-    ):
+    def test_the_backup_tier_is_filtered_but_preferred_passes_through(self, monkeypatch, capsys):
         owned = self._owned()
         monkeypatch.setenv("AKASH_PROVIDERS", f"{owned},akash1prefnotours")
         monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", f"akash1backnotours,{owned}")
@@ -134,9 +132,7 @@ class TestResolveTiers:
         assert union == [owned, "akash1prefnotours", owned]
         assert "1 of 2 backups dropped, not ours" in capsys.readouterr().out
 
-    def test_all_non_owned_backups_are_dropped_with_a_loud_line(
-        self, monkeypatch, capsys
-    ):
+    def test_all_non_owned_backups_are_dropped_with_a_loud_line(self, monkeypatch, capsys):
         owned = self._owned()
         monkeypatch.setenv("AKASH_PROVIDERS", owned)
         monkeypatch.setenv("AKASH_PROVIDERS_BACKUP", "akash1a,akash1b")
