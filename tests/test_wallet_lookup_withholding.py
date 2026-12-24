@@ -133,6 +133,42 @@ def test_a_listed_dseq_that_is_not_one_is_refused(
     assert not active()
 
 
+_NO_DSEQ: dict[str, dict] = {"missing": {}, "none": {"dseq": None}, "empty": {"dseq": ""}}
+
+
+@pytest.mark.parametrize("rows", ["only", "first", "last"])
+@pytest.mark.parametrize("kind", list(_NO_DSEQ))
+@pytest.mark.parametrize("command", COMMANDS)
+def test_a_listed_row_without_a_dseq_is_refused(
+    monkeypatch, tmp_path, capsys, command, kind, rows
+):
+    """Skipping it could leave one other deployment to be picked without a question."""
+    bad = {**_NO_DSEQ[kind], "deployment": {"state": "active"}, "leases": []}
+    listing = _listing("42")
+    listed = listing["data"]["deployments"]
+    listing["data"]["deployments"] = {
+        "only": [bad],
+        "first": [bad, *listed],
+        "last": [*listed, bad],
+    }[rows]
+    listing["data"]["pagination"]["total"] = len(listing["data"]["deployments"])
+    requests: list[str] = []
+    monkeypatch.setattr("just_akash.deploy.chain.deployment_group_names", lambda *a, **k: [])
+
+    def answer(request):
+        requests.append(request.full_url)
+        if len(requests) == 1:
+            return _http_200(listing)
+        raise _http_error(request.full_url, 404, "{}")
+
+    exc = _run(monkeypatch, tmp_path, command, answer)
+    err = capsys.readouterr().err
+    assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
+    assert "Error: the Console listed a deployment without a valid DSEQ" in err, err
+    assert len(requests) == 1, "nothing is asked about the other deployment"
+    assert not active()
+
+
 def _empty_console(monkeypatch, address: str) -> Any:
     """A Console with an empty listing whose token names `address`; the chain counts 3."""
     chain_answer = {"deployments": [{}, {}, {}]}
@@ -161,6 +197,18 @@ def test_empty_listing_warning_withholds_an_unverified_address(
     assert "DEGRADED" in err and "reports 3 ACTIVE" in err, "the warning itself is kept"
     _assert_absent(body, out, err, caplog.text, *_exc_text(exc))
     assert "for <withheld>," in err
+    assert not active()
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_empty_listing_warning_when_the_address_cannot_be_encoded(
+    monkeypatch, tmp_path, capsys, command
+):
+    """The chain cannot be asked about it, so the empty listing is unconfirmed."""
+    exc = _run(monkeypatch, tmp_path, command, _empty_console(monkeypatch, "akash1\ud800"))
+    err = capsys.readouterr().err
+    assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
+    assert "DEGRADED" in err and "UNCONFIRMED" in err, err
     assert not active()
 
 

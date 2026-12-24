@@ -92,6 +92,15 @@ class TestTheReader:
         assert query["filters.owner"] == [owner]
         assert query["filters.state"] == ["active"]
 
+    def test_an_owner_that_cannot_be_encoded_is_none(self, monkeypatch):
+        """A lone surrogate cannot go in a URL: nothing was asked, so the count is unknown."""
+
+        def _fake(path, timeout=15):
+            raise AssertionError("no request may be sent")
+
+        monkeypatch.setattr(chain, "_lcd_get", _fake)
+        assert chain.active_deployment_count("akash1\ud800") is None
+
     def test_the_market_module_version_is_not_reused_for_deployments(self):
         """v1beta4 for deployments, v1beta5 for market — swapping them 501s."""
         assert chain._MARKET_API.endswith("v1beta5")
