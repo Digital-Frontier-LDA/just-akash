@@ -144,7 +144,7 @@ def request_is_confidential(data: Any) -> bool:
         return True
     if isinstance(data, dict):
         for key, value in data.items():
-            if key == "credentials":
+            if key in ("credentials", "sealedSecrets"):
                 return True
             if key in ("sdl", "manifest") and isinstance(value, str) and credential_content(value):
                 return True
@@ -168,6 +168,17 @@ CREATE_ALREADY_EXISTS_UNRESOLVED = (
 _FIXED_REFUSALS = frozenset({RECEIPT_CREATE_ALREADY_EXISTS, CREATE_ALREADY_EXISTS_UNRESOLVED})
 
 INVALID_LISTED_DSEQ = "the Console listed a deployment without a valid DSEQ; pass --dseq"
+
+# update()'s refusals of a sealed-secrets request. They name no secret and no variable.
+SEALED_NAMES_REQUIRED = (
+    "sealed_secrets and sealed_names must be given together; no update submitted"
+)
+SEALED_NAME_UNLISTED = (
+    "the SDL references a secret that sealed_names does not list; no update submitted"
+)
+SEALED_ENV_CONFLICT = "an --env name is also a sealed secret; no update submitted"
+SEALED_NOT_A_JWE = "sealed_secrets is not a compact JWE; no update submitted"
+SEALED_FOR_OTHER_SDL = "sealed_secrets is bound to a different SDL text; no update submitted"
 
 # Our own fixed local refusals: they carry no upstream text at all, so they cross
 # the boundary unchanged. Exact strings first; the parameterized ones (a position,
@@ -212,6 +223,11 @@ _FIXED_LOCAL_MESSAGES = frozenset(
         "AKASH_API_KEY or AKASH_API_KEYS must be set",
         "No deployment selected",
         INVALID_LISTED_DSEQ,
+        SEALED_NAMES_REQUIRED,
+        SEALED_NAME_UNLISTED,
+        SEALED_ENV_CONFLICT,
+        SEALED_NOT_A_JWE,
+        SEALED_FOR_OTHER_SDL,
         # The one-shot create client's refusals (authorized_console.py), raised in _request.
         "Console request differs from the registered HTTPS origin",
         "Only the bound status-only owner probe is supported",
@@ -527,6 +543,7 @@ def sdl_operation(function):
         # error or an upstream echo. protect_content still covers embedded
         # credentials for SDLs that carry no --env input at all.
         private |= any(isinstance(value, str) and value for value in values.get("env_vars") or [])
+        private |= values.get("sealed_secrets") is not None
         with withheld_scope(private):
             return function(*args, **kwargs)
 

@@ -12,6 +12,8 @@ Workflow:
 5. Return deployment DSEQ and lease details.
 """
 
+import base64
+import hashlib
 import json
 import logging
 import math
@@ -20,6 +22,7 @@ import re
 import sys
 import time
 import uuid
+from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict, cast
@@ -34,6 +37,11 @@ from . import charter as charter_mod
 from ._confidential import (
     CREATE_ALREADY_EXISTS_UNRESOLVED,
     RECEIPT_CREATE_ALREADY_EXISTS,
+    SEALED_ENV_CONFLICT,
+    SEALED_FOR_OTHER_SDL,
+    SEALED_NAME_UNLISTED,
+    SEALED_NAMES_REQUIRED,
+    SEALED_NOT_A_JWE,
     WithheldError,
     active,
     canonical_dseq,
@@ -1260,8 +1268,6 @@ def _prepare_sdl_content(
             _log(logging.WARNING, f"--image {image} set but no 'image:' key found to override")
 
     if "PLACEHOLDER_SSH_PUBKEY_B64" in sdl_content:
-        import base64
-
         ssh_pubkey = os.environ.get("SSH_PUBKEY", "")
         if not ssh_pubkey:
             raise RuntimeError(
@@ -3307,6 +3313,50 @@ def _restamp_run_for_update(client, dseq: str, sdl_content: str) -> str:
     return sdl_content
 
 
+_SEALED_REFERENCE = "ac-secret://"
+
+
+def _sealed_references(sdl_content: str) -> tuple[set[str], set[str]]:
+    """The names an SDL's env and registry credentials reference as ``ac-secret://NAME``, and
+    the env variables set to such a reference."""
+    names: set[str] = set()
+    variables: set[str] = set()
+    doc = yaml.safe_load(sdl_content)
+    services = doc.get("services") if isinstance(doc, dict) else None
+    for service in services.values() if isinstance(services, dict) else ():
+        if not isinstance(service, dict):
+            continue
+        env = service.get("env")
+        for entry in env if isinstance(env, list) else ():
+            variable, _, value = str(entry).partition("=")
+            if value.startswith(_SEALED_REFERENCE):
+                names.add(value.removeprefix(_SEALED_REFERENCE))
+                variables.add(variable)
+        credentials = service.get("credentials")
+        for value in credentials.values() if isinstance(credentials, dict) else ():
+            if isinstance(value, str) and value.startswith(_SEALED_REFERENCE):
+                names.add(value.removeprefix(_SEALED_REFERENCE))
+    return names, variables
+
+
+def _check_seal(seal: object, sdl_content: str) -> str:
+    """Return ``seal`` if it is a compact JWE that is not bound to another SDL text.
+
+    Only the readable header is looked at. Its ``sdlHash`` is optional, as it is for the
+    Console: the base64url SHA-256 of the exact SDL text submitted."""
+    parts = seal.split(".") if isinstance(seal, str) else []
+    try:
+        header = json.loads(base64.urlsafe_b64decode(parts[0] + "=" * (-len(parts[0]) % 4)))
+    except (IndexError, ValueError):
+        header = None
+    if not isinstance(seal, str) or len(parts) != 5 or not isinstance(header, dict):
+        raise RuntimeError(SEALED_NOT_A_JWE)
+    digest = base64.urlsafe_b64encode(hashlib.sha256(sdl_content.encode()).digest())
+    if header.get("sdlHash") not in (None, digest.rstrip(b"=").decode()):
+        raise RuntimeError(SEALED_FOR_OTHER_SDL)
+    return seal
+
+
 @sdl_operation
 def update(
     dseq: str,
@@ -3315,6 +3365,8 @@ def update(
     env_vars: list[str] | None = None,
     api_key: str | None = None,
     charter_id: str | None = None,
+    sealed_secrets: str | Callable[[str], str] | None = None,
+    sealed_names: Collection[str] | None = None,
 ) -> dict:
     """Update an active deployment in place with a revised SDL.
 
@@ -3326,12 +3378,21 @@ def update(
     SDL file no longer matches it: the charter id (``charter_id``, else read back from the
     deployment's group names) is stamped again before the PUT. A ``just-akash-*`` group is
     ``<key>.<run>`` on chain, and its run id is read back and stamped again the same way.
+
+    ``sealed_secrets`` is the compact JWE of the values the SDL references as
+    ``ac-secret://NAME``, passed on unchanged; ``sealed_names`` lists the names it covers,
+    which cannot be read from it. The steps above can change the SDL text, so a seal bound to
+    the text is best given as a function: it is called once with the exact text submitted and
+    returns the seal. Refused before submitting: a reference ``sealed_names`` does not list,
+    an ``env_vars`` name that is also sealed, and a seal bound to another text.
     """
     api_key = api_key or os.environ.get("AKASH_API_KEY")
     if not api_key:
         raise RuntimeError(
             "AKASH_API_KEY environment variable not set. Set AKASH_API_KEY before calling update."
         )
+    if (sealed_secrets is None) != (not sealed_names):
+        raise RuntimeError(SEALED_NAMES_REQUIRED)
 
     if active() and not canonical_dseq(dseq):
         raise RuntimeError("Private update identity was not verified; no update submitted")
@@ -3345,9 +3406,21 @@ def update(
     # Step 1: Read + validate + transform SDL (identical to deploy).
     _log(logging.INFO, "STEP 1: Preparing SDL")
     sdl_content = _prepare_sdl_content(sdl_path, image=image, env_vars=env_vars, run_id=None)
+    names = set(sealed_names or ())
+    if sealed_secrets is not None:
+        # Read from the file: an --env value has already replaced the reference in sdl_content.
+        _, variables = _sealed_references(Path(sdl_path).read_text())
+        if {var.partition("=")[0] for var in env_vars or ()} & (names | variables):
+            raise RuntimeError(SEALED_ENV_CONFLICT)
+        if not _sealed_references(sdl_content)[0] <= names:
+            raise RuntimeError(SEALED_NAME_UNLISTED)
     sdl_content = _restamp_charter_for_update(client, str(dseq), sdl_content, charter_id)
     sdl_content = _restamp_run_for_update(client, str(dseq), sdl_content)
     protect_content(sdl_content)
+    sealed: dict[str, str] = {}
+    if sealed_secrets is not None:
+        seal = sealed_secrets(sdl_content) if callable(sealed_secrets) else sealed_secrets
+        sealed["sealed_secrets"] = _check_seal(seal, sdl_content)
 
     # Step 2: Submit the in-place update.
     _log(
@@ -3355,7 +3428,7 @@ def update(
         f"STEP 2: Submitting in-place update for deployment {display(dseq, 'dseq')}...",
     )
     try:
-        result = client.update_deployment(str(dseq), sdl_content)
+        result = client.update_deployment(str(dseq), sdl_content, **sealed)
     except RuntimeError as e:
         _log(logging.ERROR, f"Update FAILED: {error_text(e)}")
         raise RuntimeError(
