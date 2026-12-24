@@ -112,6 +112,8 @@ def _stdin(kind: str, tmp_path: Path) -> Iterator[None]:
         peer, fd = pty.openpty()
     elif kind.startswith("socket"):
         ours, theirs = socket.socketpair()
+        if "shutdown" in kind:
+            theirs.shutdown(socket.SHUT_WR)
         fd, peer = ours.detach(), theirs.detach()
     else:
         fd, peer = os.pipe()
@@ -202,7 +204,10 @@ class TestExecInput:
         assert len(_warnings(err)) == 1, err
         assert "not sent" in _warnings(err)[0]
 
-    @pytest.mark.parametrize("kind", ["pipe-closed", "devnull", "terminal", "missing"])
+    @pytest.mark.parametrize(
+        "kind",
+        ["pipe-closed", "socket-closed", "socket-shutdown", "devnull", "terminal", "missing"],
+    )
     def test_no_input_runs_silently(self, monkeypatch, capsys, tmp_path, spawned, entry, kind):
         code, err = _exec(entry, kind, monkeypatch, capsys, tmp_path)
         assert code == 0, err
@@ -210,17 +215,18 @@ class TestExecInput:
         assert _warnings(err) == []
 
 
-@pytest.mark.parametrize(("broken", "warnings"), [("fstat", 0), ("read", 1)])
+@pytest.mark.parametrize("kind", ["pipe-data", "pipe-closed"])
+@pytest.mark.parametrize(("module", "broken", "warnings"), [(os, "fstat", 0), (fcntl, "ioctl", 1)])
 def test_exec_still_runs_when_stdin_cannot_be_inspected(
-    monkeypatch, capsys, tmp_path, spawned, broken, warnings
+    monkeypatch, capsys, tmp_path, spawned, module, broken, warnings, kind
 ):
-    """A closed stdin has no input; one that fails to read gets the warning."""
+    """A closed stdin has no input; one whose waiting bytes can't be counted gets the warning."""
 
     def fail(*_):
         raise OSError(errno.EBADF, "bad file descriptor")
 
-    with _stdin("pipe-data", tmp_path), monkeypatch.context() as patched:
-        patched.setattr(os, broken, fail)
+    with _stdin(kind, tmp_path), _time_limit(), monkeypatch.context() as patched:
+        patched.setattr(module, broken, fail)
         code = _make_transport().exec("true")
     assert code == 0
     assert [kwargs.get("stdin") for _, kwargs in spawned] == [subprocess.DEVNULL]
@@ -239,6 +245,60 @@ def test_exec_leaves_the_stdin_flags_as_they_were(monkeypatch, tmp_path, spawned
             _make_transport().exec("true")
         after = fcntl.fcntl(0, fcntl.F_GETFL)
     assert after == before
+
+
+@pytest.mark.parametrize("kind", ["pipe-data", "pipe-idle", "pipe-closed"])
+def test_exec_never_sets_the_stdin_flags(monkeypatch, tmp_path, spawned, kind):
+    """Restoring them is not enough: another process may change them in between."""
+    changes: list[tuple] = []
+    real_fcntl, real_set_blocking = fcntl.fcntl, os.set_blocking
+
+    def record_fcntl(fd, op, *args):
+        if op == fcntl.F_SETFL:
+            changes.append((fd, op, *args))
+        return real_fcntl(fd, op, *args)
+
+    def record_set_blocking(fd, blocking):
+        changes.append((fd, "set_blocking", blocking))
+        real_set_blocking(fd, blocking)
+
+    monkeypatch.setattr(select, "select", _always_readable)
+    with _stdin(kind, tmp_path), _time_limit(), monkeypatch.context() as patched:
+        patched.setattr(fcntl, "fcntl", record_fcntl)
+        patched.setattr(os, "set_blocking", record_set_blocking)
+        with contextlib.suppress(RuntimeError):
+            _make_transport().exec("true")
+    assert changes == []
+
+
+@pytest.mark.parametrize("kind", ["pipe-data", "pipe-idle", "pipe-closed"])
+def test_overlapping_probes_leave_the_shared_pipe_as_it_was(monkeypatch, tmp_path, spawned, kind):
+    """Another process sharing the pipe made it non-blocking before our check started, and
+    restores it while our check looks for data. Our check must not undo that restore."""
+    restored: list[bool] = []
+
+    def then_the_other_restores(real):
+        def call(*args):
+            try:
+                return real(*args)
+            finally:
+                os.set_blocking(0, True)
+                restored.append(True)
+
+        return call
+
+    monkeypatch.setattr(select, "select", _always_readable)
+    with _stdin(kind, tmp_path), _time_limit():
+        before = fcntl.fcntl(0, fcntl.F_GETFL)
+        os.set_blocking(0, False)
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "read", then_the_other_restores(os.read))
+            patched.setattr(fcntl, "ioctl", then_the_other_restores(fcntl.ioctl))
+            with contextlib.suppress(RuntimeError):
+                _make_transport().exec("true")
+        after = fcntl.fcntl(0, fcntl.F_GETFL)
+    assert restored, "the two checks did not overlap"
+    assert after == before, "the caller's pipe was left non-blocking"
 
 
 # ── inject: always refused ────────────────────────────────────────────────────
