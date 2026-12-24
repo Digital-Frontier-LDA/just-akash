@@ -3339,9 +3339,7 @@ def _sealed_references(sdl_content: str) -> tuple[set[str], set[str]]:
     return names, variables
 
 
-_B64URL_ALPHABET = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-)
+_B64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 
 
 def _check_seal(seal: object, sdl_content: str) -> str:
