@@ -3320,6 +3320,8 @@ def _restamp_run_for_update(client, dseq: str, sdl_content: str) -> str:
 
 
 _SEALED_REFERENCE = "ac-secret://"
+#: The --env rule's test: the whole value is a reference, a name, and nothing after it.
+_SEALED_REFERENCE_RE = re.compile(r"ac-secret://\S+")
 
 
 def _sealed_references(sdl_content: str) -> tuple[set[str], set[str]]:
@@ -3392,7 +3394,7 @@ def _check_seal(seal: object, sdl_content: str) -> str:
     ):
         raise RuntimeError(SEALED_NOT_A_JWE)
     digest = base64.urlsafe_b64encode(hashlib.sha256(sdl_content.encode()).digest())
-    if header.get("sdlHash") not in (None, digest.rstrip(b"=").decode()):
+    if "sdlHash" in header and header["sdlHash"] != digest.rstrip(b"=").decode():
         raise RuntimeError(SEALED_FOR_OTHER_SDL)
     return seal
 
@@ -3463,7 +3465,7 @@ def update(
         _, variables = _sealed_references(read[0])
         for entry in env_vars or ():
             variable, _, value = str(entry).partition("=")
-            if not value.startswith(_SEALED_REFERENCE) and variable in (names | variables):
+            if not _SEALED_REFERENCE_RE.fullmatch(value) and variable in (names | variables):
                 raise RuntimeError(SEALED_ENV_CONFLICT)
         references, _ = _sealed_references(sdl_content)
         if not references <= names:
