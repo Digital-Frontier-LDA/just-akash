@@ -204,19 +204,25 @@ def test_update_accepts_a_dir_seal_with_an_empty_key(client, tmp_path):
     assert client.update_deployment.call_args == call("42", SDL, sealed_secrets=seal)
 
 
-def test_update_env_replacing_a_reference_is_not_a_conflict(client, tmp_path):
-    """The conflict and coverage checks see the submitted SDL: the --env value has already
-    replaced the reference in it, so the update is not refused for a reference the
-    submitted text no longer carries."""
+def test_update_accepts_an_ecdh_es_seal_with_an_empty_key(client, tmp_path):
+    """Direct key agreement (ECDH-ES) wraps no key: the encrypted key part is empty."""
+    seal = _seal_parts({"alg": "ECDH-ES", "enc": "A256GCM"}, "", MARK, MARK, MARK)
+    dp.update("42", _file(tmp_path), sealed_secrets=seal, sealed_names=["FAKE_ONE"])
+    assert client.update_deployment.call_args == call("42", SDL, sealed_secrets=seal)
+
+
+def test_update_accepts_an_env_value_that_is_itself_a_reference(client, tmp_path):
+    """An --env value that is itself a reference is no conflict: no plain value takes the
+    place of a sealed one, and the name it names is listed in sealed_names."""
     dp.update(
         "42",
         _file(tmp_path),
-        env_vars=["APP_VALUE=x"],
+        env_vars=["NEW=ac-secret://FAKE_ONE"],
         sealed_secrets=_seal,
         sealed_names=["FAKE_ONE"],
     )
     submitted = client.update_deployment.call_args.args[1]
-    assert "APP_VALUE=x" in submitted and "ac-secret://" not in submitted
+    assert "NEW=ac-secret://FAKE_ONE" in submitted
 
 
 def test_update_checks_the_submitted_sdl_not_a_replaced_file(client, tmp_path, monkeypatch):
@@ -253,6 +259,41 @@ def test_update_checks_the_submitted_sdl_not_a_replaced_file(client, tmp_path, m
     assert "EXTRA=x" in submitted and "EXTRA=ac-secret://" not in submitted
 
 
+def test_update_refuses_when_the_reference_is_removed_after_the_read(
+    client, tmp_path, monkeypatch
+):
+    """The conflict check is bound to the one read of the file: a writer removes the
+    reference from the file after the read, but the update is still refused, because the
+    read text carries it and the --env value takes its place."""
+    path = _file(tmp_path)
+    shrunk = SDL.replace("      - APP_VALUE=ac-secret://FAKE_ONE\n", "")
+
+    class _SwappingPath:
+        def __init__(self, p):
+            self._real = pathlib.Path(p)
+
+        def __fspath__(self):
+            return str(self._real)
+
+        def exists(self):
+            return self._real.exists()
+
+        def read_text(self):
+            return shrunk
+
+    monkeypatch.setattr(dp, "Path", _SwappingPath)
+    with pytest.raises(RuntimeError) as caught:
+        dp.update(
+            "42",
+            path,
+            env_vars=["APP_VALUE=x"],
+            sealed_secrets=_seal,
+            sealed_names=["FAKE_ONE"],
+        )
+    assert str(caught.value) == _ENV
+    client.update_deployment.assert_not_called()
+
+
 _TOGETHER = "sealed_secrets and sealed_names must be given together; no update submitted"
 _UNLISTED = "the SDL references a secret that sealed_names does not list; no update submitted"
 _ENV = "an --env name is also a sealed secret; no update submitted"
@@ -274,6 +315,11 @@ _OTHER_SDL = "sealed_secrets is bound to a different SDL text; no update submitt
         (
             SDL,
             {"env_vars": ["FAKE_ONE=x"], "sealed_secrets": _seal, "sealed_names": ["FAKE_ONE"]},
+            _ENV,
+        ),
+        (
+            SDL,
+            {"env_vars": ["APP_VALUE=x"], "sealed_secrets": _seal, "sealed_names": ["FAKE_ONE"]},
             _ENV,
         ),
         (SDL, {"sealed_secrets": PLAIN_MAP, "sealed_names": ["FAKE_ONE"]}, _SHAPE),
@@ -314,6 +360,16 @@ _OTHER_SDL = "sealed_secrets is bound to a different SDL text; no update submitt
             },
             _SHAPE,
         ),
+        (
+            SDL,
+            {
+                "sealed_secrets": _seal_parts(
+                    {"alg": "ECDH-ES+A128KW", "enc": "A256GCM"}, "", MARK, MARK, MARK
+                ),
+                "sealed_names": ["FAKE_ONE"],
+            },
+            _SHAPE,
+        ),
         (SDL, {"sealed_secrets": _seal("other"), "sealed_names": ["FAKE_ONE"]}, _OTHER_SDL),
     ],
     ids=[
@@ -322,12 +378,14 @@ _OTHER_SDL = "sealed_secrets is bound to a different SDL text; no update submitt
         "unlisted-env-reference",
         "unlisted-registry-reference",
         "env-uses-a-sealed-name",
+        "env-replaces-a-reference",
         "plain-map",
         "unreadable-header",
         "header-without-enc",
         "header-is-an-empty-object",
         "body-not-base64url",
         "empty-key-with-wrapping-alg",
+        "empty-key-with-ecdh-es-key-wrap",
         "other-sdl",
     ],
 )
