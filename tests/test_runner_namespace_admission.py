@@ -66,8 +66,10 @@ def probe_env(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kw):
         calls.append((list(cmd), kw))
-        # unshare is keyed by its flag; the exec-tmp script by its path.
+        # unshare is keyed by its flag; the exec-tmp script by its name prefix.
         key = cmd[1] if len(cmd) > 1 and cmd[0] == "unshare" else cmd[0]
+        if os.path.basename(key).startswith(rna.EXEC_TMP_SCRIPT):
+            key = rna.EXEC_TMP_SCRIPT
         if key in state["raise"]:
             raise state["raise"][key]
         return subprocess.CompletedProcess(cmd, state["returncode"].get(key, 0))
@@ -126,6 +128,11 @@ def probe_env(monkeypatch, tmp_path):
     monkeypatch.setattr(rna, "_workspace_free_bytes", lambda: state["disk"], raising=False)
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     return SimpleNamespace(state=state, calls=calls, tmpdir=str(tmp_path))
+
+
+def _exec_scripts(probe_env) -> list[str]:
+    """The exec-tmp scripts the probes ran, in order."""
+    return [cmd[0] for cmd, _ in probe_env.calls if cmd[0] != "unshare"]
 
 
 # --------------------------------------------------------------------------
@@ -241,10 +248,9 @@ class TestProbe:
             assert kw["timeout"] == rna.PROBE_TIMEOUT_S
         # exec-tmp is a real exec test: one script, written into TMPDIR,
         # run, and deleted again.
-        script = os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
-        assert [cmd for cmd, _ in probe_env.calls if cmd[0] != "unshare"] == [[script]]
-        with pytest.raises(FileNotFoundError):
-            os.stat(script)
+        (script,) = _exec_scripts(probe_env)
+        assert os.path.dirname(script) == probe_env.tmpdir
+        assert os.listdir(probe_env.tmpdir) == []
 
     def test_every_need_reported_absent(self, probe_env):
         probe_env.state["returncode"] = {"-m": 1, "-U": 1}
@@ -255,9 +261,7 @@ class TestProbe:
         probe_env.state["socket_connect_error"] = ConnectionRefusedError("no docker daemon")
         probe_env.state["mem"] = 0
         probe_env.state["disk"] = 0
-        probe_env.state["raise"][os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)] = (
-            PermissionError("noexec mount")
-        )
+        probe_env.state["raise"][rna.EXEC_TMP_SCRIPT] = PermissionError("noexec mount")
         result = rna.probe_runner()
         assert set(result.needs) == {
             "mount-namespace",
@@ -334,22 +338,27 @@ class TestProbe:
         # TMPDIR, run it with a short timeout, delete it.
         result = rna.probe_runner()
         assert result.tmpdir_executable is True
-        script = os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
-        assert [cmd for cmd, _ in probe_env.calls if cmd[0] != "unshare"] == [[script]]
-        with pytest.raises(FileNotFoundError):
-            os.stat(script)
+        (script,) = _exec_scripts(probe_env)
+        assert os.path.dirname(script) == probe_env.tmpdir
+        assert os.listdir(probe_env.tmpdir) == []
+
+    def test_each_probe_runs_its_own_script_name(self, probe_env):
+        assert rna.probe_runner().tmpdir_executable is True
+        assert rna.probe_runner().tmpdir_executable is True
+        first, second = _exec_scripts(probe_env)
+        assert first != second
+        assert os.listdir(probe_env.tmpdir) == []
 
     def test_the_exec_tmp_script_is_executable_and_says_exit_zero(self, probe_env, monkeypatch):
         # The pinned shape of the real exec test: the script that is run must
         # be the one written, 0700 (never 0600), with a shebang and exit 0.
         seen = {}
-        script = os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
         inner = rna.subprocess.run
 
         def spy_run(cmd, **kw):
-            if list(cmd) == [script]:
-                seen["mode"] = os.stat(script).st_mode & 0o777
-                with open(script, encoding="ascii") as fh:
+            if cmd[0] != "unshare":
+                seen["mode"] = os.stat(cmd[0]).st_mode & 0o777
+                with open(cmd[0], encoding="ascii") as fh:
                     seen["content"] = fh.read()
             return inner(cmd, **kw)
 
@@ -371,30 +380,42 @@ class TestProbe:
         monkeypatch.setenv("TMPDIR", str(tmp_path / "no-such-dir"))
         assert rna.probe_runner().tmpdir_executable is False
 
-    def test_a_planted_file_or_symlink_at_the_script_path_is_absent_and_untouched(
-        self, probe_env, tmp_path
+    @pytest.mark.parametrize("kind", ["file", "symlink"])
+    def test_a_leftover_script_blocks_no_later_probe_and_is_untouched(
+        self, probe_env, tmp_path, kind
     ):
-        # A shared TMPDIR: whatever already sits at the probe's path must not be
-        # written through (a symlink would point the write at another file).
-        target = tmp_path / "victim"
+        # A killed probe can leave its script in a reused TMPDIR, and a shared
+        # one can hold a planted file: neither makes a later probe fail, and
+        # neither is written through (a symlink would point the write at
+        # another file).
+        leftover = tmp_path / rna.EXEC_TMP_SCRIPT
+        target = tmp_path / "victim" if kind == "symlink" else leftover
         target.write_text("keep\n")
-        os.symlink(target, os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT))
-        assert rna.probe_runner().has("exec-tmp") is False
+        if kind == "symlink":
+            leftover.symlink_to(target)
+        before = sorted(os.listdir(probe_env.tmpdir))
+        assert rna.probe_runner().has("exec-tmp") is True
+        assert rna.probe_runner().has("exec-tmp") is True
         assert target.read_text() == "keep\n"
+        assert leftover.is_symlink() is (kind == "symlink")
+        assert sorted(os.listdir(probe_env.tmpdir)) == before
 
     def test_an_exec_tmp_that_cannot_run_is_absent(self, probe_env):
         # Any error of the real exec test is absent: a noexec-style
-        # permission error, a timeout, a non-zero exit.
-        script = os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)
+        # permission error, a timeout, a non-zero exit. The script is removed
+        # each time.
+        script = rna.EXEC_TMP_SCRIPT
         for failure in (
             {script: PermissionError("noexec mount")},
             {script: subprocess.TimeoutExpired(script, rna.PROBE_TIMEOUT_S)},
         ):
             probe_env.state["raise"] = dict(failure)
             assert rna.probe_runner().tmpdir_executable is False
+            assert os.listdir(probe_env.tmpdir) == []
         probe_env.state["raise"] = {}
         probe_env.state["returncode"] = {script: 1}
         assert rna.probe_runner().tmpdir_executable is False
+        assert os.listdir(probe_env.tmpdir) == []
 
 
 class TestFreeMemoryBytes:
@@ -614,9 +635,7 @@ class TestLeaseStorage:
         assert "have exec-tmp" in capsys.readouterr().out
 
     def test_require_exec_tmp_refuses_when_the_runner_cannot(self, probe_env, capsys):
-        probe_env.state["raise"][os.path.join(probe_env.tmpdir, rna.EXEC_TMP_SCRIPT)] = (
-            PermissionError("noexec mount")
-        )
+        probe_env.state["raise"][rna.EXEC_TMP_SCRIPT] = PermissionError("noexec mount")
         code = rna.main(["probe", "--require", "exec-tmp"])
         assert code == rna.REFUSAL_EXIT
         assert "missing: exec-tmp" in capsys.readouterr().err
@@ -1045,6 +1064,68 @@ class TestUnreadableJobs:
         assert f"NOT CHECKED: {reason}" in capsys.readouterr().out
 
 
+def _steps_job(*steps: str) -> str:
+    """One job, 'junk', with each step given in YAML flow style."""
+    return "  junk:\n    steps:\n" + "".join(f"      - {step}\n" for step in steps)
+
+
+# Steps with a value the scan cannot read as text.
+_UNREADABLE_STEPS = [
+    "{run: 42}",
+    "{run: true}",
+    "{run: }",
+    "{run: {a: b}}",
+    "{run: [pytest -q, 42]}",
+    "{command: 42}",
+    "{command: [pytest -q, 42]}",
+    "{uses: org/repo@v1, with: 42}",
+    "{uses: org/repo@v1, with: {script: [a, b]}}",
+    "{uses: org/repo@v1, with: {script: {a: b}}}",
+    "42",
+    "[pytest -q]",
+]
+
+
+class TestUnreadableSteps:
+    """A step value that is not text was skipped and the file still read as
+    checked. It is NOT CHECKED, unless a finding refuses the file."""
+
+    @pytest.mark.parametrize("step", _UNREADABLE_STEPS)
+    @pytest.mark.parametrize("clean", ["", _build_job("pytest -q")])
+    def test_an_unreadable_step_without_a_finding_exits_four(
+        self, monkeypatch, capsys, step, clean
+    ):
+        assert _scan_cli(monkeypatch, "jobs:\n" + _steps_job("run: ls", step) + clean) == 4
+        out = capsys.readouterr().out
+        assert "NOT CHECKED: job 'junk' step 2 cannot be read as text" in out
+
+    @pytest.mark.parametrize("step", _UNREADABLE_STEPS)
+    @pytest.mark.parametrize("junk_first", [True, False])
+    def test_a_finding_beside_an_unreadable_step_is_refused(
+        self, monkeypatch, capsys, step, junk_first
+    ):
+        steps = [step, "run: docker build ."]
+        text = "jobs:\n" + _steps_job(*(steps if junk_first else reversed(steps)))
+        assert _scan_cli(monkeypatch, text) == 3
+        assert f"'junk' step {2 if junk_first else 1}" in capsys.readouterr().err
+
+    def test_a_finding_in_a_list_with_an_unreadable_item_is_refused(self, monkeypatch):
+        text = "jobs:\n" + _steps_job("{run: [42, docker build .]}")
+        assert _scan_cli(monkeypatch, text) == 3
+
+    @pytest.mark.parametrize(
+        "step",
+        [
+            "{uses: org/repo@v1}",
+            # GitHub passes every scalar input to the action as a string.
+            "{uses: org/repo@v1, with: {ref: main, fetch-depth: 0, clean: false, token: }}",
+            "{run: [pytest -q, ruff check .]}",
+        ],
+    )
+    def test_a_readable_step_is_checked(self, monkeypatch, step):
+        assert _scan_cli(monkeypatch, "jobs:\n" + _steps_job(step)) == 0
+
+
 class TestScanBounds:
     """Alias fan-out makes a small file mean a huge scan: every step visited
     and every character of run text counts, and past a cap the scan stops."""
@@ -1082,6 +1163,19 @@ class TestScanBounds:
         # 20 steps, each with the same 1000 items that are not even text.
         text = "r: &r [" + "0, " * 999 + "0]\njobs:\n  work:\n    steps:\n"
         scan = rna.scan_workflow(text + "      - run: *r\n" * 20)
+        assert not scan.checked
+        assert "too large to scan" in scan.not_checked_reason
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("command", "[" + "ls, " * 999 + "ls]"),
+            ("with", "{" + ", ".join(f"k{n}: 0" for n in range(1000)) + "}"),
+        ],
+    )
+    def test_the_items_of_a_command_list_and_of_with_count_too(self, key, value):
+        text = f"v: &v {value}\njobs:\n  work:\n    steps:\n" + f"      - {key}: *v\n" * 20
+        scan = rna.scan_workflow(text)
         assert not scan.checked
         assert "too large to scan" in scan.not_checked_reason
 
@@ -1360,7 +1454,25 @@ class TestHostedJobsAreNotPoolJobs:
 
     @pytest.mark.parametrize(
         "runs_on",
-        ["ubuntu-latest", "ubuntu-24.04", "[ubuntu-latest]", "windows-latest", "macos-14"],
+        [
+            "ubuntu-latest",
+            "ubuntu-24.04",
+            "ubuntu-22.04",
+            "ubuntu-24.04-arm",
+            "ubuntu-22.04-arm",
+            "windows-latest",
+            "windows-2025",
+            "windows-2022",
+            "macos-latest",
+            "macos-latest-large",
+            "macos-latest-xlarge",
+            "macos-15",
+            "macos-15-large",
+            "macos-15-xlarge",
+            "macos-14",
+            "macos-13",
+            "[ubuntu-latest]",
+        ],
     )
     def test_every_hosted_label_is_skipped(self, runs_on):
         scan = rna.scan_workflow(
@@ -1384,6 +1496,26 @@ class TestHostedJobsAreNotPoolJobs:
         )
         assert [use.tool for use in scan.findings] == ["docker"]
 
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            "ubuntu-foo",
+            "ubuntu-akash",
+            "ubuntu-latest-gpu",
+            "ubuntu-latest-large",
+            "windows-pool",
+            "macos-pool",
+            "[ubuntu-latest, ubuntu-foo]",
+        ],
+    )
+    def test_a_custom_label_that_looks_hosted_is_scanned(self, runs_on):
+        # The pool registers whatever label its caller gives, so an OS prefix
+        # does not make a label GitHub's: only the exact hosted names do.
+        scan = rna.scan_workflow(
+            f"jobs:\n  s:\n    runs-on: {runs_on}\n    steps:\n      - run: docker build .\n"
+        )
+        assert [use.tool for use in scan.findings] == ["docker"]
+
     def test_a_job_with_no_runs_on_is_scanned(self):
         scan = rna.scan_workflow("jobs:\n  s:\n    steps:\n      - run: docker build .\n")
         assert [use.tool for use in scan.findings] == ["docker"]
@@ -1399,8 +1531,8 @@ class TestScanBoundsOutsideTheStepLoop:
         assert rna._runs_on_hosted(["ubuntu-latest"] * 20)
         assert not rna._runs_on_hosted(["ubuntu-latest"] * 21)
 
-    def test_a_label_over_one_hundred_chars_is_not_hosted(self):
-        assert rna._runs_on_hosted("ubuntu-" + "a" * 93)
+    def test_a_long_label_is_not_hosted(self):
+        assert not rna._runs_on_hosted("ubuntu-" + "a" * 93)
         assert not rna._runs_on_hosted("ubuntu-" + "a" * 94)
 
     def test_aliased_hosted_jobs_past_the_cap_are_not_checked(self):
