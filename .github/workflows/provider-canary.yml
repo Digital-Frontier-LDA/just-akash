@@ -550,6 +550,51 @@ jobs:
             --details details.json --akash-providers "$AKASH_PROVIDERS" \
             --targets targets.json
 
+      # just-akash-v1x: a bound intent is declared with a finite max_hours measured from
+      # the lease's CREATION, so a canary that simply keeps running ages out of its own
+      # intent on schedule, and the ledger reports it as exceeding its intent for a lease
+      # doing exactly what it was declared to do. The deploy step above only declares
+      # intents it creates itself, so THIS step renews the bound intent for EVERY live
+      # canary on EVERY run, a non-deploying run included: the old bound intent is
+      # closed, a fresh one is registered at the lease's current age plus horizon (never
+      # past the ledger's per-lease limit) and bound to the same dseq. A canary at or
+      # past the limit is not renewed -- no renewal reaches past it -- and is reported
+      # as needing replacement instead.
+      #
+      # WARN MODE BY DEFAULT, the same rule as the deploy step's intent calls: a ledger
+      # failure is logged and the run goes on, and without the client secret the command
+      # is inert. Deliberately NO `if:` gate: a skipped renewal is the invisible skip
+      # this workflow has been burned by before, and the collection below must still run
+      # so the telemetry this job exists to publish is never held hostage by the ledger.
+      - name: Renew the bound intent for every live canary
+        run: |
+          set -euo pipefail
+          # ABSENT INPUT IS NOT EVIDENCE OF HEALTH: without targets.json the live
+          # canaries have not been resolved, so say so rather than reading "nothing to
+          # renew" off an absent file.
+          if [ ! -f targets.json ]; then
+            echo "::error::targets.json was never written, so the live canaries could not be read - no intents renewed this run"
+            exit 0
+          fi
+          # Live canaries only, off the targets the resolve steps just wrote.
+          dseqs="$(python3 -c 'import json; ts=json.load(open("targets.json")); print(" ".join(t["dseq"] for t in ts.values() if t.get("live") and t.get("dseq")))')"
+          if [ -z "$dseqs" ]; then
+            echo "no live canary in targets.json - nothing to renew"
+            exit 0
+          fi
+          owner=""
+          owner="$(python3 -c 'import json;print(json.load(open("credit.json")).get("account",""))' 2>/dev/null)" || owner=""
+          if [ -z "$owner" ]; then
+            echo "::warning::no owner address in credit.json - canary intents will not be renewed this run"
+            exit 0
+          fi
+          # $dseqs is deliberately unquoted: whitespace-separated digits, nothing else.
+          uv run python -m just_akash.lease_intent renew \
+            --owner "$owner" \
+            --dseq $dseqs \
+            --reason "just-akash persistent provider canary: liveness + ingress telemetry (provider-canary.yml); renewed on every run" \
+            --bead just-akash-v1x
+
       # An unreachable canary is the MEASUREMENT, so this step must not fail the run —
       # collect.py exits 0 on an outage by design. If it failed here the file would never
       # be published and we would lose the very reading we came for.

@@ -10,6 +10,10 @@ console-2). This module is the just-akash writer:
   bind     POST /api/v1/lease-intents/{id}/bind   once the deploy printed its dseq
   abandon  POST /api/v1/lease-intents/{id}/close  the deploy did not happen (-> abandoned)
   close    POST /api/v1/lease-intents/by-dseq/{dseq}/close   the deployment was closed
+  renew    close + create + bind              every canary run extends the bound intent of a
+                                              live canary (just-akash-v1x); at or past the
+                                              per-lease limit it reports the canary as
+                                              needing replacement instead
   backfill   register + bind leases that already run (the three canaries above)
 
 CREDENTIAL. Keycloak machine client `just-akash-lease-intent` (Akash-Console #1147), realm
@@ -287,6 +291,38 @@ def act_per_day(price_uact_per_block: float) -> float:
     return price_uact_per_block * BLOCKS_PER_DAY / 1e6
 
 
+def renew_limits(
+    *,
+    created_height: int,
+    latest_height: int,
+    price_uact_per_block: float,
+    horizon_h: float = DEFAULT_HORIZON_H,
+) -> dict:
+    """Renewal plan for a lease that already runs.
+
+    The same arithmetic as a backfill -- age plus horizon, rounded up, spend at the lease's
+    rate over those hours with SPEND_HEADROOM -- plus the verdict a backfill does not need:
+    when the requested max_hours would exceed Flynn's FLYNN_MAX_HOURS cap (measured from the
+    lease's CREATION), no renewal can reach past the wall, so the answer is
+    `needs_replacement`, not a number. A canary at or past the limit needs replacing, and
+    saying so is not a ledger failure: the lease still runs, and the replacement is a
+    human decision (just-akash-v1x).
+    """
+    if latest_height < created_height:
+        raise IntentError("latest height is below the lease's created height")
+    age_h = (latest_height - created_height) * BLOCK_TIME_S / 3600.0
+    max_hours = math.ceil(age_h + horizon_h)
+    if max_hours > FLYNN_MAX_HOURS:
+        return {"status": "needs_replacement", "age_h": age_h}
+    spend = act_per_day(price_uact_per_block) * max_hours / 24.0 * SPEND_HEADROOM
+    return {
+        "status": "renew",
+        "age_h": age_h,
+        "max_hours": float(max_hours),
+        "max_spend_act": max(math.ceil(spend * 100) / 100.0, 0.01),
+    }
+
+
 def backfill_limits(
     *,
     created_height: int,
@@ -296,15 +332,19 @@ def backfill_limits(
 ) -> tuple[float, float]:
     """(max_hours, max_spend_act) for a lease that already runs: its chain age plus the
     horizon, and the spend that rate implies over those hours with SPEND_HEADROOM. Rounded
-    UP, so the cap is never below what the lease has already used."""
-    if latest_height < created_height:
-        raise IntentError("latest height is below the lease's created height")
-    age_h = (latest_height - created_height) * BLOCK_TIME_S / 3600.0
-    max_hours = math.ceil(age_h + horizon_h)
-    if max_hours > FLYNN_MAX_HOURS:
-        raise IntentError(f"age {age_h:.0f} h + horizon exceeds Flynn's {FLYNN_MAX_HOURS:g} h cap")
-    spend = act_per_day(price_uact_per_block) * max_hours / 24.0 * SPEND_HEADROOM
-    return float(max_hours), max(math.ceil(spend * 100) / 100.0, 0.01)
+    UP, so the cap is never below what the lease has already used. REFUSES a lease whose
+    age plus horizon would exceed Flynn's cap: that one needs replacing, not extending."""
+    plan = renew_limits(
+        created_height=created_height,
+        latest_height=latest_height,
+        price_uact_per_block=price_uact_per_block,
+        horizon_h=horizon_h,
+    )
+    if plan["status"] == "needs_replacement":
+        raise IntentError(
+            f"age {plan['age_h']:.0f} h + horizon exceeds Flynn's {FLYNN_MAX_HOURS:g} h cap"
+        )
+    return plan["max_hours"], plan["max_spend_act"]
 
 
 # ── chain reads for backfill (public REST, no credential) ──────────────────────────────────
@@ -414,6 +454,19 @@ def main(argv: list[str] | None = None, *, transport: Transport = _urlopen) -> i
     x = sub.add_parser("close", help="the deployment was closed")
     x.add_argument("--dseq", required=True)
     x.add_argument("--reason", default="deployment closed")
+    r = sub.add_parser(
+        "renew", help="renew the bound intent of leases that already run (every canary run)"
+    )
+    r.add_argument("--owner", required=True)
+    r.add_argument("--dseq", required=True, nargs="+")
+    r.add_argument("--reason", required=True)
+    r.add_argument("--horizon-hours", type=float, default=DEFAULT_HORIZON_H)
+    r.add_argument(
+        "--group-prefix",
+        default="just-akash-canary",
+        help="refuse a lease whose group name does not start with this",
+    )
+    r.add_argument("--bead")
     f = sub.add_parser("backfill", help="register + bind leases that already run")
     f.add_argument("--owner", required=True)
     f.add_argument("--dseq", required=True, nargs="+")
@@ -469,6 +522,64 @@ def main(argv: list[str] | None = None, *, transport: Transport = _urlopen) -> i
         elif args.cmd == "close":
             if ledger.close(args.dseq, args.reason):
                 _log(f"intent for {args.dseq} closed")
+        elif args.cmd == "renew":
+            # just-akash-v1x: a run that deploys nothing still ages its canaries. Renew the
+            # bound intent for each live canary: close the old one (404 is normal --
+            # nothing bound yet), register a fresh one at the lease's current age plus
+            # horizon (never past Flynn's per-lease limit), and bind it to the same dseq.
+            # At or past the limit a renewal cannot reach, so the canary is reported as
+            # needing replacement instead and is left running for that decision.
+            wallet = WALLET_LABELS.get(args.owner)
+            if not wallet:
+                return _fail("the owner is not one of our Console wallets")
+            bad = [d for d in args.dseq if not _DSEQ.fullmatch(d)]
+            if bad:
+                return _fail(f"not a dseq: {bad}")
+            rc = 0
+            for dseq in args.dseq:
+                try:
+                    lease = read_lease(args.owner, dseq, transport=transport)
+                    if not lease["group_name"].startswith(args.group_prefix):
+                        raise IntentError(
+                            f"{dseq}: group {lease['group_name']!r} is not a "
+                            f"{args.group_prefix} lease"
+                        )
+                    plan = renew_limits(
+                        created_height=lease["created_height"],
+                        latest_height=lease["latest_height"],
+                        price_uact_per_block=lease["price"],
+                        horizon_h=args.horizon_hours,
+                    )
+                    if plan["status"] == "needs_replacement":
+                        _log(
+                            f"{dseq}: needs replacement - age {plan['age_h']:.0f} h is at or "
+                            f"past Flynn's {FLYNN_MAX_HOURS:g} h cap; the bound intent is not renewed"
+                        )
+                        continue
+                    ledger.close(dseq, "renewing the bound intent")
+                    doc = intent_doc(
+                        reason=args.reason,
+                        wallet=wallet,
+                        max_hours=plan["max_hours"],
+                        group_name=lease["group_name"],
+                        max_spend_act=plan["max_spend_act"],
+                        bead=args.bead,
+                        **ci_context(),
+                    )
+                    iid = ledger.create(doc)
+                    try:
+                        ledger.bind(iid, dseq)
+                    except IntentError:
+                        # never leave a requested intent behind for a lease it does not name
+                        ledger.abandon(iid, f"renew bind of {dseq} failed")
+                        raise
+                    _log(
+                        f"{dseq}: intent {iid} renewed "
+                        f"({plan['max_hours']:g} h, {plan['max_spend_act']:g} ACT)"
+                    )
+                except IntentError as e:
+                    rc = max(rc, _fail(f"{dseq}: {e}"))
+            return rc
         elif args.cmd == "backfill":
             wallet = WALLET_LABELS.get(args.owner)
             if not wallet:

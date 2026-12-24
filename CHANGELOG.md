@@ -24,6 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A lease request leaves out `manifest` when it is not known (an adopted deployment); the Console uses the definition it recorded.
 - The e2e and smoke callers let a paid create run for 660s (was 300s and 420s), so they do not kill it during the read-back.
 
+### Fixed (canary lease intent)
+
+- **Every provider-canary run renews the bound lease intent of each live canary (just-akash-v1x).** The intent was registered and bound only when a canary was deployed, so a canary that simply kept running aged out of the max_hours it had been declared with, and the ledger reported it as exceeding its intent on schedule. A new `lease_intent renew` step runs on every run -- including runs that deploy nothing -- closes the canary's old bound intent and registers and binds a fresh one with `max_hours = ceil(age + horizon)` measured from the lease's creation, never past the ledger's per-lease limit, at the lease's own rate. A canary at or past that limit is not renewed: no renewal can reach past it, so it is reported as needing replacement instead.
+
 ### Security (inject)
 
 - `deploy`, `update` and `inject`: on runs that pass `--env` or `--env-file`, error, log and traceback text that could carry input is withheld (the HTTP status, our code and the DSEQ are still shown). YAML errors give line and column only. `inject`'s errors name the position or the option, and it no longer prints the output of its remote directory command. Receipts store only transaction ids of exactly 64 hex characters.
