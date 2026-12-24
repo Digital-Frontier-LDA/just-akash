@@ -159,6 +159,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   means the probe is required. The file is parsed as data by a `yaml.SafeLoader` subclass that
   refuses merge keys; text over 1,000,000 characters, brackets nested over 100 deep, and a scan
   over 10,000 steps or 2,000,000 characters of run text are not checked.
+- The admission scan reads run steps with a small shell reader, so quoting, launcher options,
+  groups, substitutions, redirections, case arms and function bodies neither hide a tool nor
+  refuse plain text; shell text it cannot read is not checked, exit 4 (just-akash-0pul).
 
 ### Fixed
 

@@ -5,16 +5,17 @@ The pool's runners sit in the initial user namespace with no CAP_SYS_ADMIN:
 storage) can grant the capability. Three checks: `check_declared` (a, before
 any lease, no network), `probe_runner` (b, first in the lease, each need by
 a direct check with a short timeout), `scan_workflow` (c, one text rule: a
-tool word counts only as the first word of a simple command). The resource
+tool word counts only as the command word of a simple command). The resource
 needs memory, disk and exec-tmp are the exception: the job's SDL profile
 decides them, so `check_declared` admits them (memory:8G and disk:20G
 carry a byte amount) and the in-lease probe verifies — free memory, free
 workspace disk, and a real exec test in TMPDIR (an os.access on the
 directory would pass on a noexec mount).
 
-The text rule (c) is a hint and can miss a need: a tool inside a script,
-`sh -c`, `eval`, quoting. The in-lease probe (b) is the proof, and the
-wiring will run it for every job, whatever the scan said. Exits: 0 checked
+The text rule (c) is a hint and can miss a need: a tool inside a script, a
+command held in a variable, a launcher it does not list. Shell text it cannot
+read is not checked, never passed. The in-lease probe (b) is the proof, and
+the wiring will run it for every job, whatever the scan said. Exits: 0 checked
 and nothing found (or every required need present), 2 bad input, 3 refused,
 4 not checked, which means 'probe required'.
 """
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import os
 import re
 import shutil
@@ -30,7 +32,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 
 import yaml
@@ -388,91 +390,611 @@ def probe_runner() -> ProbeResult:
     )
 
 
-#: (c) The simple-command separators: newlines, `;`, `&&`, `||`, `|`, `|&`,
-#: and a single '&' — but never the '&' inside 2>&1, >& or &> (a '>' on
-#: either side makes it a redirect, not a separator).
-_SIMPLE_COMMAND_SPLIT = re.compile(r"&&|\|\||\|&|\||(?<!>)&(?![>])|[;\n]")
-_ASSIGN_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-_LAUNCHERS = frozenset({"sudo", "env", "exec", "command", "time", "nohup"})
-#: Words that can sit before the first word of a simple command without
-#: being that word: shell metachars and the shell's control words.
-_SKIP_WORDS = frozenset({"(", "{", "!", "then", "do", "else", "elif", "if", "while", "until"})
+#: (c) How deep groups, substitutions, expansions and case bodies may nest
+#: before the shell reader gives up (NOT CHECKED).
+MAX_SHELL_NESTING = 20
+#: Runs of characters with no meaning of their own to the reader, per context.
+_PLAIN_RUN = re.compile(r"[^ \t\r\n\\'\"`$<>|&;()]+")
+_QUOTED_RUN = re.compile(r"[^\"\\$`]+")
+_PARAMETER_RUN = re.compile(r"[^}'\"\\$`]+")
+#: '${name/...}', '#', '%', '^' and ',' take a pattern, where quotes are quotes even
+#: inside double quotes; in a default ('${name:-it's}') they are plain characters.
+_PATTERN_EXPANSION = re.compile(r"\$\{!?[A-Za-z0-9_@*]+(?:\[[^\]}]*\])?[/#%^,]")
+_ARITHMETIC_RUN = re.compile(r"[^()'\"\\$`]+")
+_ANSI_QUOTED = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
+_BACKTICKS = re.compile(r"`((?:[^`\\]|\\.)*)`", re.DOTALL)
+#: A redirection operator with its file descriptor; group 1 is None for '&>'.
+_REDIRECT = re.compile(
+    r"(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(<<<|<<-?|<>|>>|>\||[<>]&|[<>](?!\())|&>>?"
+)
+_OPERATOR = re.compile(r";;&|;;|;&|&&|\|\||\|&|[|&;()]")
+_EMPTY_PARENTHESES = re.compile(r"[ \t]*\([ \t]*\)")
+_TEST_END = re.compile(r"\]\](?=[ \t\r\n;&|)]|$)")
+_ASSIGN_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
+#: The shell's control words: a command can follow each of them.
+_SKIP_WORDS = frozenset(
+    {"{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done"}
+)
+#: Commands that run text given to them; a tool named in it cannot be judged.
+_TEXT_RUNNERS = frozenset({"sh", "bash", "dash", "ksh", "zsh", "eval", "trap", "coproc"})
 
 
-def _skip_assignment(words: list[str], i: int) -> int:
-    """Past one leading VAR=value word. A quoted value may hold spaces
-    ('FOO="a b"'), so the words up to and including the closing quote are
-    part of the value, not command words."""
-    word = words[i]
-    value = word.split("=", 1)[1]
-    i += 1
-    quote = None
-    if value.startswith('"'):
-        quote = '"'
-        if len(value) > 1 and value.endswith('"') and not value.endswith('\\"'):
-            return i
-    elif value.startswith("'"):
-        quote = "'"
-        if len(value) > 1 and value.endswith("'"):
-            return i
-    if quote is None:
-        return i
-    while i < len(words) and quote not in words[i]:
-        i += 1
-    return i + 1
+def _options(names: str) -> frozenset[str]:
+    return frozenset(names.split())
 
 
-def _first_command_word(words: list[str]) -> str | None:
-    """The first word of the simple command, or None. Skips '(' '{' '!' and
-    the control words, leading VAR=value words (a quoted value may hold
-    spaces), the launchers and their option words, and, for env,
-    VAR=value words."""
-    i = 0
-    after_launcher = False
-    while i < len(words):
-        word = words[i]
-        if word in _SKIP_WORDS:
-            after_launcher = False
-            i += 1
-            continue
-        if word in _LAUNCHERS:
-            after_launcher = True
-            i += 1
-            continue
-        # A VAR=value word is never the tool: the leading ones, and the
-        # ones a launcher (env) may carry; a quoted value may hold spaces.
-        if _ASSIGN_WORD.match(word):
-            i = _skip_assignment(words, i)
-            continue
-        if word.startswith("-") and after_launcher:
-            i += 1
-            continue
-        break
-    if i >= len(words):
-        return None
-    return words[i]
+#: The launchers: the options that stand alone, and those that take a value (the
+#: next word, unless it is attached). Any other option cannot be read: whether the
+#: next word is its value or the command is unknown.
+_LAUNCHER_OPTIONS: Mapping[str, tuple[frozenset[str], frozenset[str]]] = {
+    "sudo": (
+        _options(
+            "-A -B -E -H -K -N -P -S -V -b -e -i -k -l -n -s -v --askpass --background --bell "
+            "--edit --help --list --login --no-update --non-interactive --preserve-env "
+            "--preserve-groups --remove-timestamp --reset-timestamp --set-home --shell --stdin "
+            "--validate --version"
+        ),
+        _options(
+            "-C -D -R -T -U -a -c -g -h -p -r -t -u --auth-type --chdir --chroot --close-from "
+            "--command-timeout --group --host --login-class --other-user --prompt --role --type "
+            "--user"
+        ),
+    ),
+    "env": (
+        _options(
+            "-0 -i -v --block-signal --debug --default-signal --help --ignore-environment "
+            "--ignore-signal --list-signal-handling --null --version"
+        ),
+        _options("-C -a -u --argv0 --chdir --unset"),
+    ),
+    "exec": (frozenset({"-c", "-l"}), frozenset({"-a"})),
+    "command": (frozenset({"-p"}), frozenset()),
+    "time": (
+        _options("-V -a -p -q -v --append --portability --quiet --verbose --version"),
+        _options("-f -o --format --output"),
+    ),
+    "nohup": (frozenset({"--help", "--version"}), frozenset()),
+}
+#: A tool word standing alone in text the reader does not run through itself.
+_TOOL_MENTION = re.compile(
+    r"(?<![\w.])(?<!\w-)(?:"
+    + "|".join(re.escape(tool) for tool in sorted(TOOL_NEEDS, key=len, reverse=True))
+    + r")(?![\w./-])"
+)
+
+
+class _UnreadableShell(Exception):
+    """The reader cannot go on: what follows could be a command or text."""
+
+
+@dataclass
+class _Word:
+    """One shell word with its quotes removed and its expansions as written."""
+
+    text: str
+    bare: int  # how many leading characters of text were neither quoted nor escaped
+
+
+@dataclass
+class _Command:
+    """What is known of the simple command being read."""
+
+    seen: bool = False  # its command word was read: the rest are arguments
+    is_for: bool = False
+    runs_text: bool = False  # an argument naming a tool may be run
+    launcher: str = ""
+    options: bool = False  # the launcher's options may still follow
+    value_next: bool = False  # the next word is a launcher option's value
+    duplicated: bool = False  # a '2>&1' came before the command word
+
+
+def _expression_end(text: str, pos: int) -> int:
+    """Where a GitHub expression ends (its strings may hold '}}'); -1 if never."""
+    quoted = False
+    while pos < len(text):
+        if text[pos] == "'":
+            quoted = not quoted
+        elif not quoted and text.startswith("}}", pos):
+            return pos + 2
+        pos += 1
+    return -1
+
+
+def _mask_expressions(text: str) -> tuple[str, str]:
+    """The text with each '${{ ... }}', which GitHub replaces before the shell
+    runs, as one shell variable; and why that failed, if it did."""
+    parts: list[str] = []
+    pos = 0
+    while (start := text.find("${{", pos)) >= 0:
+        end = _expression_end(text, start + 3)
+        if end < 0:
+            return "".join([*parts, text[pos:]]), "an expression that never closes"
+        parts += [text[pos:start], "${EXPRESSION}"]
+        pos = end
+    return "".join([*parts, text[pos:]]), ""
+
+
+class _ShellReader:
+    """Reads shell text once, left to right, and runs nothing. It collects the
+    tools that stand as a command word, those inside a substitution included.
+    Quoted text, comments, arguments and here-documents are never commands.
+    unread says why something could not be read: such text is never a pass."""
+
+    def __init__(self, text: str, tools: list[str], depth: int = 0) -> None:
+        self.text = text
+        self.tools = tools
+        self.depth = depth
+        self.pos = 0
+        self.unread = ""
+        self.here_documents: list[tuple[str, bool]] = []
+
+    def read(self) -> None:
+        try:
+            self._commands("")
+        except _UnreadableShell as exc:
+            self._note(str(exc))
+        if self.here_documents:
+            self._note("a here-document that never ends")
+
+    def _note(self, reason: str) -> None:
+        self.unread = self.unread or reason
+
+    @contextlib.contextmanager
+    def _nested(self) -> Iterator[None]:
+        if self.depth >= MAX_SHELL_NESTING:
+            raise _UnreadableShell("shell text nested too deeply")
+        self.depth += 1
+        yield
+        self.depth -= 1
+
+    def _at(self, expected: str) -> bool:
+        return self.text.startswith(expected, self.pos)
+
+    def _more(self) -> bool:
+        return self.pos < len(self.text)
+
+    def _skip_blanks(self) -> None:
+        while self._more():
+            if self._at("\\\n"):
+                self.pos += 2
+            elif self.text[self.pos] in " \t\r":
+                self.pos += 1
+            else:
+                return
+
+    def _skip_comment(self) -> None:
+        end = self.text.find("\n", self.pos)
+        self.pos = len(self.text) if end < 0 else end
+
+    def _skip_lines(self) -> None:
+        """Past blanks, newlines and comments."""
+        while True:
+            self._skip_blanks()
+            if self._at("\n"):
+                self.pos += 1
+            elif self._at("#"):
+                self._skip_comment()
+            else:
+                return
+
+    def _skip_here_documents(self) -> None:
+        """Past the bodies that start on this line. A body is data, unless the
+        command that reads it is a shell: one that names a tool is unread."""
+        for delimiter, tabs in self.here_documents:
+            start = self.pos
+            line = None
+            while line != delimiter:
+                if not self._more():
+                    self._note("a here-document that never ends")
+                    break
+                end = self.text.find("\n", self.pos)
+                end = len(self.text) if end < 0 else end
+                line = self.text[self.pos : end].rstrip("\r")
+                line = line.lstrip("\t") if tabs else line
+                self.pos = min(end + 1, len(self.text))
+            if _TOOL_MENTION.search(self.text, start, self.pos):
+                self._note("a here-document that names a tool")
+        self.here_documents = []
+
+    # -- words ------------------------------------------------------------
+
+    def _word(self) -> _Word:
+        """The word at pos, up to the blank or operator that ends it; an empty
+        one, with pos unmoved, when an operator is at pos."""
+        parts: list[str] = []
+        bare = -1
+        while self._more():
+            if run := _PLAIN_RUN.match(self.text, self.pos):
+                parts.append(run.group())
+                self.pos = run.end()
+                continue
+            if self._at("\\\n"):
+                self.pos += 2
+                continue
+            char = self.text[self.pos]
+            if char in "\\'\"" and bare < 0:
+                bare = sum(len(part) for part in parts)
+            if char == "\\":
+                parts.append(self.text[self.pos + 1 : self.pos + 2])
+                self.pos += 2
+            elif char == "'":
+                parts.append(self._single_quoted())
+            elif char == '"':
+                parts.append(self._double_quoted())
+            elif char == "$":
+                parts.append(self._dollar(quoted=False))
+            elif char == "`":
+                parts.append(self._backticks(quoted=False))
+            elif self._at("<(") or self._at(">("):
+                self.pos += 2
+                self._group(")")
+                parts.append("<()")
+            elif char == "(" and _ASSIGN_WORD.fullmatch("".join(parts)):
+                self._array()
+                parts.append("()")
+            else:
+                break
+        text = "".join(parts)
+        return _Word(text, len(text) if bare < 0 else bare)
+
+    def _single_quoted(self) -> str:
+        end = self.text.find("'", self.pos + 1)
+        if end < 0:
+            raise _UnreadableShell("a quote that never closes")
+        value = self.text[self.pos + 1 : end]
+        self.pos = end + 1
+        return value
+
+    def _double_quoted(self) -> str:
+        self.pos += 1
+        parts: list[str] = []
+        while self._more():
+            if run := _QUOTED_RUN.match(self.text, self.pos):
+                parts.append(run.group())
+                self.pos = run.end()
+                continue
+            char = self.text[self.pos]
+            if char == '"':
+                self.pos += 1
+                return "".join(parts)
+            if char == "\\":
+                escaped = self.text[self.pos + 1 : self.pos + 2]
+                if escaped != "\n":
+                    parts.append(escaped if escaped in '"\\$`' else "\\" + escaped)
+                self.pos += 2
+            elif char == "$":
+                parts.append(self._dollar(quoted=True))
+            else:
+                parts.append(self._backticks(quoted=True))
+        raise _UnreadableShell("a quote that never closes")
+
+    def _dollar(self, *, quoted: bool) -> str:
+        """An expansion; commands inside a substitution are read as commands."""
+        if self._at("$(("):
+            self.pos += 3
+            self._arithmetic()
+            return "$(())"
+        if self._at("$("):
+            self.pos += 2
+            self._group(")")
+            return "$()"
+        if self._at("${"):
+            return self._parameter(quoted=quoted)
+        if self._at("$'") and not quoted:
+            match = _ANSI_QUOTED.match(self.text, self.pos)
+            if match is None:
+                raise _UnreadableShell("a quote that never closes")
+            self.pos = match.end()
+            return match.group(1)
+        self.pos += 1
+        # A translated string is read as the double-quoted string after the dollar.
+        return "" if self._at('"') and not quoted else "$"
+
+    def _parameter(self, *, quoted: bool) -> str:
+        start = self.pos
+        plain_quotes = quoted and _PATTERN_EXPANSION.match(self.text, start) is None
+        self.pos += 2
+        with self._nested():
+            while self._more():
+                if run := _PARAMETER_RUN.match(self.text, self.pos):
+                    self.pos = run.end()
+                    continue
+                char = self.text[self.pos]
+                if char == "}":
+                    self.pos += 1
+                    break
+                if char == "\\":
+                    self.pos += 2
+                elif char == '"':
+                    self._double_quoted()
+                elif char == "'" and plain_quotes:
+                    self.pos += 1
+                elif char == "'":
+                    self._single_quoted()
+                elif char == "$":
+                    self._dollar(quoted=plain_quotes)
+                else:
+                    self._backticks(quoted=quoted)
+            else:
+                raise _UnreadableShell("an expansion that never closes")
+        return self.text[start : self.pos]
+
+    def _backticks(self, *, quoted: bool) -> str:
+        match = _BACKTICKS.match(self.text, self.pos)
+        if match is None:
+            raise _UnreadableShell("a substitution that never closes")
+        self.pos = match.end()
+        escaped = r'\\([`\\$"])' if quoted else r"\\([`\\$])"
+        with self._nested():
+            inner = _ShellReader(re.sub(escaped, r"\1", match.group(1)), self.tools, self.depth)
+            inner.read()
+        self._note(inner.unread)
+        return "``"
+
+    def _arithmetic(self) -> None:
+        """Past the '))' that ends an arithmetic expression, pos after its '(('.
+        '((' can also open two groups, whose commands this does not read."""
+        start = self.pos
+        still_open = 2
+        with self._nested():
+            while still_open:
+                if not self._more():
+                    raise _UnreadableShell("a parenthesis that never closes")
+                if run := _ARITHMETIC_RUN.match(self.text, self.pos):
+                    self.pos = run.end()
+                    continue
+                char = self.text[self.pos]
+                if char == "'":
+                    self._single_quoted()
+                elif char == '"':
+                    self._double_quoted()
+                elif char == "$":
+                    self._dollar(quoted=False)
+                elif char == "`":
+                    self._backticks(quoted=False)
+                elif char == "\\":
+                    self.pos += 2
+                else:
+                    self.pos += 1
+                    still_open += 1 if char == "(" else -1
+                    if still_open == 1 and char == ")" and not self._at(")"):
+                        self._note("a '((' that is not arithmetic")
+        if _TOOL_MENTION.search(self.text, start, self.pos):
+            self._note("a '((' that names a tool")
+
+    def _array(self) -> None:
+        """Past the '( ... )' of an array assignment: its words are values."""
+        self.pos += 1
+        with self._nested():
+            while True:
+                self._skip_lines()
+                if self._at(")"):
+                    self.pos += 1
+                    return
+                self._required_word("an array that cannot be read")
+
+    def _required_word(self, reason: str) -> _Word:
+        start = self.pos
+        word = self._word()
+        if self.pos == start:
+            raise _UnreadableShell(reason)
+        return word
+
+    # -- commands ---------------------------------------------------------
+
+    def _group(self, closer: str) -> str:
+        with self._nested():
+            return self._commands(closer)
+
+    def _commands(self, closer: str) -> str:
+        """Read commands up to closer: '' (the end of the text), ')', or 'case'
+        (the end of one case body). Returns what ended them."""
+        command = _Command()
+        while True:
+            self._skip_blanks()
+            if not self._more():
+                if closer:
+                    raise _UnreadableShell("a group, substitution or case that never closes")
+                return ""
+            if self._at("\n"):
+                self.pos += 1
+                self._skip_here_documents()
+                command = _Command()
+            elif self._at("#"):
+                self._skip_comment()
+            elif redirect := _REDIRECT.match(self.text, self.pos):
+                self.pos = redirect.end()
+                self._redirect(redirect.group(1), command)
+            elif operator := _OPERATOR.match(self.text, self.pos):
+                self.pos = operator.end()
+                found = operator.group()
+                if found == "(":
+                    self._open_parenthesis(command)
+                    continue
+                if found == closer:
+                    return found
+                if found in (";;", ";&", ";;&") and closer == "case":
+                    return found
+                if found in (")", ";;", ";&", ";;&"):
+                    self._note(f"a '{found}' that closes nothing")
+                command = _Command()
+            elif self._command_word(command, closer):
+                return "esac"
+
+    def _redirect(self, operator: str | None, command: _Command) -> None:
+        self._skip_blanks()
+        target = self._required_word("a redirection with no target").text
+        if operator in ("<<", "<<-"):
+            self.here_documents.append((target, operator == "<<-"))
+        elif operator == "<<<" and _TOOL_MENTION.search(target):
+            self._note("a here-string that names a tool")
+        elif operator in ("<&", ">&") and not command.seen:
+            command.duplicated = True
+
+    def _open_parenthesis(self, command: _Command) -> None:
+        """A '(' where no word is being read: a group, or arithmetic if doubled."""
+        arithmetic = self._at("(")
+        if command.seen and not (command.is_for and arithmetic):
+            raise _UnreadableShell("a parenthesis inside a command")
+        command.seen = False
+        if arithmetic:
+            self.pos += 1
+            self._arithmetic()
+        else:
+            self._group(")")
+
+    def _command_word(self, command: _Command, closer: str) -> bool:
+        """Read one word of a simple command. True when it is the 'esac' that
+        ends the case body being read."""
+        word = self._word()
+        text = word.text
+        if command.seen:
+            if command.runs_text and _TOOL_MENTION.search(text):
+                self._note("a tool named in the arguments of a command that may run it")
+            return False
+        if command.value_next:
+            command.value_next = False
+            return False
+        if word.bare == len(text):
+            if text == "esac" and closer == "case":
+                return True
+            if self._control_word(text, command):
+                return False
+        if not command.launcher and (match := _EMPTY_PARENTHESES.match(self.text, self.pos)):
+            self.pos = match.end()  # 'name()': the function's body follows
+            return False
+        if command.options and text.startswith("-"):
+            self._launcher_option(text, command)
+            return False
+        assignment = _ASSIGN_WORD.match(text)
+        if assignment and assignment.end() <= word.bare:
+            return False
+        if command.launcher in ("env", "sudo") and "=" in text:
+            return False
+        if command.duplicated:
+            self._note("a command after a leading descriptor duplication")
+            command.seen = True
+            return False
+        base = text.rsplit("/", 1)[-1]
+        if base in _LAUNCHER_OPTIONS:
+            command.launcher = base
+            command.options = True
+            return False
+        command.seen = True
+        command.is_for = text == "for"
+        if base in TOOL_NEEDS:
+            if base not in self.tools:
+                self.tools.append(base)
+            return False
+        variable = text.startswith(("$", "`"))
+        command.runs_text = variable or base in _TEXT_RUNNERS
+        if variable and _TOOL_MENTION.search(text):
+            self._note("a command name that may be a tool")
+        return False
+
+    def _control_word(self, text: str, command: _Command) -> bool:
+        """Take an unquoted word that is part of the shell's grammar, not a command."""
+        if text in _SKIP_WORDS:
+            command.launcher = ""
+            command.options = False
+        elif text == "case":
+            self._case()
+        elif text == "[[":
+            self._test()
+        elif text == "function":
+            self._skip_blanks()
+            self._required_word("a function with no name")
+            if match := _EMPTY_PARENTHESES.match(self.text, self.pos):
+                self.pos = match.end()
+        else:
+            return False
+        return True
+
+    def _launcher_option(self, text: str, command: _Command) -> None:
+        flags, valued = _LAUNCHER_OPTIONS[command.launcher]
+        if text == "--":
+            command.options = False
+            return
+        if text.startswith("--"):
+            name, attached, _ = text.partition("=")
+            if name in valued:
+                command.value_next = not attached
+            elif name not in flags:
+                self._note("a launcher option this scan does not know")
+            return
+        if command.launcher == "command" and ("v" in text or "V" in text):
+            command.seen = True  # 'command -v docker' looks a name up, and runs nothing
+            return
+        for index in range(1, len(text)):
+            option = "-" + text[index]
+            if option in valued:
+                command.value_next = index == len(text) - 1
+                return
+            if option not in flags:
+                self._note("a launcher option this scan does not know")
+                return
+
+    def _case(self) -> None:
+        """'case WORD in' and its arms, up to 'esac'; pos after 'case'."""
+        self._skip_blanks()
+        self._required_word("a case that cannot be read")
+        self._skip_lines()
+        if self._word().text != "in":
+            raise _UnreadableShell("a case that cannot be read")
+        while True:
+            self._skip_lines()
+            if self._at("("):
+                self.pos += 1
+                self._skip_blanks()
+            elif self._word().text == "esac":
+                return
+            self._skip_blanks()
+            while not self._at(")"):
+                if self._at("|"):
+                    self.pos += 1
+                else:
+                    self._required_word("a case that cannot be read")
+                self._skip_blanks()
+            self.pos += 1
+            if self._group("case") == "esac":
+                return
+
+    def _test(self) -> None:
+        """Past the ']]' of a '[[ ... ]]': its operators and patterns are not
+        commands."""
+        while True:
+            self._skip_blanks()
+            if not self._more():
+                raise _UnreadableShell("a '[[' that never closes")
+            if _TEST_END.match(self.text, self.pos):
+                self.pos += 2
+                return
+            start = self.pos
+            self._word()
+            if self.pos == start:
+                self.pos += 1  # a newline, an operator or part of a pattern
+
+
+@functools.lru_cache(maxsize=1)
+def _read_shell(text: str) -> tuple[tuple[str, ...], str]:
+    """The tools one run text uses, and why it could not all be read ('' when
+    it was). Cached, so a scan reads each text once for both."""
+    masked, unclosed = _mask_expressions(text)
+    reader = _ShellReader(masked, [])
+    reader.read()
+    return tuple(reader.tools), unclosed or reader.unread
 
 
 def tool_uses(text: str) -> tuple[str, ...]:
     """(c) The tool words that count in one run step's text. A tool word
-    counts only as the FIRST word of a simple command, after leading
-    `VAR=value` words, '(' '{' '!', the control words, and sudo/env/
-    exec/command/time/nohup (with their option words; for env, VAR=value
-    words too). The first word counts by its basename with a leading
-    backslash removed. No tokenizer, no subcommand list, no quote
-    stripping: a tool word anywhere else (a path, a file name, an argument,
-    a quoted string) never counts."""
-    found: list[str] = []
-    for part in _SIMPLE_COMMAND_SPLIT.split(text):
-        word = _first_command_word(part.split())
-        if word is None:
-            continue
-        base = word[1:] if word.startswith("\\") else word
-        if "/" in base:
-            base = base.rsplit("/", 1)[-1]
-        if base in TOOL_NEEDS and base not in found:
-            found.append(base)
-    return tuple(found)
+    counts only as the COMMAND WORD of a simple command: after control words,
+    leading redirections and `VAR=value` words, and sudo/env/exec/command/
+    time/nohup with their options and option values. It counts by its basename,
+    quotes removed, in a group, a function or case body and a substitution too.
+    A tool word anywhere else (a path, a file name, an argument, a quoted
+    string, a comment) never counts. What could not be read is not in this
+    list: `scan_workflow` makes such a file NOT CHECKED."""
+    return _read_shell(text)[0]
 
 
 @dataclass(frozen=True)
@@ -663,8 +1185,8 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     (a YAML boolean, a giant int) are kept and printed as str() cut to 80
     chars. A job with `uses` and no `steps` calls a reusable workflow and is
     skipped. A job that cannot be read (not a mapping, no steps list), a step
-    with a value that is not text, or a scan past its caps is NOT CHECKED,
-    unless a finding refuses the file."""
+    with a value that is not text or with shell text that cannot be read, or a
+    scan past its caps is NOT CHECKED, unless a finding refuses the file."""
     if text is None or not text.strip():
         return _not_checked("no workflow file text was given")
     if len(text) > MAX_WORKFLOW_TEXT_CHARS:
@@ -721,6 +1243,8 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
                 missing = [
                     tool for tool in tool_uses(text_) if not set(TOOL_NEEDS[tool]) <= declared
                 ]
+                if not unread and (reason := _read_shell(text_)[1]):
+                    unread = f"job '{_escape_log_text(label)}' step {index} has {reason}"
                 if not missing:
                     continue
                 line = _line_of(raw, text_, cursor, budget)
