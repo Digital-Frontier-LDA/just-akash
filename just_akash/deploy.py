@@ -3370,7 +3370,8 @@ def _check_seal(seal: object, sdl_content: str) -> str:
     if not isinstance(header, dict) or "alg" not in header or "enc" not in header:
         raise RuntimeError(SEALED_NOT_A_JWE)
     if any(
-        i != 1 or header["alg"] not in _DIRECT_KEY_ALGOS for i, part in enumerate(parts)
+        i != 1 or header["alg"] not in _DIRECT_KEY_ALGOS
+        for i, part in enumerate(parts)
         if not part
     ):
         raise RuntimeError(SEALED_NOT_A_JWE)
