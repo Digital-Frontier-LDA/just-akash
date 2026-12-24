@@ -13,8 +13,11 @@ TMPDIR (an os.access on the directory would pass on a noexec mount).
 
 The scan (c) only refuses early: a tool that stands as a literal word in plain
 command position, whatever its arguments. It never says a job is clean.
-Without a finding it exits 0 and prints one line: nothing was proven, and the
-probe (b) decides. A workflow past a cap is not read, and ends the same way.
+Without a finding it exits 0 and prints one line: nothing was proven, the
+probe (b) decides, and the line of the file where reading a run text stopped, if
+it did. A workflow past a cap is not read, and ends the same way.
+Known limit: a backslash in the tool word (`\\docker`, `d\\ocker`) is not decoded.
+Such a command, like every other spelling that is not literal, goes to the probe.
 The wiring will run the probe for every job, with the needs it must check.
 
 Exit codes:
@@ -65,6 +68,8 @@ MAX_SCAN_CHARS = 2_000_000
 MAX_HOSTED_LABELS = 20
 #: Total raw lines the line lookup may read in one scan; past it a finding's line is 0.
 MAX_LINE_LOOKUP_LINES = 2_000_000
+#: The lines named in the output as those where reading stopped; the rest is a count.
+MAX_NAMED_STOPS = 10
 #: The env var carrying the lease's storage size to the probe, alongside
 #: `probe --lease-storage`. Not given or unreadable = disk missing.
 LEASE_STORAGE_ENV = "RUNNER_POOL_LEASE_STORAGE"
@@ -400,15 +405,25 @@ def probe_runner() -> ProbeResult:
     )
 
 
-#: (c) The first word of a line when it is literal: plain characters and quoted text
-#: without an expansion. A word before a parenthesis is the name of a function.
+#: (c) One piece of a literal word: a plain character, or quoted text without an
+#: expansion. In these patterns a line continuation, a backslash and a newline, counts
+#: as nothing, as in the shell; in single quotes and in comments it is none. The choices
+#: differ in their first character, so matching takes linear time.
+_PIECE = r"""(?:[A-Za-z0-9_@%+=:,./-]|'[^'\n]*'|"(?:[^"$`\\\n]|\\\n)*")"""
+#: The first word of a line when it is literal. A blank, the end of the line or an
+#: operator ends it, but `<(` and `>(` are part of a word. A word before a parenthesis
+#: is the name of a function.
 _COMMAND_WORD = re.compile(
-    r"""[\t ]*((?:[A-Za-z0-9_@%+=:,./-]|'[^']*'|"[^"$`\\]*")+)(?=[\t ]|$)(?![\t ]*\()"""
+    rf"(?:[\t ]|\\\n)*({_PIECE}(?:{_PIECE}|\\\n)*)"
+    r"(?=[\t \n;&|]|[<>](?!\()|\Z)(?!(?:[\t ]|\\\n)*\()"
 )
 _QUOTED = re.compile(r"""(?:'[^']*'|"[^"]*")""")
-#: A line that is literal to its end. An operator, a redirection, an expansion, a
-#: pattern, an escape or an open quote does not match.
-_LITERAL_LINE = re.compile(r"""(?:[A-Za-z0-9_@%+=:,./\t -]|'[^']*'|"[^"$`\\]*")*""")
+#: A line up to its end or to the first thing in it that is not literal: an operator, a
+#: redirection (a here-document too), an expansion, a pattern, an escape or an open
+#: quote. A comment, alone or after a blank, is part of the line.
+_LITERAL_LINE = re.compile(
+    rf"(?:\\\n)*(?:\#[^\n]*)?(?:[\t ](?:\\\n)*(?:\#[^\n]*)?|\\\n|{_PIECE})*"
+)
 #: After these the next line may be no command of its own, or may never run.
 _STOP_WORDS = frozenset(
     {"if", "while", "until", "for", "case", "select", "function", "exit", "exec"}
@@ -417,24 +432,43 @@ _STOP_WORDS = frozenset(
 _READ_SHELLS = ("bash", "sh")
 
 
-def tool_uses(text: str) -> tuple[str, ...]:
+def tool_uses(text: str, stops: list[int] | None = None) -> tuple[str, ...]:
     """(c) The tools in plain command position in one step's text: the literal first
     word of a line, by name or absolute path, quotes removed, whatever its arguments.
-    Lines are read from the top. Reading stops after the first line that is not
-    literal to its end, since what follows may be inside a quote, a here-document,
-    a group or a function. A tool missed here, such as one behind an operator, an
-    assignment or a launcher, is left to the probe."""
+    Lines are read from the top, with CRLF as LF and continued lines as one. Reading
+    stops after the first line that is not literal to its end, since what follows may
+    be inside a quote, a here-document, a group or a function. The 1-based line of the
+    text where it stopped, if it did, is added to `stops`. A tool missed here, such as
+    one behind an operator, an assignment or a launcher, or one written with a
+    backslash, is left to the probe."""
+    text = text.replace("\r\n", "\n")
     tools: list[str] = []
-    for line in text.split("\n"):
-        match = _COMMAND_WORD.match(line)
-        name = _QUOTED.sub(lambda quoted: quoted.group()[1:-1], match.group(1)) if match else ""
+    start = 0
+    while start < len(text):
+        word = _COMMAND_WORD.match(text, start)
+        name = ""
+        if word:
+            joined = word.group(1).replace("\\\n", "")
+            name = _QUOTED.sub(lambda quoted: quoted.group()[1:-1], joined)
         tool = name.rsplit("/", 1)[-1] if name.startswith("/") else name
         if tool in TOOL_NEEDS:
             tools.append(tool)
-        if name in _STOP_WORDS or "${{" in line:
-            break  # GitHub replaces an expression before the shell runs, in a comment too
-        if not (line.lstrip("\t ").startswith("#") or _LITERAL_LINE.fullmatch(line)):
-            break
+        literal = _LITERAL_LINE.match(text, start)
+        end = literal.end() if literal else start
+        # GitHub replaces an expression before the shell runs, in a comment too.
+        expression = text.find("${{", start, end)
+        if word and name in _STOP_WORDS:
+            stop = word.start(1)
+        elif expression >= 0:
+            stop = expression
+        elif end < len(text) and text[end] != "\n":
+            stop = end
+        else:
+            start = end + 1
+            continue
+        if stops is not None:
+            stops.append(text.count("\n", 0, stop) + 1)
+        break
     return tuple(dict.fromkeys(tools))
 
 
@@ -452,10 +486,12 @@ class ToolUse:
 @dataclass(frozen=True)
 class WorkflowScan:
     """The findings in one workflow file's text. None proves nothing. `bad_input`
-    says why the text is not a workflow file, if it is not."""
+    says why the text is not a workflow file, if it is not. `stopped` holds the
+    lines of the file where reading a run text stopped, each once."""
 
     findings: tuple[ToolUse, ...] = ()
     bad_input: str = ""
+    stopped: tuple[int, ...] = ()
 
     @property
     def refused(self) -> bool:
@@ -467,10 +503,33 @@ def _escape_log_text(value: str) -> str:
     return _CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", value)
 
 
+class _YamlText(str):
+    """A text from the file that knows the line of the file where it starts."""
+
+    first_line = 0
+    #: A `|` block, the only style that keeps the lines of the file as they are.
+    keeps_lines = False
+
+    def file_line(self, line: int) -> int:
+        """The line of the file for a 1-based line of this text; in a style where YAML
+        joins or escapes lines, the line where the text starts."""
+        return self.first_line + line - 1 if self.keeps_lines else self.first_line
+
+
 class _NoMergeLoader(yaml.SafeLoader):
     """A SafeLoader that refuses merge key nodes (the tag '<<', '!!merge'
     and '? <<' all become), which a text regex cannot always see — SafeLoader
-    otherwise expands them."""
+    otherwise expands them. Its texts know their line."""
+
+    def construct_scalar(self, node):
+        value = super().construct_scalar(node)
+        if not isinstance(node, yaml.ScalarNode):
+            return value
+        text = _YamlText(value)
+        # A block starts on the line after its `|` or `>`; a mark counts from 0.
+        text.first_line = node.start_mark.line + (2 if node.style in ("|", ">") else 1)
+        text.keeps_lines = node.style == "|"
+        return text
 
     def flatten_mapping(self, node):
         for key_node, _value in node.value:
@@ -492,16 +551,16 @@ def _max_bracket_depth(text: str) -> int:
     return peak
 
 
-def _step_texts(step: object) -> tuple[str, ...]:
+def _step_texts(step: object) -> tuple[_YamlText, ...]:
     """The command texts of one step: a string, or a mapping's `run` value."""
-    if isinstance(step, str):
+    if isinstance(step, _YamlText):
         return (step,)
     if isinstance(step, dict):
         run = step.get("run")
-        if isinstance(run, str):
+        if isinstance(run, _YamlText):
             return (run,)
         if isinstance(run, list):
-            return tuple(item for item in run if isinstance(item, str))
+            return tuple(item for item in run if isinstance(item, _YamlText))
     return ()
 
 
@@ -613,6 +672,7 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
         return WorkflowScan(bad_input="no 'jobs' mapping in the workflow file")
     raw = text.splitlines()
     findings: list[ToolUse] = []
+    stopped: dict[int, None] = {}  # in the order read, each line once
     cursor = steps_seen = chars_seen = 0
     budget = [MAX_LINE_LOOKUP_LINES]
     # Every job counts, skipped or not, so aliased jobs cannot run unbounded.
@@ -627,16 +687,17 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
             # Every step counts, run or not; a list or `with` counts per item.
             steps_seen += _step_items(step)
             if steps_seen > MAX_SCAN_STEPS:
-                return WorkflowScan(tuple(findings))
+                return WorkflowScan(tuple(findings), stopped=tuple(stopped))
             if ((isinstance(step, dict) and step.get("shell")) or shell) not in _READ_SHELLS:
                 continue
             for text_ in _step_texts(step):
                 chars_seen += len(text_)
                 if chars_seen > MAX_SCAN_CHARS:
-                    return WorkflowScan(tuple(findings))
-                missing = [
-                    tool for tool in tool_uses(text_) if not set(TOOL_NEEDS[tool]) <= declared
-                ]
+                    return WorkflowScan(tuple(findings), stopped=tuple(stopped))
+                stops: list[int] = []
+                tools = tool_uses(text_, stops)
+                stopped.update((text_.file_line(line), None) for line in stops)
+                missing = [tool for tool in tools if not set(TOOL_NEEDS[tool]) <= declared]
                 if not missing:
                     continue
                 line = _line_of(raw, text_, cursor, budget)
@@ -645,7 +706,7 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
                 findings.extend(
                     ToolUse(label, index, line, tool, TOOL_NEEDS[tool]) for tool in missing
                 )
-    return WorkflowScan(tuple(findings))
+    return WorkflowScan(tuple(findings), stopped=tuple(stopped))
 
 
 def refusal_message(file: str, findings: Iterable[ToolUse]) -> str:
@@ -660,6 +721,18 @@ def refusal_message(file: str, findings: Iterable[ToolUse]) -> str:
         "on ubuntu-latest: the runner pool has no CAP_SYS_ADMIN and no device access, and no "
         "SDL stanza grants either"
     )
+
+
+def nothing_proven_message(stopped: tuple[int, ...]) -> str:
+    """The one line of a scan without a finding: nothing was proven, and the lines of
+    the file where reading stopped, if any."""
+    if not stopped:
+        return NOTHING_PROVEN
+    lines = "line " if len(stopped) == 1 else "lines "
+    lines += ", ".join(str(line) for line in stopped[:MAX_NAMED_STOPS])
+    if len(stopped) > MAX_NAMED_STOPS:
+        lines += f" and {len(stopped) - MAX_NAMED_STOPS} more"
+    return f"{NOTHING_PROVEN}; reading stopped at {lines}"
 
 
 def validate_workflow_path(path: str | None) -> str | None:
@@ -741,7 +814,7 @@ def _main_scan(path: str | None, text_file: str | None) -> int:
     if scan.refused:
         message = refusal_message(path, scan.findings)
         return _refused(f"::error title=Pool admission refused::{message}")
-    print(NOTHING_PROVEN)
+    print(nothing_proven_message(scan.stopped))
     return 0
 
 

@@ -152,11 +152,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     of a line in a run step, whatever its arguments (just-akash-0pul). So
     `docker build -t "$IMAGE" .` refuses. A tool behind an operator, a condition, a
     `VAR=value` word, a launcher (`sudo`, `env`, `timeout`) or a function of the same name, or
-    named by a variable, is not refused. A step is read only up to its first line that is not
-    a comment or literal to its end.
+    named by a variable, is not refused. An operator directly after the word (`docker; ls`,
+    `docker>log`), a line continuation, a comment at the end of an earlier line and CRLF line
+    endings do not hide a tool. A step is read only up to its first line that is not literal
+    to its end; a line that opens a here-document is such a line. Known limit: a backslash in
+    the tool word (`\docker`, `d\ocker`) is not decoded, and the command goes to the probe.
 
   The scan never says that a job is clean. When it does not refuse, it exits 0 with one line:
-  nothing was proven, and the in-lease probe decides. An unusable workflow path, no readable
+  nothing was proven, the in-lease probe decides, and the lines of the file where reading a run
+  text stopped, if it did (the first 10, then a count; where YAML joins the lines of a text,
+  the line where that text starts). An unusable workflow path, no readable
   text, invalid YAML and a text without a `jobs` mapping are bad input: exit 2 with a short
   reason. It does not read `uses:`, `container:`, `services:`, scripts, or steps under a shell
   other than `bash` or `sh`. The probe verifies only the needs passed to it, so it cannot prove
