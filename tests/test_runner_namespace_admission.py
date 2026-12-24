@@ -22,8 +22,11 @@ module holds three checks:
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -725,12 +728,29 @@ def _scan_cli(monkeypatch, text: str) -> int:
     return rna.main(["--workflow-path", ".github/workflows/ci.yml"])
 
 
-def _assert_nothing_proven(monkeypatch, capsys, text: str) -> None:
-    """The scan ends with 0 and says, in one line, that nothing was proven."""
+# What may follow it: where reading stopped, as lines of the workflow file.
+_STOPPED = re.compile(r"(?:; reading stopped at lines? \d+(?:, \d+)*(?: and \d+ more)?)?")
+
+
+def _assert_nothing_proven(monkeypatch, capsys, text: str, stop: str | None = None) -> None:
+    """The scan ends with 0 and says, in one line, that nothing was proven. `stop` is
+    what the line says about where reading stopped: "line 5", or "" for nothing."""
     assert _scan_cli(monkeypatch, text) == 0
     out, err = capsys.readouterr()
-    assert out.splitlines() == [_NOTHING_PROVEN]
     assert err == ""
+    assert len(out.splitlines()) == 1
+    assert out.startswith(_NOTHING_PROVEN)
+    said = out.rstrip("\n").removeprefix(_NOTHING_PROVEN)
+    assert _STOPPED.fullmatch(said)
+    if stop is not None:
+        assert said == (f"; reading stopped at {stop}" if stop else "")
+
+
+def _assert_refused(monkeypatch, text: str, tool: str) -> None:
+    """The one tool is found, in a block scalar and in a quoted one (which keeps CRLF)."""
+    assert rna.tool_uses(text) == (tool,)
+    assert _scan_cli(monkeypatch, _block_wf(text)) == 3
+    assert _scan_cli(monkeypatch, _wf(json.dumps(text))) == 3
 
 
 class TestTheTwoCallerJobsFromTheIncident:
@@ -955,7 +975,8 @@ class TestTheOneRule:
 
     def test_reading_stops_at_the_first_line_that_is_anything_else(self, monkeypatch, capsys):
         # What follows such a line may be inside a quote, a here-document or a group.
-        _assert_nothing_proven(monkeypatch, capsys, _block_wf('echo "$X"\ndocker build .'))
+        text = _block_wf('echo "$X"\ndocker build .')
+        _assert_nothing_proven(monkeypatch, capsys, text, "line 5")
 
     def test_reading_stops_after_a_tool_line_that_is_not_literal(self):
         assert rna.tool_uses('docker build "$X"\npodman ps') == ("docker",)
@@ -967,6 +988,202 @@ class TestTheOneRule:
         for named in ("nothing proven", "probe decides", "uses:", "container:", "services:"):
             assert named in rna.NOTHING_PROVEN
         assert rna.NOTHING_PROVEN == _NOTHING_PROVEN
+
+
+# "@" is a tool, "%" the same tool split by a line continuation. GA D-20261224-177.
+_TOUCHING = [
+    # an operator directly after the word ends it
+    "@; ls",
+    "@;ls",
+    "@&",
+    "@& ls",
+    "@&&ls",
+    "@||true",
+    "@|cat",
+    "@|&cat",
+    "@>log",
+    "@>>log",
+    "@>|log",
+    "@&>log",
+    "@<in",
+    "@<>file",
+    "@<&3",
+    "@<<<x",
+    "@<<EOF\nx\nEOF",
+    "'@'; ls",
+    '"@"|cat',
+    "/usr/bin/@;ls",
+    # a line continuation is joined
+    "@\\\n build .",
+    "@\\\n",
+    "@\\\n;ls",
+    "\\\n@ build .",
+    "\\\n\\\n  @ build .",
+    "% build .",
+    '"%" build .',
+    "/usr/bin/% build .",
+    "%;ls",
+    "echo a \\\n  b\n@ build .",
+    # CRLF line endings
+    "@\r\n",
+    "echo ok\r\n@ build .\r\n",
+    "echo a \\\r\n  b\r\n@ build .\r\n",
+    # a comment at the end of a literal line
+    "set -e # strict\n@ build .",
+    "cd app\t# it's the \"app\"; $X\n@ build .",
+    "set -e # strict\r\n@ build .\r\n",
+    "echo ok \\\n  # note\n@ build .",
+    "echo ok \\\n# note\n@ build .",
+    "\\\n# note\n@ build .",
+    "set -e # ends in a backslash \\\n@ build .",
+]
+
+# A backslash inside or before the word is not decoded: a documented limit.
+_BACKSLASH = [
+    "\\docker build .",
+    "d\\ocker build .",
+    "dock\\er build .",
+    "docker\\-compose up",
+    "/usr/bin/\\docker build .",
+    '"\\docker" build .',
+    '"dock\\er" build .',
+]
+
+# Close to the spellings above, but no literal tool runs here; and where reading stops.
+_NO_TOOL_RUNS = [
+    # another word: joined, in single quotes, or with a substitution in it
+    ("docker\\\nx build .", ""),
+    ("'\\docker' build .", ""),
+    ("docker#x", "line 5"),
+    ("docker<(ls)", "line 5"),
+    ("docker>(cat)", "line 5"),
+    # a function of the same name
+    ("docker\\\n() { :; }\ndocker build .", "line 6"),
+    ("docker \\\n () { :; }\ndocker build .", "line 6"),
+    # an argument on a continued line, a comment, a quote
+    ("echo \\\ndocker build .", ""),
+    ("echo ok # docker build .", ""),
+    ("echo ok # note \\\nls", ""),
+    ("echo 'a \\\ndocker build .'", "line 5"),
+    # a comment on a line that ends the reading all the same
+    ("exit 0 # done\ndocker build .", "line 5"),
+    ("if false # never\nthen\ndocker build .\nfi", "line 5"),
+    ("ls # ${{ inputs.x }}\ndocker build .", "line 5"),
+    ("echo a#b 'c\ndocker build .'", "line 5"),
+]
+
+# Lines that open a here-document, and the line of the file where reading stops.
+_HERE_DOCUMENTS = [
+    ("cat <<EOF", 5),
+    ("cat <<-EOF", 5),
+    ("cat << EOF", 5),
+    ("cat <<'EOF'", 5),
+    ('cat <<"EOF"', 5),
+    ("cat <<\\EOF", 5),
+    ("cat<<EOF", 5),
+    ("cat 0<<EOF", 5),
+    ("cat <<EOF > out", 5),
+    ("cat > out <<EOF", 5),
+    ("cat <<EOF # note", 5),
+    ("cat <<EOF; ls", 5),
+    ("set -e # strict\ncat <<EOF", 6),
+    ("cat \\\n  <<EOF", 6),
+]
+
+
+class TestTheLineReader:
+    """just-akash-0pul, GA D-20261224-177: CRLF, a comment at the end of a literal line,
+    a line continuation and an operator directly after the tool word do not hide it. No
+    other spelling is decoded, and reading still stops at the first line that is not
+    literal to its end, here-documents included."""
+
+    @pytest.mark.parametrize("spelling", _TOUCHING)
+    @pytest.mark.parametrize("tool", sorted(rna.TOOL_NEEDS))
+    def test_what_touches_the_tool_word_does_not_hide_it(self, monkeypatch, tool, spelling):
+        split = f"{tool[:3]}\\\n{tool[3:]}"
+        _assert_refused(monkeypatch, spelling.replace("%", split).replace("@", tool), tool)
+
+    @pytest.mark.parametrize("text", _BACKSLASH)
+    def test_a_backslash_in_the_word_goes_to_the_probe(self, monkeypatch, capsys, text):
+        assert rna.tool_uses(text) == ()
+        _assert_nothing_proven(monkeypatch, capsys, _block_wf(text), "line 5")
+
+    @pytest.mark.parametrize(("text", "stop"), _NO_TOOL_RUNS)
+    def test_where_no_literal_tool_runs_nothing_is_refused(self, monkeypatch, capsys, text, stop):
+        assert rna.tool_uses(text) == ()
+        _assert_nothing_proven(monkeypatch, capsys, _block_wf(text), stop)
+
+    @pytest.mark.parametrize(("opener", "line"), _HERE_DOCUMENTS)
+    @pytest.mark.parametrize("tool", sorted(rna.TOOL_NEEDS))
+    def test_text_in_a_here_document_is_never_refused(
+        self, monkeypatch, capsys, tool, opener, line
+    ):
+        text = f"{opener}\n{tool} build .\n{tool}; ls\nEOF\n"
+        assert rna.tool_uses(text) == ()
+        assert rna.tool_uses(text.replace("\n", "\r\n")) == ()
+        _assert_nothing_proven(monkeypatch, capsys, _block_wf(text), f"line {line}")
+
+    @pytest.mark.parametrize("opener", ["docker load <<EOF", "docker<<EOF", "docker <<-EOF"])
+    def test_a_tool_that_reads_a_here_document_is_the_only_finding(self, opener):
+        assert rna.tool_uses(f"{opener}\npodman ps\nEOF\npodman ps") == ("docker",)
+
+    @pytest.mark.parametrize(
+        ("run_text", "stop"),
+        [
+            ("ls\n", ""),
+            ('set -e\n\necho "$X"\nls', "line 7"),
+            ('\n\necho "$X"', "line 7"),
+            # the line of the file, not the start of the continued command
+            ('ls \\\n  -l \\\n  "$X"', "line 7"),
+            ("ls\nexit 0\nls", "line 6"),
+            ("ls\n# ${{ inputs.x }}\nls", "line 6"),
+        ],
+    )
+    def test_the_line_where_reading_stopped_is_named(self, monkeypatch, capsys, run_text, stop):
+        _assert_nothing_proven(monkeypatch, capsys, _block_wf(run_text), stop)
+
+    @pytest.mark.parametrize(
+        ("text", "stop"),
+        [
+            # one per run text, in the order of the file
+            (_wf("echo $A", "ls", "echo $B"), "lines 4, 6"),
+            (_wf(*["echo $A"] * 12), "lines 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 and 2 more"),
+            # the same words on an earlier line of the file
+            ("jobs:\n  w:\n    steps:\n      - name: echo $A\n        run: echo $A\n", "line 5"),
+            ("jobs:\n  w:\n    steps:\n      - run:\n          - ls\n          - $A\n", "line 6"),
+            # an aliased step is one place in the file
+            ("x: &s\n  run: echo $A\njobs:\n  w:\n    steps: [*s, *s]\n", "line 2"),
+            # YAML joins these lines, so the line where the text starts is named
+            ("jobs:\n  w:\n    steps:\n      - run: >\n          ls\n          $A\n", "line 5"),
+            ("jobs:\n  w:\n    steps:\n      - run: ls\n          $A\n", "line 4"),
+            (_wf(json.dumps("ls\r\n$A\r\n")), "line 4"),
+            # a workflow file with CRLF endings
+            (_block_wf("ls\n$A").replace("\n", "\r\n"), "line 6"),
+        ],
+    )
+    def test_every_run_text_names_its_own_line(self, monkeypatch, capsys, text, stop):
+        _assert_nothing_proven(monkeypatch, capsys, text, stop)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "\\\n" * 150_000 + "$",
+            "docker" + "\\\n" * 150_000 + "(",
+            "docker" + " " * 300_000 + "(",
+            "docker " + "\\\n" * 150_000 + "(",
+            "a" * 300_000 + "$",
+            "''" * 150_000 + "$",
+            '"' + "\\\n" * 150_000,
+            " \\\n" * 100_000 + "$",
+            "ls # a\n" * 40_000 + "$",
+        ],
+        ids=lambda text: repr(text[:9]),
+    )
+    def test_reading_time_grows_with_the_length_only(self, text):
+        # A pattern that backtracks over these would need hours, not seconds.
+        started = time.process_time()
+        assert rna.tool_uses(text) == ()
+        assert time.process_time() - started < 20
 
 
 # Every input of the read rounds, and of the tables written for them, that is not a
@@ -1359,6 +1576,31 @@ _READ_INPUTS_REFUSED = [
     ('docker "--context=$CTX" build .', "docker"),
     ("docker \\\nbuild -t app .", "docker"),
     ("unshare \\\n-m true", "unshare"),
+    # an operator, or a line continuation, that touches the tool word
+    ("docker; ls", "docker"),
+    ("docker;", "docker"),
+    ("docker&&ls", "docker"),
+    ("docker||true", "docker"),
+    ("docker|cat", "docker"),
+    ("docker>log", "docker"),
+    ("docker>log build .", "docker"),
+    ("docker<in", "docker"),
+    ("docker<in load", "docker"),
+    ("docker&", "docker"),
+    ("'docker'; ls", "docker"),
+    ("unshare; true", "unshare"),
+    ("docker\\\n build -t app .", "docker"),
+    ("docker\\\n  build .", "docker"),
+    ("doc\\\nker build -t app .", "docker"),
+    ('"doc\\\nker" build -t app .', "docker"),
+    ("\\\ndocker build .", "docker"),
+    # a comment at the end of an earlier literal line
+    ('set -euo pipefail # fail fast\ndocker build -t "$IMAGE" .', "docker"),
+    ("cd app # dir\ndocker build .", "docker"),
+    ("set -e  # strict\ndocker build .", "docker"),
+    # CRLF line endings
+    ("echo ok\r\ndocker build .\r\n", "docker"),
+    ("docker\r\n", "docker"),
 ]
 
 
@@ -1687,7 +1929,7 @@ class TestScanBounds:
     def _spy(monkeypatch) -> list[int]:
         scanned: list[int] = []
 
-        def spy_tool_uses(text):
+        def spy_tool_uses(text, stops=None):
             scanned.append(len(text))
             return ()
 
