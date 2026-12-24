@@ -3,19 +3,24 @@
 A create is not idempotent and a proxy timeout can land after the origin committed, so
 ``retryable: true`` alone is never grounds to re-send it (tests/test_upstream_timeout.py).
 What may follow a timeout is decided by a read-back of the chain AND the Console, made
-after waiting ``retry_after``:
+after waiting ``retry_after``, and never less than READ_BACK_DEFAULT_WAIT_S:
 
 - exactly one deployment proven to be this run's: adopt it, no second POST;
-- both listings readable, and nothing new in them that could be ours: one more POST;
+- nothing that could be ours in two complete chain listings, each from a source whose latest
+  block is newer than the end of the first POST, and the Console lists the same deployments
+  as they do: one more POST;
 - anything else: fail as before.
 
 RED at b9e790f9: every test here except those named ``test_control_*``.
+RED at 98844273: section (g), except the test described there as a control; the 0 and 30
+cases of the wait; and the create still in flight.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -37,6 +42,9 @@ STAMPED = "just-akash-ci"  # deploy adds this run's id to it
 UNSTAMPED = "somebody-else"  # deploy leaves it alone, so it proves nothing about the run
 OPERATION = "op-266"
 UPSTREAM_SECONDS = 125  # how long the proxy took to give up in #266
+LCDS = [dp.chain.DEFAULT_REST_URL, *dp.chain.DEFAULT_REST_FALLBACKS]
+ANOTHER_OWNER = "akash1" + "2" * 38
+A_DAY_MS = 86_400_000
 
 
 def _timeout(retry_after: int | None = 120) -> AkashAPIError:
@@ -50,10 +58,14 @@ def _timeout(retry_after: int | None = 120) -> AkashAPIError:
 
 
 class World:
-    """A fake Console, the chain behind it, and the clock they share.
+    """A fake Console, the chain's LCDs, and the clock they share.
 
     ``answers`` says what each POST does, in order: "ok" creates and answers, "landed" creates
-    and times out, "lost" times out having created nothing, an exception is just raised.
+    and times out, "late" times out and creates a minute later, "lost" times out having created
+    nothing, an exception is just raised.
+
+    Each LCD answers from its own latest block, so one can lag behind the others and behind
+    the Console.
     """
 
     def __init__(self, *answers: Any, retry_after: int | None = 120):
@@ -62,14 +74,20 @@ class World:
         self.now = 1_800_000_000.0
         self.events: list[tuple[str, Any]] = []
         self.names: dict[str, list[str]] = {}
+        self.commits_at: dict[str, float] = {}  # when not at the time its DSEQ says
         self.leased: set[str] = set()
         self.malformed: list[dict] = []
         self.started_ms = 0
+        self.timed_out_at = 0.0
         self.sdl_names: list[str] = []
         self.on_timeout: Callable[[], object] = lambda: None
         self.console_error: Exception | None = None
         self.console_hides_everything = False
-        self.chain_answer: Any = "rows"
+        self.console_adds: list[dict] = []
+        self.rest_url: str | None = None  # AKASH_REST_URL: the one LCD that may be asked
+        self.behind: dict[str, float] = {}  # LCD: its latest block, from the first timeout
+        self.lcd_errors: dict[str, Exception] = {}
+        self.blockless: set[str] = set()  # LCDs whose latest block has no readable time
         self.corroborates = True
 
     # The clock. Every reading moves it, so a polling loop always ends.
@@ -95,6 +113,10 @@ class World:
         if answer == "ok":
             return {"dseq": dseq, "manifest": "m"}
         self.now += UPSTREAM_SECONDS
+        self.timed_out_at = self.timed_out_at or self.now
+        if answer == "late":
+            self.names[dseq] = self.sdl_names
+            self.commits_at[dseq] = self.now + 60
         self.on_timeout()
         raise _timeout(self.retry_after)
 
@@ -104,27 +126,44 @@ class World:
         self.names[dseq] = names
         return dseq
 
-    def _rows(self) -> list[dict]:
+    def row(self, dseq: str, owner: str = OWNER) -> dict:
+        return {
+            "deployment": {"id": {"owner": owner, "dseq": dseq}, "state": "active"},
+            "leases": [{"id": {"provider": FAKE_PROVIDER}}] if dseq in self.leased else [],
+        }
+
+    def _rows(self, at: float) -> list[dict]:
+        """What had been committed by `at`."""
         return [
-            {
-                "deployment": {"id": {"owner": OWNER, "dseq": dseq}, "state": "active"},
-                "leases": [{"id": {"provider": FAKE_PROVIDER}}] if dseq in self.leased else [],
-            }
+            self.row(dseq)
             for dseq in self.names
+            if self.commits_at.get(dseq, int(dseq) / 1000) <= at
         ] + self.malformed
 
     def console_listing(self, active_only: bool = True) -> list[dict]:
         self.events.append(("console", None))
         if self.console_error is not None:
             raise self.console_error
-        return [] if self.console_hides_everything else self._rows()
+        return ([] if self.console_hides_everything else self._rows(self.now)) + self.console_adds
 
-    # The chain.
-    def chain_listing(self, owner: str, *_a: Any, **_k: Any) -> Any:
-        self.events.append(("chain", owner))
-        if isinstance(self.chain_answer, Exception):
-            raise self.chain_answer
-        return self._rows() if self.chain_answer == "rows" else self.chain_answer
+    # The chain, one LCD at a time.
+    def lcd(self, path: str, timeout: float = 15, base: str | None = None, **_k: Any) -> dict:
+        base = base or LCDS[0]
+        latest = "/blocks/latest" in path
+        if not latest and "/deployments/list" not in path:
+            raise RuntimeError(f"not faked: {path}")
+        self.events.append(("chain", base))
+        if base in self.lcd_errors:
+            raise self.lcd_errors[base]
+        block_time = self.now - 3
+        if base in self.behind:
+            block_time = self.timed_out_at + self.behind[base]
+        if not latest:
+            return {"deployments": self._rows(block_time), "pagination": {"next_key": None}}
+        if base in self.blockless:
+            return {"block": {"header": {}}}
+        stamp = datetime.fromtimestamp(block_time, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"block": {"header": {"time": stamp}}}
 
     def group_names(self, owner: str, dseq: str) -> list[str]:
         return list(self.names.get(dseq, []))
@@ -161,7 +200,11 @@ def _run(
     monkeypatch.delenv("AKASH_PROVIDERS_BACKUP", raising=False)
     monkeypatch.setattr(dp, "_check_wallet_credit", lambda *a, **k: None)
     monkeypatch.setattr(dp, "time", SimpleNamespace(time=world.time, sleep=world.sleep))
-    monkeypatch.setattr(dp.chain, "list_active_deployments", world.chain_listing)
+    if world.rest_url is None:
+        monkeypatch.delenv("AKASH_REST_URL", raising=False)
+    else:
+        monkeypatch.setenv("AKASH_REST_URL", world.rest_url)
+    monkeypatch.setattr(dp.chain, "_lcd_get", world.lcd)
     monkeypatch.setattr(dp.chain, "deployment_group_names", world.group_names)
     monkeypatch.setattr(dp.chain, "corroborated_deployment_group_population", world.corroborate)
     orphans = Mock()
@@ -323,11 +366,11 @@ def test_receipt_mode_adopts_only_what_two_chain_sources_agree_on(monkeypatch, t
 
 
 def _chain_unknown(world: World) -> None:
-    world.chain_answer = None
+    world.lcd_errors = {base: RuntimeError("HTTP 503") for base in LCDS}
 
 
 def _chain_raises(world: World) -> None:
-    world.chain_answer = RuntimeError("bad endpoint")
+    world.lcd_errors = {base: ValueError("bad endpoint") for base in LCDS}
 
 
 def _console_inconsistent(world: World) -> None:
@@ -358,7 +401,8 @@ def test_a_second_timeout_fails_with_no_third_post(monkeypatch, tmp_path, capsys
     world = World("lost", "lost")
     out = _run(monkeypatch, tmp_path, world)
     _assert_failed_as_before(out, capsys.readouterr().out, world, posts=2)
-    assert world.reads == 2, "one read-back (chain and Console), not one per timeout"
+    consoles = [kind for kind, _ in world.events if kind == "console"]
+    assert len(consoles) == 1, "one read-back, not one per timeout"
 
 
 def test_an_already_exists_answer_to_the_retry_closes_nothing_and_sends_nothing(
@@ -400,13 +444,123 @@ def test_the_redeploy_round_is_not_spent_on_top_of_the_retry(monkeypatch, tmp_pa
 
 @pytest.mark.parametrize(
     ("advertised", "waited"),
-    [(30, [("sleep", 30)]), (0, []), (None, [("sleep", 120)]), (86_400, [("sleep", 180)])],
+    [(0, 120), (30, 120), (None, 120), (150, 150), (86_400, 180)],
 )
-def test_the_read_back_waits_retry_after_within_a_bound(monkeypatch, tmp_path, advertised, waited):
+def test_the_read_back_waits_retry_after_within_bounds(monkeypatch, tmp_path, advertised, waited):
     world = World("landed", retry_after=advertised)
     out = _run(monkeypatch, tmp_path, world)
     assert out.error is None
-    assert world.before_first_read() == [("post", None), *waited]
+    assert world.before_first_read() == [("post", None), ("sleep", waited)]
+
+
+def test_a_create_still_in_flight_at_the_timeout_is_not_sent_again(monkeypatch, tmp_path):
+    """The proxy stopped waiting; the origin did not. ``retry_after: 0`` does not say the
+    create has settled, and right after the timeout every truthful listing is still empty."""
+    world = World("late", "ok", retry_after=0)
+    out = _run(monkeypatch, tmp_path, world)
+    assert (world.posts, out.error) == (1, None)
+    assert out.result["dseq"] == next(iter(world.names))
+
+
+# ── (g) absence needs two current chain sources and a Console that agrees ──
+
+
+def test_a_landed_create_the_first_source_has_not_seen_is_adopted(monkeypatch, tmp_path):
+    """The first LCD answers 200 with its older set and the Console answers an empty page."""
+    world = World("landed", "ok")
+    world.behind = {LCDS[0]: -600}
+    world.console_hides_everything = True
+    out = _run(monkeypatch, tmp_path, world)
+    assert (world.posts, out.error) == (1, None)
+    assert out.result["dseq"] == next(iter(world.names))
+
+
+def _every_source_is_behind(world: World) -> None:
+    world.behind = dict.fromkeys(LCDS, -600.0)
+
+
+def _every_latest_block_is_from_during_the_post(world: World) -> None:
+    world.behind = dict.fromkeys(LCDS, -60.0)
+
+
+def _only_one_source_is_current(world: World) -> None:
+    world.behind = dict.fromkeys(LCDS[:2], -600.0)
+
+
+def _only_one_source_answers(world: World) -> None:
+    world.lcd_errors = {base: RuntimeError("HTTP 503") for base in LCDS[1:]}
+
+
+def _only_one_source_dates_its_answer(world: World) -> None:
+    world.blockless = set(LCDS[1:])
+
+
+def _the_source_is_pinned(world: World) -> None:
+    world.rest_url = LCDS[0]
+
+
+def _the_console_is_empty_and_the_chain_is_not(world: World) -> None:
+    world.on_timeout = lambda: world.add(-A_DAY_MS, ["another-repo-key"])
+    world.console_hides_everything = True
+
+
+def _the_console_lists_what_the_chain_does_not(world: World) -> None:
+    world.on_timeout = lambda: world.console_adds.append(
+        world.row(str(world.started_ms - A_DAY_MS))
+    )
+
+
+def _the_console_lists_only_another_owners(world: World) -> None:
+    world.on_timeout = lambda: world.console_adds.append(
+        world.row(str(world.started_ms - A_DAY_MS), ANOTHER_OWNER)
+    )
+
+
+@pytest.mark.parametrize("receipt", [False, True])
+@pytest.mark.parametrize(
+    "doubt",
+    [
+        _every_source_is_behind,
+        _every_latest_block_is_from_during_the_post,
+        _only_one_source_is_current,
+        _only_one_source_answers,
+        _only_one_source_dates_its_answer,
+        _the_source_is_pinned,
+        _the_console_is_empty_and_the_chain_is_not,
+        _the_console_lists_what_the_chain_does_not,
+        _the_console_lists_only_another_owners,
+    ],
+)
+def test_an_absence_that_is_not_proven_fails_without_a_second_post(
+    monkeypatch, tmp_path, capsys, doubt, receipt
+):
+    world = World("lost", "ok")
+    doubt(world)
+    out = _run(monkeypatch, tmp_path, world, receipt=receipt)
+    _assert_failed_as_before(out, capsys.readouterr().out, world, posts=1)
+    _assert_read_back(world)
+
+
+def test_a_landed_create_no_current_source_shows_is_not_sent_again(monkeypatch, tmp_path, capsys):
+    """The double spend itself: it landed, every LCD is behind and the Console is empty."""
+    world = World("landed", "ok")
+    _every_source_is_behind(world)
+    world.console_hides_everything = True
+    out = _run(monkeypatch, tmp_path, world)
+    _assert_failed_as_before(out, capsys.readouterr().out, world, posts=1)
+    _assert_read_back(world)
+
+
+@pytest.mark.parametrize("third", ["behind", "down"])
+def test_two_current_sources_prove_absence_without_the_third(monkeypatch, tmp_path, third):
+    """Control at 98844273: the rule is two sources, not every source."""
+    world = World("lost", "ok")
+    if third == "behind":
+        world.behind = {LCDS[0]: -600}
+    else:
+        world.lcd_errors = {LCDS[0]: RuntimeError("HTTP 503")}
+    out = _run(monkeypatch, tmp_path, world)
+    assert (world.posts, out.error) == (2, None)
 
 
 # ── (f) controls: every other create error behaves as before ───────────────

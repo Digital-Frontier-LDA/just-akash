@@ -173,3 +173,34 @@ def test_a_legitimately_absent_cursor_ends_the_listing(lcd, pagination):
     )
     got = chain.list_active_deployments(OWNER)
     assert got is not None and len(got) == 1, f"a normal end-of-list was rejected: {got!r}"
+
+
+def test_by_source_keeps_every_complete_listing_with_its_own_block_time(lcd, monkeypatch):
+    """Two sources can only confirm each other when each answer stays its own. A partial
+    listing is left out, and an unreadable block time is None, never "now"."""
+    hosts = ["https://a.example", "https://partial.example", "https://dead.example"]
+    monkeypatch.setattr(chain, "rest_urls", lambda: [*hosts, "https://blockless.example"])
+
+    def responder(base, path):
+        if "dead" in base:
+            return RuntimeError("dead")
+        if "/blocks/latest" in path:
+            if "blockless" in base:
+                return {"block": None}
+            return {"block": {"header": {"time": "2026-12-24T00:00:00.123456789Z"}}}
+        return _page(2, next_key=7 if "partial" in base else None)
+
+    calls = lcd(responder)
+    got = chain.active_deployments_by_source(OWNER)
+    assert [len(rows) for rows, _ in got] == [2, 2]
+    assert [block_time and block_time.isoformat() for _, block_time in got] == [
+        "2026-12-24T00:00:00.123456+00:00",
+        None,
+    ]
+    asked = [path for base, path in calls if base == "https://a.example"]
+    assert "/blocks/latest" in asked[0], "the block time must not be newer than the listing"
+
+
+def test_by_source_refuses_a_blank_owner(lcd):
+    lcd(lambda base, path: _page(999))
+    assert chain.active_deployments_by_source("") == []
