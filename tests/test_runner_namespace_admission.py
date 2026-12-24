@@ -1248,7 +1248,7 @@ class TestCli:
         assert "REFUSED at admission" in err
         assert "'work'" in err
         assert "declare it (RUNNER_POOL_DECLARES_NEEDS) or run it on ubuntu-latest" in err
-        assert out.read_text() == "failure_reason=JOB_REQUIRES_NAMESPACES\n"
+        assert out.read_text() == "failure_reason=" + "JOB_REQUIRES_NAMESPACES\n"
 
     def test_workflow_mode_an_impossible_declaration_refuses(self, tmp_path, capsys, monkeypatch):
         # Declaring a need the pool cannot give must never be the way past
