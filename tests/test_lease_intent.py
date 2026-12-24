@@ -341,6 +341,38 @@ def test_a_backfill_whose_bind_fails_abandons_the_intent_it_created(monkeypatch)
     assert urls[-1].endswith(f"/api/v1/lease-intents/{IID}/close")  # abandoned
 
 
+def test_backfill_a_409_naming_another_intent_is_an_error_not_a_bind(monkeypatch, capsys):
+    """Round 5: the same 409 rule for the backfill's bind: a 409 that does not name
+    THIS intent (the dseq is already bound to another) is a refusal, the just-created
+    intent is abandoned, and nothing is logged as bound -- the operator must not pick
+    up an id from the log that was never bound to the lease."""
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    monkeypatch.setenv(LI.MODE_ENV, "enforce")
+    fake = Fake(bind=409)
+    fake.bodies["bind"] = json.dumps(
+        {"detail": "900001 is already bound to 99999999-8888-7777-6666-555555555555"}
+    ).encode()
+    latest = 29_600_000
+    _chain(fake, "900001", created=latest - int(800 * 3600 / LI.BLOCK_TIME_S), latest=latest)
+    rc = LI.main(
+        [
+            "backfill",
+            "--owner",
+            CONSOLE2,
+            "--dseq",
+            "900001",
+            "--reason",
+            "backfill",
+        ],
+        transport=fake,
+    )
+    err = capsys.readouterr().err
+    assert rc == 1, err
+    urls = [c["url"] for c in fake.flynn()]
+    assert urls[-1].endswith(f"/api/v1/lease-intents/{IID}/close"), urls  # abandoned
+    assert "bound" not in err.lower(), err  # never logged as a made bind
+
+
 def test_the_close_plane_ends_the_intent_after_a_verified_close():
     """close_orphans calls the ledger AFTER the read-back proves the close, never before."""
     import inspect
@@ -357,6 +389,8 @@ def test_the_close_plane_ends_the_intent_after_a_verified_close():
 # public repo.
 D1, D2, D3 = "900001", "900002", "900003"
 I1 = "aaaa1111-2222-3333-4444-555555555555"
+I2 = "bbbb1111-2222-3333-4444-555555555555"
+I3 = "cccc1111-2222-3333-4444-555555555555"
 
 
 def _renew_argv(targets: Path) -> list[str]:
@@ -513,6 +547,138 @@ def test_renew_in_off_mode_makes_no_call_at_all_even_with_the_secret(monkeypatch
     assert fake.calls == []
 
 
+def _multi_chains(fake: Fake) -> None:
+    """All three synthetic leases ~800 h old, so each is due for renewal."""
+    latest = 29_600_000
+    created = latest - int(800 * 3600 / LI.BLOCK_TIME_S)
+    for dseq in (D1, D2, D3):
+        _chain(fake, dseq, created=created, latest=latest)
+
+
+def _multi_targets_file(tmp_path: Path, middle_hours: object) -> Path:
+    """Three live canaries in one targets file, each with its own dseq and intent id:
+    the multi-target state the workflow carries between runs (D2 finally gets a test)."""
+    p = tmp_path / "targets.json"
+    p.write_text(
+        json.dumps(
+            {
+                "p1": {
+                    "uri": "p1.example.com",
+                    "dseq": D1,
+                    "live": True,
+                    "intent_id": I1,
+                    "intent_max_hours": 860.0,
+                },
+                "p2": {
+                    "uri": "p2.example.com",
+                    "dseq": D2,
+                    "live": True,
+                    "intent_id": I2,
+                    "intent_max_hours": middle_hours,
+                },
+                "p3": {
+                    "uri": "p3.example.com",
+                    "dseq": D3,
+                    "live": True,
+                    "intent_id": I3,
+                    "intent_max_hours": 860.0,
+                },
+            }
+        )
+    )
+    return p
+
+
+def test_one_red_target_does_not_stop_the_renewal_of_the_others(monkeypatch, tmp_path, capsys):
+    """GA D-20261224-352: try ALL targets, then end red. The middle target's
+    intent_max_hours is not a number: that is the middle target's ERROR, the two
+    healthy canaries are still renewed and their raised hours are still saved, every
+    target is named in the report, and the run ends red."""
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    monkeypatch.setenv(LI.MODE_ENV, "enforce")
+    fake = Fake()
+    _multi_chains(fake)
+    t = _multi_targets_file(tmp_path, middle_hours="bad")
+    rc = LI.main(_renew_argv(t), transport=fake)
+    err = capsys.readouterr().err
+    assert rc == 1, err
+    for dseq in (D1, D2, D3):  # every target named in the report
+        assert dseq in err, err
+    assert f"{D2}: ERROR" in err, err
+    assert f"{D1}: RENEWED" in err and f"{D3}: RENEWED" in err, err
+    urls = [c["url"] for c in fake.flynn()]
+    assert any(u.endswith(f"/{I1}/renew") for u in urls), urls
+    assert any(u.endswith(f"/{I3}/renew") for u in urls), urls
+    assert not any(I2 in u for u in urls), urls  # the red target was never called
+    saved = json.loads(t.read_text())
+    assert saved["p1"]["intent_max_hours"] == math.ceil(800 + 720)
+    assert saved["p3"]["intent_max_hours"] == math.ceil(800 + 720)
+    assert saved["p2"]["intent_max_hours"] == "bad"  # the red target's state untouched
+
+
+def test_one_ledger_error_target_does_not_stop_the_others_either(monkeypatch, tmp_path, capsys):
+    """The same GA requirement for the IntentError shape: the middle target's renew is
+    refused by the ledger (HTTP 500), the healthy ones are still renewed and saved,
+    the run is red behind them."""
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    monkeypatch.setenv(LI.MODE_ENV, "enforce")
+    fake = Fake()
+    _multi_chains(fake)
+
+    def transport(req):
+        if req.full_url.endswith(f"/{I2}/renew"):
+            return 500, b""
+        return fake(req)
+
+    t = _multi_targets_file(tmp_path, middle_hours=860.0)
+    rc = LI.main(_renew_argv(t), transport=transport)
+    err = capsys.readouterr().err
+    assert rc == 1, err
+    for dseq in (D1, D2, D3):
+        assert dseq in err, err
+    assert f"{D2}: ERROR" in err, err
+    assert f"{D1}: RENEWED" in err and f"{D3}: RENEWED" in err, err
+    saved = json.loads(t.read_text())
+    assert saved["p1"]["intent_max_hours"] == math.ceil(800 + 720)
+    assert saved["p3"]["intent_max_hours"] == math.ceil(800 + 720)
+
+
+def test_a_must_extend_409_records_the_asked_hours_and_turns_red_at_the_cap(
+    monkeypatch, tmp_path, capsys
+):
+    """Round 5: the 409 'must extend' proves the ledger already allows at least the
+    ask, so the ask becomes the recorded value - stale recorded hours can no longer
+    hide what the ledger allows. Below the cap that is still a measured pass (green);
+    at the cap the canary is due for replacement, decided by the MEASURED lease age,
+    and the run is red."""
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    latest = 29_600_000
+    must_extend = json.dumps(
+        {"detail": f"intent {I1} must extend: the ask is not above the current declaration"}
+    ).encode()
+
+    # ~800 h old, recorded hours stale at 800: the ask is 1520 h, below the cap.
+    fake = Fake(renew=409)
+    fake.bodies["renew"] = must_extend
+    _chain(fake, D1, created=latest - int(800 * 3600 / LI.BLOCK_TIME_S), latest=latest)
+    t = _targets_file(tmp_path, D1, max_hours=800.0)
+    assert LI.main(_renew_argv(t), transport=fake) == 0
+    err = capsys.readouterr().err
+    assert "NOTHING_TO_EXTEND" in err, err
+    assert json.loads(t.read_text())["provider"]["intent_max_hours"] == math.ceil(800 + 720)
+
+    # ~2100 h old, recorded hours stale at 2100: the ask is the cap itself, and the
+    # 409 proves the intent is already declared to it with the margin used up.
+    fake = Fake(renew=409)
+    fake.bodies["renew"] = must_extend
+    _chain(fake, D1, created=latest - int(2100 * 3600 / LI.BLOCK_TIME_S), latest=latest)
+    t = _targets_file(tmp_path, D1, max_hours=2100.0)
+    assert LI.main(_renew_argv(t), transport=fake) == 1
+    err = capsys.readouterr().err
+    assert "DUE_FOR_REPLACEMENT" in err, err
+    assert json.loads(t.read_text())["provider"]["intent_max_hours"] == LI.FLYNN_MAX_HOURS
+
+
 def test_renew_refuses_a_lease_that_is_not_a_canary(monkeypatch, tmp_path):
     monkeypatch.setenv(LI.SECRET_ENV, SECRET)
     monkeypatch.setenv(LI.MODE_ENV, "enforce")
@@ -538,16 +704,25 @@ def test_renew_is_inert_and_silent_without_the_secret(monkeypatch, tmp_path, cap
     assert out.out == "" and out.err == ""
 
 
-def test_renew_without_live_canaries_does_nothing(monkeypatch, tmp_path, capsys):
+def test_renew_without_live_canaries_is_an_error_not_a_green(monkeypatch, tmp_path, capsys):
+    # An empty target list with the switch on is not a measured pass (round 5):
+    # ERROR, and the run is red behind it. There is nothing to read, so no call.
     monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    monkeypatch.setenv(LI.MODE_ENV, "enforce")
     fake = Fake()
-    latest = 29_600_000
-    _chain(fake, D1, created=latest - int(800 * 3600 / LI.BLOCK_TIME_S), latest=latest)
     t = tmp_path / "targets.json"
     t.write_text(json.dumps({"provider": {"uri": "x.example.com", "dseq": D1, "live": False}}))
-    assert LI.main(_renew_argv(t), transport=fake) == 0
+    assert LI.main(_renew_argv(t), transport=fake) == 1
     assert fake.calls == []
-    assert "nothing to renew" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "ERROR" in err and "no live canary" in err, err
+    # and the same for a targets file with no entries at all:
+    t2 = tmp_path / "empty.json"
+    t2.write_text("{}")
+    fake2 = Fake()
+    assert LI.main(_renew_argv(t2), transport=fake2) == 1
+    assert fake2.calls == []
+    assert "ERROR" in capsys.readouterr().err
 
 
 def test_renew_refuses_a_targets_dseq_that_is_not_plain_digits(monkeypatch, tmp_path):
@@ -657,10 +832,10 @@ RENEW_FAULTS_AND_OUTCOMES = [
         expect=(1, "ERROR", 0, None),
     ),
     dict(
-        row="no live canary: a measured empty fleet, green",
+        row="no live canary, switch on: ERROR, an empty target list is not a pass",
         mode="enforce",
         targets={"provider": {"uri": "x.example.com", "dseq": D1, "live": False}},
-        expect=(0, None, 0, "nothing to renew"),
+        expect=(1, "ERROR", 0, "no live canary"),
     ),
     dict(
         row="no intent id recorded: NO_INTENT_ID, reported, not green",
@@ -712,6 +887,38 @@ RENEW_FAULTS_AND_OUTCOMES = [
             ).encode(),
         ),
         expect=(0, "NOTHING_TO_EXTEND", 1, "nothing to extend"),
+    ),
+    dict(
+        row="409 'must extend' below the cap: NOTHING_TO_EXTEND stays green (the ask is recorded)",
+        mode="enforce",
+        age_h=800,
+        declared=800.0,
+        renew=(
+            409,
+            json.dumps(
+                {
+                    "detail": f"intent {I1} must extend: the ask is not above "
+                    "the current declaration"
+                }
+            ).encode(),
+        ),
+        expect=(0, "NOTHING_TO_EXTEND", 1, "nothing to extend"),
+    ),
+    dict(
+        row="409 'must extend' at the cap with stale recorded hours: DUE_FOR_REPLACEMENT, not green",
+        mode="enforce",
+        age_h=2100,
+        declared=2100.0,
+        renew=(
+            409,
+            json.dumps(
+                {
+                    "detail": f"intent {I1} must extend: the ask is not above "
+                    "the current declaration"
+                }
+            ).encode(),
+        ),
+        expect=(1, "DUE_FOR_REPLACEMENT", 1, "cap"),
     ),
     dict(
         row="409 'must extend' naming another intent: ERROR",
@@ -772,9 +979,29 @@ BIND_FAULTS_AND_OUTCOMES = [
         expect=(0, "BOUND", True, False),
     ),
     dict(
-        row="bind 409 saying already bound to the same dseq: ALREADY_BOUND_SAME, no abandon",
-        bind=(409, json.dumps({"detail": "intent already bound to 900001"}).encode()),
+        row="bind 409 naming this intent and this dseq: ALREADY_BOUND_SAME, no abandon",
+        bind=(
+            409,
+            json.dumps({"detail": f"intent {IID} is already bound to 900001"}).encode(),
+        ),
         expect=(0, "ALREADY_BOUND_SAME", True, False),
+    ),
+    dict(
+        row="bind 409 naming the dseq but not the intent: ERROR, abandoned, not recorded",
+        bind=(409, json.dumps({"detail": "intent already bound to 900001"}).encode()),
+        expect=(1, "ERROR", True, True),
+    ),
+    dict(
+        row="bind 409 naming the dseq and ANOTHER intent: ERROR, abandoned, not recorded",
+        bind=(
+            409,
+            json.dumps(
+                {
+                    "detail": "900001 is already bound to 99999999-8888-7777-6666-555555555555"
+                }
+            ).encode(),
+        ),
+        expect=(1, "ERROR", True, True),
     ),
     dict(
         row="bind 409 that does not say that: ERROR, abandoned, not recorded",
@@ -895,6 +1122,23 @@ def test_the_outcomes_come_from_a_closed_list_and_one_function():
     }
     for row in RENEW_FAULTS_AND_OUTCOMES + BIND_FAULTS_AND_OUTCOMES:
         assert row["expect"][1] is None or row["expect"][1] in known
+
+
+def test_summarize_is_red_on_an_unmeasured_or_unknown_outcome():
+    """D-341's unknown-outcome test, calling summarize() directly: a target still
+    NOT_MEASURED at the end is red, an outcome string nobody listed is red, a green
+    names the targets it is green for, and an empty list names nothing -- red, never
+    a green. A later change to a deny-list would show up here."""
+    rc, lines = LI.summarize([(D1, LI.NOT_MEASURED, "the target was never measured")])
+    assert rc == 1
+    assert lines == [f"{D1}: NOT_MEASURED - the target was never measured"]
+    rc, _ = LI.summarize([(D1, "SOME_UNLISTED_OUTCOME", "a future outcome")])
+    assert rc == 1, "an outcome outside the closed list is never green"
+    rc, lines = LI.summarize([(D1, LI.RENEWED, "raised")])
+    assert rc == 0
+    assert lines == [f"{D1}: RENEWED - raised"]
+    rc, lines = LI.summarize([])
+    assert rc == 1 and lines == [], "an empty list names nothing: red, never a green"
 
 
 def test_backfill_a_failed_bind_and_abandon_keeps_the_bind_error_and_names_the_id(
