@@ -4,25 +4,36 @@ The pool's runners sit in the initial user namespace with no CAP_SYS_ADMIN:
 `unshare -U`/`unshare -m` fail, and no SDL resources stanza (cpu, memory,
 storage) can grant the capability. Three checks: `check_declared` (a, before
 any lease, no network), `probe_runner` (b, first in the lease, each need by
-a direct check with a short timeout), `scan_workflow` (c, one text rule: a
-tool word counts only as the first word of a simple command). The resource
-needs memory, disk and exec-tmp are the exception: the job's SDL profile
-decides them, so `check_declared` admits them (memory:8G and disk:20G
-carry a byte amount) and the in-lease probe verifies — free memory, free
-workspace disk, and a real exec test in TMPDIR (an os.access on the
-directory would pass on a noexec mount).
+a direct check with a short timeout), `scan_workflow` (c, an early refusal
+over the workflow file's text). The resource needs memory, disk and exec-tmp
+are the exception: the job's SDL profile decides them, so `check_declared`
+admits them (memory:8G and disk:20G carry a byte amount) and the in-lease
+probe verifies — free memory, free workspace disk, and a real exec test in
+TMPDIR (an os.access on the directory would pass on a noexec mount).
 
-The text rule (c) is a hint and can miss a need: a tool inside a script,
-`sh -c`, `eval`, quoting. The in-lease probe (b) is the proof, and the
-wiring will run it for every job, whatever the scan said. Exits: 0 checked
-and nothing found (or every required need present), 2 bad input, 3 refused,
-4 not checked, which means 'probe required'.
+The scan (c) only refuses early: a tool that stands as a literal word in plain
+command position, whatever its arguments. It never says a job is clean.
+Without a finding it exits 0 and prints one line: nothing was proven, the
+probe (b) decides, and the line of the file where reading a run text stopped, if
+it did. A workflow past a cap is not read, and ends the same way.
+Known limit: a backslash in the tool word (`\\docker`, `d\\ocker`) is not decoded.
+Such a command, like every other spelling that is not literal, goes to the probe.
+The wiring will run the probe for every job, with the needs it must check.
+
+Exit codes:
+  0  scan: nothing proven; probe: every required need is present
+  2  bad input, with a short reason: an unknown or malformed need for the probe;
+     for the scan an unusable workflow path, no readable text, invalid YAML, or
+     no jobs mapping
+  3  refused: a finding, a declared need the pool cannot give, or a missing need
+  5  probe: nothing checked, since no need was given with --require
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import os
 import re
 import shutil
@@ -35,12 +46,11 @@ from dataclasses import dataclass
 
 import yaml
 
-#: CLI exit codes (refusal, bad input, not checked = probe required — all
-#: fail closed), the failure_reason the workflow writes on a refusal, and the
-#: env var that declares a job's needs.
+#: CLI exit codes (see the module docstring), the failure_reason the workflow
+#: writes on a refusal, and the env var that declares a job's needs.
 REFUSAL_EXIT = 3
 BAD_INPUT_EXIT = 2
-NOT_CHECKED_EXIT = 4
+NOTHING_CHECKED_EXIT = 5
 FAILURE_REASON = "JOB_REQUIRES_NAMESPACES"
 DECLARES_NEEDS_ENV = "RUNNER_POOL_DECLARES_NEEDS"
 #: The only workflow paths the CLI accepts, and the env var carrying the
@@ -58,6 +68,8 @@ MAX_SCAN_CHARS = 2_000_000
 MAX_HOSTED_LABELS = 20
 #: Total raw lines the line lookup may read in one scan; past it a finding's line is 0.
 MAX_LINE_LOOKUP_LINES = 2_000_000
+#: The lines named in the output as those where reading stopped; the rest is a count.
+MAX_NAMED_STOPS = 10
 #: The env var carrying the lease's storage size to the probe, alongside
 #: `probe --lease-storage`. Not given or unreadable = disk missing.
 LEASE_STORAGE_ENV = "RUNNER_POOL_LEASE_STORAGE"
@@ -95,8 +107,8 @@ POOL_CAN_GIVE: frozenset[str] = frozenset({"memory", "disk", "exec-tmp"})
 AMOUNTED_NEEDS: frozenset[str] = frozenset({"memory", "disk"})
 _AMOUNT_RE = re.compile(r"([1-9][0-9]*)([GM])\Z")
 _AMOUNT_MULTIPLIERS = {"G": 1024**3, "M": 1024**2}
-#: (c) The tool words and the needs each stands for; the rule reads no
-#: subcommand, so a first-word tool is declared with every need of its set.
+#: (c) The tools and the needs each stands for; the rule reads no subcommand,
+#: so a tool is declared with every need of its set.
 TOOL_NEEDS: Mapping[str, tuple[str, ...]] = {
     "docker": ("container-build", "container-run", "compose"),
     "podman": ("container-build", "container-run", "compose"),
@@ -105,6 +117,11 @@ TOOL_NEEDS: Mapping[str, tuple[str, ...]] = {
     "podman-compose": ("compose",),
     "unshare": ("user-namespace", "mount-namespace"),
 }
+#: (c) What every scan that does not refuse prints.
+NOTHING_PROVEN = (
+    "nothing proven: this scan only refuses early and the in-lease probe decides (not read: "
+    "uses:, container:, services:, scripts, commands that are not simple and literal)"
+)
 #: (b) The direct checks' targets and their short timeout.
 KVM_DEVICE = "/dev/kvm"
 FUSE_DEVICE = "/dev/fuse"
@@ -388,91 +405,71 @@ def probe_runner() -> ProbeResult:
     )
 
 
-#: (c) The simple-command separators: newlines, `;`, `&&`, `||`, `|`, `|&`,
-#: and a single '&' — but never the '&' inside 2>&1, >& or &> (a '>' on
-#: either side makes it a redirect, not a separator).
-_SIMPLE_COMMAND_SPLIT = re.compile(r"&&|\|\||\|&|\||(?<!>)&(?![>])|[;\n]")
-_ASSIGN_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-_LAUNCHERS = frozenset({"sudo", "env", "exec", "command", "time", "nohup"})
-#: Words that can sit before the first word of a simple command without
-#: being that word: shell metachars and the shell's control words.
-_SKIP_WORDS = frozenset({"(", "{", "!", "then", "do", "else", "elif", "if", "while", "until"})
+#: (c) One piece of a literal word: a plain character, or quoted text without an
+#: expansion. In these patterns a line continuation, a backslash and a newline, counts
+#: as nothing, as in the shell; in single quotes and in comments it is none. The choices
+#: differ in their first character, so matching takes linear time.
+_PIECE = r"""(?:[A-Za-z0-9_@%+=:,./-]|'[^'\n]*'|"(?:[^"$`\\\n]|\\\n)*")"""
+#: The first word of a line when it is literal. A blank, the end of the line or an
+#: operator ends it, but `<(` and `>(` are part of a word. A word before a parenthesis
+#: is the name of a function.
+_COMMAND_WORD = re.compile(
+    rf"(?:[\t ]|\\\n)*({_PIECE}(?:{_PIECE}|\\\n)*)"
+    r"(?=[\t \n;&|]|[<>](?!\()|\Z)(?!(?:[\t ]|\\\n)*\()"
+)
+_QUOTED = re.compile(r"""(?:'[^']*'|"[^"]*")""")
+#: A line up to its end or to the first thing in it that is not literal: an operator, a
+#: redirection (a here-document too), an expansion, a pattern, an escape or an open
+#: quote. A comment, alone or after a blank, is part of the line.
+_LITERAL_LINE = re.compile(
+    rf"(?:\\\n)*(?:\#[^\n]*)?(?:[\t ](?:\\\n)*(?:\#[^\n]*)?|\\\n|{_PIECE})*"
+)
+#: After these the next line may be no command of its own, or may never run.
+_STOP_WORDS = frozenset(
+    {"if", "while", "until", "for", "case", "select", "function", "exit", "exec"}
+)
+#: The shells whose text is read; a step without a shell runs under one of them.
+_READ_SHELLS = ("bash", "sh")
 
 
-def _skip_assignment(words: list[str], i: int) -> int:
-    """Past one leading VAR=value word. A quoted value may hold spaces
-    ('FOO="a b"'), so the words up to and including the closing quote are
-    part of the value, not command words."""
-    word = words[i]
-    value = word.split("=", 1)[1]
-    i += 1
-    quote = None
-    if value.startswith('"'):
-        quote = '"'
-        if len(value) > 1 and value.endswith('"') and not value.endswith('\\"'):
-            return i
-    elif value.startswith("'"):
-        quote = "'"
-        if len(value) > 1 and value.endswith("'"):
-            return i
-    if quote is None:
-        return i
-    while i < len(words) and quote not in words[i]:
-        i += 1
-    return i + 1
-
-
-def _first_command_word(words: list[str]) -> str | None:
-    """The first word of the simple command, or None. Skips '(' '{' '!' and
-    the control words, leading VAR=value words (a quoted value may hold
-    spaces), the launchers and their option words, and, for env,
-    VAR=value words."""
-    i = 0
-    after_launcher = False
-    while i < len(words):
-        word = words[i]
-        if word in _SKIP_WORDS:
-            after_launcher = False
-            i += 1
+def tool_uses(text: str, stops: list[int] | None = None) -> tuple[str, ...]:
+    """(c) The tools in plain command position in one step's text: the literal first
+    word of a line, by name or absolute path, quotes removed, whatever its arguments.
+    Lines are read from the top, with CRLF as LF and continued lines as one. Reading
+    stops after the first line that is not literal to its end, since what follows may
+    be inside a quote, a here-document, a group or a function. The 1-based line of the
+    text where it stopped, if it did, is added to `stops`. A tool missed here, such as
+    one behind an operator, an assignment or a launcher, or one written with a
+    backslash, is left to the probe."""
+    text = text.replace("\r\n", "\n")
+    tools: list[str] = []
+    start = 0
+    while start < len(text):
+        word = _COMMAND_WORD.match(text, start)
+        name = ""
+        if word:
+            joined = word.group(1).replace("\\\n", "")
+            name = _QUOTED.sub(lambda quoted: quoted.group()[1:-1], joined)
+        tool = name.rsplit("/", 1)[-1] if name.startswith("/") else name
+        if tool in TOOL_NEEDS:
+            tools.append(tool)
+        literal = _LITERAL_LINE.match(text, start)
+        end = literal.end() if literal else start
+        # GitHub replaces an expression before the shell runs, in a comment too.
+        expression = text.find("${{", start, end)
+        if word and name in _STOP_WORDS:
+            stop = word.start(1)
+        elif expression >= 0:
+            stop = expression
+        elif end < len(text) and text[end] != "\n":
+            stop = end
+        else:
+            start = end + 1
             continue
-        if word in _LAUNCHERS:
-            after_launcher = True
-            i += 1
-            continue
-        # A VAR=value word is never the tool: the leading ones, and the
-        # ones a launcher (env) may carry; a quoted value may hold spaces.
-        if _ASSIGN_WORD.match(word):
-            i = _skip_assignment(words, i)
-            continue
-        if word.startswith("-") and after_launcher:
-            i += 1
-            continue
+        if stops is not None:
+            stops.append(text.count("\n", 0, stop) + 1)
         break
-    if i >= len(words):
-        return None
-    return words[i]
-
-
-def tool_uses(text: str) -> tuple[str, ...]:
-    """(c) The tool words that count in one run step's text. A tool word
-    counts only as the FIRST word of a simple command, after leading
-    `VAR=value` words, '(' '{' '!', the control words, and sudo/env/
-    exec/command/time/nohup (with their option words; for env, VAR=value
-    words too). The first word counts by its basename with a leading
-    backslash removed. No tokenizer, no subcommand list, no quote
-    stripping: a tool word anywhere else (a path, a file name, an argument,
-    a quoted string) never counts."""
-    found: list[str] = []
-    for part in _SIMPLE_COMMAND_SPLIT.split(text):
-        word = _first_command_word(part.split())
-        if word is None:
-            continue
-        base = word[1:] if word.startswith("\\") else word
-        if "/" in base:
-            base = base.rsplit("/", 1)[-1]
-        if base in TOOL_NEEDS and base not in found:
-            found.append(base)
-    return tuple(found)
+    return tuple(dict.fromkeys(tools))
 
 
 @dataclass(frozen=True)
@@ -488,28 +485,17 @@ class ToolUse:
 
 @dataclass(frozen=True)
 class WorkflowScan:
-    """The outcome over one workflow file's text; `checked` false means no
-    finding and something NOT checked (never admitted, passed or safe)."""
+    """The findings in one workflow file's text. None proves nothing. `bad_input`
+    says why the text is not a workflow file, if it is not. `stopped` holds the
+    lines of the file where reading a run text stopped, each once."""
 
-    checked: bool
-    not_checked_reason: str = ""
     findings: tuple[ToolUse, ...] = ()
+    bad_input: str = ""
+    stopped: tuple[int, ...] = ()
 
     @property
     def refused(self) -> bool:
-        return self.checked and bool(self.findings)
-
-
-def _not_checked(reason: str) -> WorkflowScan:
-    return WorkflowScan(checked=False, not_checked_reason=reason)
-
-
-def _scan_result(findings: list[ToolUse], unread: str) -> WorkflowScan:
-    """A finding refuses whatever could not be read beside it; without one,
-    anything unread makes the file NOT CHECKED."""
-    if findings or not unread:
-        return WorkflowScan(checked=True, findings=tuple(findings))
-    return _not_checked(unread)
+        return bool(self.findings)
 
 
 def _escape_log_text(value: str) -> str:
@@ -517,19 +503,38 @@ def _escape_log_text(value: str) -> str:
     return _CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", value)
 
 
-class _MergeKeyError(ValueError):
-    """A YAML merge key anywhere: the loader refuses it before any alias
-    expansion, which a text regex could not see ('!!merge', '? <<')."""
+class _YamlText(str):
+    """A text from the file that knows the line of the file where it starts."""
+
+    first_line = 0
+    #: A `|` block, the only style that keeps the lines of the file as they are.
+    keeps_lines = False
+
+    def file_line(self, line: int) -> int:
+        """The line of the file for a 1-based line of this text; in a style where YAML
+        joins or escapes lines, the line where the text starts."""
+        return self.first_line + line - 1 if self.keeps_lines else self.first_line
 
 
 class _NoMergeLoader(yaml.SafeLoader):
     """A SafeLoader that refuses merge key nodes (the tag '<<', '!!merge'
-    and '? <<' all become) — SafeLoader otherwise expands them."""
+    and '? <<' all become), which a text regex cannot always see — SafeLoader
+    otherwise expands them. Its texts know their line."""
+
+    def construct_scalar(self, node):
+        value = super().construct_scalar(node)
+        if not isinstance(node, yaml.ScalarNode):
+            return value
+        text = _YamlText(value)
+        # A block starts on the line after its `|` or `>`; a mark counts from 0.
+        text.first_line = node.start_mark.line + (2 if node.style in ("|", ">") else 1)
+        text.keeps_lines = node.style == "|"
+        return text
 
     def flatten_mapping(self, node):
         for key_node, _value in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
-                raise _MergeKeyError("merge key")
+                raise ValueError("merge key")
         super().flatten_mapping(node)
 
 
@@ -546,16 +551,16 @@ def _max_bracket_depth(text: str) -> int:
     return peak
 
 
-def _step_texts(step: object) -> tuple[str, ...]:
+def _step_texts(step: object) -> tuple[_YamlText, ...]:
     """The command texts of one step: a string, or a mapping's `run` value."""
-    if isinstance(step, str):
+    if isinstance(step, _YamlText):
         return (step,)
     if isinstance(step, dict):
         run = step.get("run")
-        if isinstance(run, str):
+        if isinstance(run, _YamlText):
             return (run,)
         if isinstance(run, list):
-            return tuple(item for item in run if isinstance(item, str))
+            return tuple(item for item in run if isinstance(item, _YamlText))
     return ()
 
 
@@ -568,27 +573,11 @@ def _step_items(step: object) -> int:
     return max(1, sum(len(value) for value in values if isinstance(value, (list, dict))))
 
 
-def _step_unreadable(step: object) -> bool:
-    """True when a step holds something this scan cannot read as text: a step
-    that is neither a string nor a mapping, a `run` or `command` that is not
-    a string or a list of strings, or a `with` that is not a mapping of plain
-    scalars (GitHub passes a number or a boolean input as a string)."""
-    if isinstance(step, str):
-        return False
-    if not isinstance(step, dict):
-        return True
-    for key in ("run", "command"):
-        if key in step:
-            value = step[key]
-            items = value if isinstance(value, list) else [value]
-            if not all(isinstance(item, str) for item in items):
-                return True
-    if "with" not in step:
-        return False
-    inputs = step["with"]
-    return not isinstance(inputs, dict) or not all(
-        value is None or isinstance(value, (str, int, float)) for value in inputs.values()
-    )
+def _default_shell(node: object) -> object:
+    """The `defaults.run.shell` of a workflow or a job; None without one."""
+    for key in ("defaults", "run", "shell"):
+        node = node.get(key) if isinstance(node, dict) else None
+    return node
 
 
 def _line_of(raw_lines: list[str], text: str, after: int, budget: list[int]) -> int:
@@ -655,80 +644,69 @@ def _runs_on_hosted(runs_on: object) -> bool:
 
 
 def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> WorkflowScan:
-    """(c) ONE text rule over one caller workflow file's text: every run step
-    of every job is judged by `tool_uses`; a tool word whose needs are not
-    all in `declared` (the job's RUNNER_POOL_DECLARES_NEEDS) is a finding.
-    The text is data: parsed under the caps by a SafeLoader subclass that
-    refuses merge keys; nothing is executed. Job ids that are not strings
-    (a YAML boolean, a giant int) are kept and printed as str() cut to 80
-    chars. A job with `uses` and no `steps` calls a reusable workflow and is
-    skipped. A job that cannot be read (not a mapping, no steps list), a step
-    with a value that is not text, or a scan past its caps is NOT CHECKED,
-    unless a finding refuses the file."""
-    if text is None or not text.strip():
-        return _not_checked("no workflow file text was given")
-    if len(text) > MAX_WORKFLOW_TEXT_CHARS:
-        return _not_checked("the workflow file text is too large to scan")
-    if _MERGE_KEY_RE.search(text):
-        return _not_checked(
-            "the workflow file uses a YAML merge key ('<<'), whose alias expansion "
-            "this scan refuses to bound"
-        )
-    if _max_bracket_depth(text) > MAX_YAML_NESTING_DEPTH:
-        return _not_checked("the workflow file is nested too deeply to scan")
+    """(c) An early refusal over one caller workflow file's text: a tool that
+    `tool_uses` finds in a run step, with needs not all in `declared` (the job's
+    RUNNER_POOL_DECLARES_NEEDS), is a finding. The text is data: parsed under
+    the caps by a SafeLoader subclass that refuses merge keys; nothing is
+    executed. Job ids that are not strings (a YAML boolean, a giant int) are
+    kept and printed as str() cut to 80 chars. Not read: a job on hosted
+    labels or without a steps list, a step under a shell other than bash or
+    sh, a value that is not text, and whatever is past a cap. No text, invalid
+    YAML and a text without a jobs mapping are bad input."""
+    if text is None:
+        return WorkflowScan(bad_input="no readable workflow file text was given")
+    if (
+        len(text) > MAX_WORKFLOW_TEXT_CHARS
+        or _MERGE_KEY_RE.search(text)
+        or _max_bracket_depth(text) > MAX_YAML_NESTING_DEPTH
+    ):
+        return WorkflowScan()
     try:
         doc = yaml.load(text, Loader=_NoMergeLoader)  # noqa: S506 - a SafeLoader subclass
-    except _MergeKeyError:
-        return _not_checked(
-            "the workflow file uses a YAML merge key, whose alias expansion "
-            "this scan refuses to bound"
-        )
-    except Exception:
-        return _not_checked("the workflow file is not valid YAML")
-    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
-        return _not_checked("no `jobs` mapping in the workflow file")
+    except yaml.YAMLError:
+        return WorkflowScan(bad_input="the workflow file is not valid YAML")
+    except Exception:  # valid YAML that the loader refuses (a merge key) or cannot build
+        return WorkflowScan()
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    if not isinstance(jobs, dict):
+        return WorkflowScan(bad_input="no 'jobs' mapping in the workflow file")
     raw = text.splitlines()
     findings: list[ToolUse] = []
-    unread = ""
-    cursor = steps_seen = chars_seen = jobs_seen = 0
+    stopped: dict[int, None] = {}  # in the order read, each line once
+    cursor = steps_seen = chars_seen = 0
     budget = [MAX_LINE_LOOKUP_LINES]
-    for job_id, job in doc["jobs"].items():
-        # Every job counts, skipped or not, so aliased jobs cannot run unbounded.
-        jobs_seen += 1
-        if jobs_seen > MAX_SCAN_STEPS:
-            return _scan_result(findings, "the workflow file is too large to scan")
-        label = _job_label(job_id)
-        if not isinstance(job, dict):
-            unread = unread or f"job '{_escape_log_text(label)}' is not a mapping"
-            continue
-        if ("uses" in job and "steps" not in job) or _runs_on_hosted(job.get("runs-on")):
+    # Every job counts, skipped or not, so aliased jobs cannot run unbounded.
+    for job_id, job in itertools.islice(jobs.items(), MAX_SCAN_STEPS):
+        if not isinstance(job, dict) or _runs_on_hosted(job.get("runs-on")):
             continue
         steps = job.get("steps")
         if not isinstance(steps, list):
-            unread = unread or f"job '{_escape_log_text(label)}' has no steps list"
             continue
+        shell = _default_shell(job) or _default_shell(doc) or "bash"
         for index, step in enumerate(steps, start=1):
             # Every step counts, run or not; a list or `with` counts per item.
             steps_seen += _step_items(step)
             if steps_seen > MAX_SCAN_STEPS:
-                return _scan_result(findings, "the workflow file is too large to scan")
-            if not unread and _step_unreadable(step):
-                unread = f"job '{_escape_log_text(label)}' step {index} cannot be read as text"
+                return WorkflowScan(tuple(findings), stopped=tuple(stopped))
+            if ((isinstance(step, dict) and step.get("shell")) or shell) not in _READ_SHELLS:
+                continue
             for text_ in _step_texts(step):
                 chars_seen += len(text_)
                 if chars_seen > MAX_SCAN_CHARS:
-                    return _scan_result(findings, "the workflow file is too large to scan")
-                missing = [
-                    tool for tool in tool_uses(text_) if not set(TOOL_NEEDS[tool]) <= declared
-                ]
+                    return WorkflowScan(tuple(findings), stopped=tuple(stopped))
+                stops: list[int] = []
+                tools = tool_uses(text_, stops)
+                stopped.update((text_.file_line(line), None) for line in stops)
+                missing = [tool for tool in tools if not set(TOOL_NEEDS[tool]) <= declared]
                 if not missing:
                     continue
                 line = _line_of(raw, text_, cursor, budget)
                 cursor = max(cursor, line)
+                label = _job_label(job_id)
                 findings.extend(
                     ToolUse(label, index, line, tool, TOOL_NEEDS[tool]) for tool in missing
                 )
-    return _scan_result(findings, unread)
+    return WorkflowScan(tuple(findings), stopped=tuple(stopped))
 
 
 def refusal_message(file: str, findings: Iterable[ToolUse]) -> str:
@@ -743,6 +721,18 @@ def refusal_message(file: str, findings: Iterable[ToolUse]) -> str:
         "on ubuntu-latest: the runner pool has no CAP_SYS_ADMIN and no device access, and no "
         "SDL stanza grants either"
     )
+
+
+def nothing_proven_message(stopped: tuple[int, ...]) -> str:
+    """The one line of a scan without a finding: nothing was proven, and the lines of
+    the file where reading stopped, if any."""
+    if not stopped:
+        return NOTHING_PROVEN
+    lines = "line " if len(stopped) == 1 else "lines "
+    lines += ", ".join(str(line) for line in stopped[:MAX_NAMED_STOPS])
+    if len(stopped) > MAX_NAMED_STOPS:
+        lines += f" and {len(stopped) - MAX_NAMED_STOPS} more"
+    return f"{NOTHING_PROVEN}; reading stopped at {lines}"
 
 
 def validate_workflow_path(path: str | None) -> str | None:
@@ -778,66 +768,53 @@ def validate_workflow_path(path: str | None) -> str | None:
     return None
 
 
-def _declared_from_env() -> frozenset[str]:
-    raw = os.environ.get(DECLARES_NEEDS_ENV) or ""
-    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+def _refused(message: str) -> int:
+    """Print the refusal and give the workflow its failure_reason."""
+    print(message, file=sys.stderr)
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(f"failure_reason={FAILURE_REASON}\n")
+    return REFUSAL_EXIT
 
 
-def _print_not_checked(reason: str) -> int:
-    print(f"NOT CHECKED: {reason}")
-    return NOT_CHECKED_EXIT
+def _bad_input(reason: str) -> int:
+    print(f"bad input: {reason}", file=sys.stderr)
+    return BAD_INPUT_EXIT
 
 
-def _main_scan(path: str | None, text_file: str | None, text_env: str | None) -> int:
+def _workflow_text(text_file: str | None) -> str | None:
+    """The workflow text from the env var, else from the file; None without one."""
+    text = os.environ.get(WORKFLOW_TEXT_ENV)
+    if text is not None or text_file is None:
+        return text
+    try:
+        # Bounded read: at most the cap plus one, never the whole file.
+        with open(text_file, encoding="utf-8") as fh:
+            return fh.read(MAX_WORKFLOW_TEXT_CHARS + 1)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _main_scan(path: str | None, text_file: str | None) -> int:
     # (a) first: a declared need the pool cannot give is not the way past
     # the rule — an unknown or impossible need refuses before anything else.
-    declared = _declared_from_env()
+    raw = os.environ.get(DECLARES_NEEDS_ENV) or ""
     # In the order written, so the refusal names the first impossible need.
-    raw_declared = os.environ.get(DECLARES_NEEDS_ENV) or ""
-    decision = check_declared(
-        dict.fromkeys(part.strip() for part in raw_declared.split(",") if part.strip())
-    )
+    needs = dict.fromkeys(part.strip() for part in raw.split(",") if part.strip())
+    decision = check_declared(needs)
     if not decision.admitted:
-        print(f"REFUSED at admission: {decision.reason}", file=sys.stderr)
-        out = os.environ.get("GITHUB_OUTPUT")
-        if out:
-            with open(out, "a", encoding="utf-8") as fh:
-                fh.write(f"failure_reason={FAILURE_REASON}\n")
-        return REFUSAL_EXIT
-    if not path:
-        return _print_not_checked("no workflow path was given")
-    bad = validate_workflow_path(path)
-    if bad:
-        return _print_not_checked(f"the workflow path is not usable: {bad}")
-    if text_env is not None:
-        text = text_env
-    elif text_file is not None:
-        try:
-            # Bounded read: at most the cap plus one, never the whole file.
-            with open(text_file, encoding="utf-8") as fh:
-                text = fh.read(MAX_WORKFLOW_TEXT_CHARS + 1)
-        except (OSError, UnicodeDecodeError):
-            return _print_not_checked("the workflow file text could not be read")
-    else:
-        return _print_not_checked("no workflow file text was given")
-    scan = scan_workflow(text, declared)
-    if not scan.checked:
-        return _print_not_checked(scan.not_checked_reason)
-    if scan.findings:
-        print(
-            f"::error title=Pool admission refused::{refusal_message(path, scan.findings)}",
-            file=sys.stderr,
-        )
-        out = os.environ.get("GITHUB_OUTPUT")
-        if out:
-            with open(out, "a", encoding="utf-8") as fh:
-                fh.write(f"failure_reason={FAILURE_REASON}\n")
-        return REFUSAL_EXIT
-    print(
-        "no undeclared tool use found in the run steps (a hint that can miss a need, for "
-        f"example inside a script: declare it in {DECLARES_NEEDS_ENV}; the in-lease probe is "
-        "the proof)"
-    )
+        return _refused(f"REFUSED at admission: {decision.reason}")
+    problem = validate_workflow_path(path)
+    if path is None or problem:
+        return _bad_input(f"workflow path: {problem}")
+    scan = scan_workflow(_workflow_text(text_file), frozenset(needs))
+    if scan.bad_input:
+        return _bad_input(scan.bad_input)
+    if scan.refused:
+        message = refusal_message(path, scan.findings)
+        return _refused(f"::error title=Pool admission refused::{message}")
+    print(nothing_proven_message(scan.stopped))
     return 0
 
 
@@ -864,6 +841,9 @@ def _main_probe(require: str | None, lease_storage: str | None = None) -> int:
     else:
         print(f"lease storage: {lease_bytes} bytes")
     print(f"tmpdir executable: {'yes' if result.tmpdir_executable else 'no'}")
+    if not required:
+        print("nothing checked: no need was given with --require", file=sys.stderr)
+        return NOTHING_CHECKED_EXIT
     missing: list[str] = []
     for name, amount, part in required:
         if name in ("memory", "disk"):
@@ -893,10 +873,10 @@ def _main_probe(require: str | None, lease_storage: str | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Refuse pool work that needs what the runner pool cannot give. Without a "
-        "command, scan one workflow file's text: a hint that can miss a need (a tool inside a "
-        "script, sh -c, eval, quoting). 'probe', run in the lease for every job, is the proof.",
-        epilog="Exit codes: 0 nothing found, or every required need present; 2 bad input; "
-        "3 refused; 4 not checked = probe required.",
+        "command, scan one workflow file's text: this only refuses early and proves nothing. "
+        "'probe', run in the lease for every job, checks each need given with --require.",
+        epilog="Exit codes: 0 nothing proven (scan), or every required need present (probe); "
+        "2 bad input; 3 refused; 5 nothing checked (probe without a need in --require).",
     )
     ap.add_argument("command", nargs="?", choices=["probe"], default=None)
     ap.add_argument("--workflow-path", default=None)
@@ -906,9 +886,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.command == "probe":
         return _main_probe(args.require, args.lease_storage)
-    return _main_scan(
-        args.workflow_path, args.workflow_text_file, os.environ.get(WORKFLOW_TEXT_ENV)
-    )
+    return _main_scan(args.workflow_path, args.workflow_text_file)
 
 
 if __name__ == "__main__":

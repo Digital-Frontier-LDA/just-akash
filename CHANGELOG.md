@@ -148,18 +148,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     limit, and is 0 when no limit file is visible. Disk is bounded by `--lease-storage` (or
     `RUNNER_POOL_LEASE_STORAGE`), and is missing without it.
   - the workflow scan (`--workflow-path`, with the text in `ADMISSION_WORKFLOW_TEXT` or
-    `--workflow-text-file`): `docker`, `podman`, `buildah`, `docker-compose`,
-    `podman-compose` or `unshare` as the first word of a simple command in a run step refuses.
-    A job that only calls a reusable workflow is skipped, and a finding refuses even when
-    another job cannot be read.
+    `--workflow-text-file`): only refuses early. `docker`, `podman`, `buildah`,
+    `docker-compose`, `podman-compose` or `unshare` refuses when it is the literal first word
+    of a line in a run step, whatever its arguments (just-akash-0pul). So
+    `docker build -t "$IMAGE" .` refuses. A tool behind an operator, a condition, a
+    `VAR=value` word, a launcher (`sudo`, `env`, `timeout`) or a function of the same name, or
+    named by a variable, is not refused. An operator directly after the word (`docker; ls`,
+    `docker>log`), a line continuation, a comment at the end of an earlier line and CRLF line
+    endings do not hide a tool. A step is read only up to its first line that is not literal
+    to its end; a line that opens a here-document is such a line. Known limit: a backslash in
+    the tool word (`\docker`, `d\ocker`) is not decoded, and the command goes to the probe.
 
-  The scan's text rule is a hint and can miss a need: a tool inside a script, `sh -c`, `eval`,
-  quoting. The in-lease probe verifies only the needs passed to it; it cannot prove that the
-  declaration is complete. The wiring will run it for every job. Exit codes:
-  0 nothing found (or every required need present), 2 bad input, 3 refused, 4 not checked, which
-  means the probe is required. The file is parsed as data by a `yaml.SafeLoader` subclass that
-  refuses merge keys; text over 1,000,000 characters, brackets nested over 100 deep, and a scan
-  over 10,000 steps or 2,000,000 characters of run text are not checked.
+  The scan never says that a job is clean. When it does not refuse, it exits 0 with one line:
+  nothing was proven, the in-lease probe decides, and the lines of the file where reading a run
+  text stopped, if it did (the first 10, then a count; where YAML joins the lines of a text,
+  the line where that text starts). An unusable workflow path, no readable
+  text, invalid YAML and a text without a `jobs` mapping are bad input: exit 2 with a short
+  reason. It does not read `uses:`, `container:`, `services:`, scripts, or steps under a shell
+  other than `bash` or `sh`. The probe verifies only the needs passed to it, so it cannot prove
+  that the declaration is complete; with no need in `--require` it ends as "nothing checked", exit 5,
+  never as a pass. The wiring will run it for every job. Exit codes: 0 nothing proven (scan) or
+  every required need present (probe), 2 bad input, 3 refused, 5 nothing checked (probe). The
+  file is parsed as data by a `yaml.SafeLoader` subclass that refuses merge keys; text over
+  1,000,000 characters, brackets nested over 100 deep, and anything past 10,000 steps or
+  2,000,000 characters of run text are not read.
 
 ### Fixed
 
