@@ -174,9 +174,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   nothing was proven, the in-lease probe decides, and the lines of the file where reading a run
   text stopped, if it did (the first 10, then a count; where YAML joins the lines of a text,
   the line where that text starts). An unusable workflow path, no readable
-  text, invalid YAML and a text without a `jobs` mapping are bad input: exit 2 with a short
-  reason. It does not read `uses:`, `container:`, `services:`, scripts, or steps under a shell
-  other than `bash` or `sh`. The probe verifies only the needs passed to it, so it cannot prove
+  text, YAML that is invalid or can't be loaded (such as an impossible date) and a text without
+  a `jobs` mapping are bad input: exit 2 with a short reason. It does not read `uses:`,
+  `container:`, `services:`, scripts, or steps under a shell other than `bash` or `sh`. The probe verifies only the needs passed to it, so it cannot prove
   that the declaration is complete; with no need in `--require` it ends as "nothing checked", exit 5,
   never as a pass. Exit codes: 0 nothing proven (scan) or
   every required need present (probe), 2 bad input, 3 refused, 5 nothing checked (probe). The

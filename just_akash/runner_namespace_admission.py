@@ -24,8 +24,8 @@ runner-pool.yml runs (a) only, on its `job-needs` input, through the standard-li
 Exit codes:
   0  scan: nothing proven; probe: every required need is present
   2  bad input, with a short reason: an unknown or malformed need for the probe;
-     for the scan an unusable workflow path, no readable text, invalid YAML, or
-     no jobs mapping
+     for the scan an unusable workflow path, no readable text, YAML that is
+     invalid or cannot be loaded, or no jobs mapping
   3  refused: a finding, a declared need the pool cannot give, or a missing need
   5  probe: nothing checked, since no need was given with --require
 """
@@ -563,7 +563,8 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     kept and printed as str() cut to 80 chars. Not read: a job on hosted
     labels or without a steps list, a step under a shell other than bash or
     sh, a value that is not text, and whatever is past a cap. No text, invalid
-    YAML and a text without a jobs mapping are bad input."""
+    YAML, YAML that cannot be loaded and a text without a jobs mapping are bad
+    input."""
     if text is None:
         return WorkflowScan(bad_input="no readable workflow file text was given")
     if (
@@ -576,8 +577,10 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
         doc = yaml.load(text, Loader=_NoMergeLoader)  # noqa: S506 - a SafeLoader subclass
     except yaml.YAMLError:
         return WorkflowScan(bad_input="the workflow file is not valid YAML")
-    except Exception:  # valid YAML that the loader refuses (a merge key) or cannot build
-        return WorkflowScan()
+    except Exception as exc:  # valid YAML that the loader refuses (a merge key) or cannot build
+        return WorkflowScan(
+            bad_input=f"the workflow file could not be loaded ({type(exc).__name__})"
+        )
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
     if not isinstance(jobs, dict):
         return WorkflowScan(bad_input="no 'jobs' mapping in the workflow file")
