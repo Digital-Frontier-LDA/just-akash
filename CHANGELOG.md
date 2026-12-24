@@ -139,14 +139,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   common finalized state height and complete agreeing deployment/group/lease populations.
   Registered observations refuse redirects and missing height echoes. Financial
   settlement remains separate; runner migration and durable broker wiring remain gated.
+- `job-needs` for `runner-pool.yml` (just-akash-wyjz, GA D-20261224-224): an optional JSON map
+  from job id to what that job needs from its runner, such as
+  `{"build": "memory:4Gi,disk:20Gi,exec-tmp"}`. The pool job checks it before any lease. A
+  malformed map, an unknown need, a need the pool can't give, or more memory or disk than the
+  pool's own `memory` and `storage` fails the pool job with no deployment and the new
+  `failure_reason` `JOB_NEEDS_REFUSED`; the error line names each job and the fix. An empty map
+  refuses nothing, and the run says that nothing was declared and nothing was checked, so
+  existing callers are unchanged. A pass means that the pool's settings allow the declared
+  needs; nothing is tested on a runner. The check is the new standard-library file
+  `just_akash.runner_needs`, split out of `runner_namespace_admission`. The workflow scan's
+  refusal no longer offers declaring the need as a remedy, because that is refused as well.
 - `just_akash.runner_namespace_admission`: refuse a pool job that needs what the runner pool
-  cannot give (#398, GA D-20261223-171 and D-20261223-287). Nothing calls the module yet; the
-  workflow wiring is a separate change. Three checks:
+  cannot give (#398, GA D-20261223-171 and D-20261223-287). Three checks, of which
+  `runner-pool.yml` runs only the first, on its `job-needs` input (see that entry):
   - `check_declared`, before any lease: the needs in `RUNNER_POOL_DECLARES_NEEDS`. The pool
     cannot give `container-build`, `container-run`, `compose`, `user-namespace`,
     `mount-namespace`, `kvm`, `fuse` or `docker-socket`, so those refuse, as does an unknown
-    name. `memory:8G`, `disk:20G` (an amount in G or M) and `exec-tmp` admit, for the probe to
-    verify.
+    name. `memory:8Gi`, `disk:20Gi` (an amount in Gi or Mi, or in G or M with the same
+    meaning) and `exec-tmp` admit, for the probe to verify.
   - `probe --require a,b`, in the lease: tests each need directly and exits 3 naming every
     missing one; a check that could not be made is missing. Memory is bounded by the cgroup
     limit, and is 0 when no limit file is visible. Disk is bounded by `--lease-storage` (or
@@ -167,11 +178,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   nothing was proven, the in-lease probe decides, and the lines of the file where reading a run
   text stopped, if it did (the first 10, then a count; where YAML joins the lines of a text,
   the line where that text starts). An unusable workflow path, no readable
-  text, invalid YAML and a text without a `jobs` mapping are bad input: exit 2 with a short
-  reason. It does not read `uses:`, `container:`, `services:`, scripts, or steps under a shell
-  other than `bash` or `sh`. The probe verifies only the needs passed to it, so it cannot prove
+  text, YAML that is invalid, has a merge key or can't be loaded (such as an impossible date) and
+  a text without a `jobs` mapping are bad input: exit 2 with a short reason. It does not read `uses:`,
+  `container:`, `services:`, scripts, or steps under a shell other than `bash` or `sh`. The probe verifies only the needs passed to it, so it cannot prove
   that the declaration is complete; with no need in `--require` it ends as "nothing checked", exit 5,
-  never as a pass. The wiring will run it for every job. Exit codes: 0 nothing proven (scan) or
+  never as a pass. Exit codes: 0 nothing proven (scan) or
   every required need present (probe), 2 bad input, 3 refused, 5 nothing checked (probe). The
   file is parsed as data by a `yaml.SafeLoader` subclass that refuses merge keys; text over
   1,000,000 characters, brackets nested over 100 deep, and anything past 10,000 steps or
