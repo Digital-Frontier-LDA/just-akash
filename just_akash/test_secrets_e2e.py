@@ -36,7 +36,7 @@ from ._e2e import (
     robust_destroy,
 )
 from .deployment_receipt import DeploymentReceipt, decode_receipt
-from .paid_create import receipt_identity
+from .paid_create import PAID_CREATE_TIMEOUT_S, receipt_identity
 from .paid_create import reconcile_receipt as reconcile_paid_receipt
 from .provenance import run_id_of
 
@@ -330,7 +330,9 @@ def main():
     deploy_started_at = time.time()
     try:
         r, timed_out = _run_just_up(
-            {**os.environ, **receipt_env}, timeout=300, cmd=["just", "up", up_tag, up_backup]
+            {**os.environ, **receipt_env},
+            timeout=PAID_CREATE_TIMEOUT_S,
+            cmd=["just", "up", up_tag, up_backup],
         )
     except BaseException:
         # The child group is dead before this read. Preserve an unresolved receipt;

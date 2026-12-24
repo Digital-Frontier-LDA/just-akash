@@ -1075,21 +1075,21 @@ class AkashConsoleAPI:
     def create_lease(
         self, dseq: str, provider: str, manifest: str, gseq: int = 1, oseq: int = 1
     ) -> dict[str, Any]:
-        response = self._request(
-            "POST",
-            "/v1/leases",
-            {
-                "manifest": manifest,
-                "leases": [
-                    {
-                        "dseq": str(dseq),
-                        "gseq": gseq,
-                        "oseq": oseq,
-                        "provider": provider,
-                    }
-                ],
-            },
-        )
+        body: dict[str, Any] = {
+            "leases": [
+                {
+                    "dseq": str(dseq),
+                    "gseq": gseq,
+                    "oseq": oseq,
+                    "provider": provider,
+                }
+            ],
+        }
+        if manifest:
+            # Unknown for a deployment adopted after a timed-out create (#266): the Console
+            # then sends the definition it recorded, so an empty one is left out.
+            body["manifest"] = manifest
+        response = self._request("POST", "/v1/leases", body)
         if not isinstance(response, dict):
             return {}
         return response

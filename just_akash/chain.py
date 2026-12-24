@@ -327,55 +327,90 @@ def list_active_deployments(owner: str, timeout: int = 15) -> list[dict[str, Any
     """
     if not owner:
         return None
+    # One endpoint answers for the whole listing. Paging ACROSS endpoints could interleave
+    # two nodes at different heights and produce a set that never existed at any height.
+    for base in rest_urls():
+        listing = _active_deployments_from(base, owner, timeout)
+        if listing is not None:
+            return listing
+    return None
+
+
+def _active_deployments_from(base: str, owner: str, timeout: int) -> list[dict[str, Any]] | None:
+    """The COMPLETE active listing of ``owner`` as ONE endpoint gives it, or None."""
     base_path = (
         f"{_DEPLOYMENT_API}/deployments/list"
         f"?filters.owner={urllib.parse.quote(owner)}&filters.state=active&pagination.limit=200"
     )
-    # One endpoint answers for the whole listing. Paging ACROSS endpoints could interleave
-    # two nodes at different heights and produce a set that never existed at any height.
-    for base in rest_urls():
-        out: list[dict[str, Any]] = []
-        next_key: str | None = None
-        ok = True
-        for _ in range(50):  # hard page cap — a runaway cursor must not loop forever
-            path = base_path
-            if next_key:
-                path += f"&pagination.key={urllib.parse.quote(next_key)}"
-            try:
-                data = _lcd_get(path, timeout=timeout, base=base)
-            except RuntimeError:
-                ok = False
-                break  # try the next endpoint; one lagging node must not answer for the chain
-            deployments = data.get("deployments")
-            if not isinstance(deployments, list):
-                ok = False
-                break
-            if any(not isinstance(d, dict) for d in deployments):
-                ok = False
-                break  # a malformed sibling is an incomplete population, never an empty one
-            out.extend(deployments)
-            # ⛔ A MALFORMED CURSOR IS "UNKNOWN", NOT "DONE". Treating an unreadable
-            # `pagination` as end-of-list returns a PARTIAL set that looks complete — the
-            # same empty-vs-failed collapse this function refuses one level up, and the
-            # caller's next act is to close what it did not see. A non-string `next_key`
-            # would additionally raise TypeError inside `quote`, which is a crash rather
-            # than a verdict.
-            pagination = data.get("pagination")
-            if pagination is not None and not isinstance(pagination, dict):
-                ok = False
-                break
-            raw = pagination.get("next_key") if isinstance(pagination, dict) else None
-            if raw is None or raw == "":
-                return out
-            if not isinstance(raw, str):
-                ok = False
-                break
-            next_key = raw
-        else:
-            ok = False  # exhausted the page cap without terminating — refuse the partial
-        if ok:
+    out: list[dict[str, Any]] = []
+    next_key: str | None = None
+    for _ in range(50):  # hard page cap — a runaway cursor must not loop forever
+        path = base_path
+        if next_key:
+            path += f"&pagination.key={urllib.parse.quote(next_key)}"
+        try:
+            data = _lcd_get(path, timeout=timeout, base=base)
+        except RuntimeError:
+            return None
+        deployments = data.get("deployments")
+        if not isinstance(deployments, list):
+            return None
+        if any(not isinstance(d, dict) for d in deployments):
+            return None  # a malformed sibling is an incomplete population, never an empty one
+        out.extend(deployments)
+        # ⛔ A MALFORMED CURSOR IS "UNKNOWN", NOT "DONE". Treating an unreadable
+        # `pagination` as end-of-list returns a PARTIAL set that looks complete — the
+        # same empty-vs-failed collapse this function refuses one level up, and the
+        # caller's next act is to close what it did not see. A non-string `next_key`
+        # would additionally raise TypeError inside `quote`, which is a crash rather
+        # than a verdict.
+        pagination = data.get("pagination")
+        if pagination is not None and not isinstance(pagination, dict):
+            return None
+        raw = pagination.get("next_key") if isinstance(pagination, dict) else None
+        if raw is None or raw == "":
             return out
-    return None
+        if not isinstance(raw, str):
+            return None
+        next_key = raw
+    return None  # exhausted the page cap without terminating — refuse the partial
+
+
+def active_deployments_by_source(
+    owner: str, timeout: int = 15
+) -> list[tuple[list[dict[str, Any]], datetime | None]]:
+    """Each endpoint's own complete active listing, with the time of its latest block.
+
+    :func:`list_active_deployments` takes the first endpoint that answers, and a lagging one
+    answers 200 with an older set. That is enough to find a deployment, never to prove that
+    one is absent: for that, a caller needs several answers and must know how old each is.
+
+    An endpoint with no complete listing is left out. The block time is read BEFORE the
+    listing, so it never claims more than the listing can show, and is None when unreadable.
+    """
+    if not owner:
+        return []
+
+    def read(base: str) -> tuple[list[dict[str, Any]] | None, datetime | None]:
+        block_time = _latest_block_time(base, timeout)
+        return _active_deployments_from(base, owner, timeout), block_time
+
+    bases = rest_urls()
+    # Concurrent for the reason given in deploy_credit: the timeouts of dead endpoints add up.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(bases))) as pool:
+        answers = list(pool.map(read, bases))
+    return [(listing, block_time) for listing, block_time in answers if listing is not None]
+
+
+def _latest_block_time(base: str, timeout: int) -> datetime | None:
+    """When ONE endpoint's latest block was made, or None when it cannot be read."""
+    try:
+        data = _lcd_get(
+            "/cosmos/base/tendermint/v1beta1/blocks/latest", timeout=timeout, base=base
+        )
+        return _rfc3339(data["block"]["header"]["time"])
+    except (RuntimeError, KeyError, TypeError):
+        return None
 
 
 def deployment_group_names(owner: str, dseq: str) -> list[str]:

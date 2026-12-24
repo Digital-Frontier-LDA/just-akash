@@ -83,6 +83,7 @@ from .paid_create import (
     OUTCOME_KEY as RECEIPT_OUTCOME_KEY,
 )
 from .paid_create import (
+    PAID_CREATE_TIMEOUT_S,
     SETTLE_NONE_ACTIVE,
     SETTLE_NOT_SUBMITTED,
     SETTLED,
@@ -1164,7 +1165,7 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     ]
     started_at = time.time()
     try:
-        r = _run(command, env={**os.environ, **receipt_env}, timeout=420)
+        r = _run(command, env={**os.environ, **receipt_env}, timeout=PAID_CREATE_TIMEOUT_S)
         timed_out = False
     except BaseException:
         if not receipt_path.exists():
