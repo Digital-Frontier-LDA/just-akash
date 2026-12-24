@@ -715,11 +715,14 @@ def test_the_renew_step_makes_no_ledger_call_unless_the_repository_variable_says
 
 
 def test_a_missing_targets_json_fails_the_renew_step_visibly():
-    """Round 2 (D): absent input is not evidence of health, and it is no longer a quiet
-    pass either: the branch exits non-zero, and continue-on-error keeps the run going to
-    the collection."""
+    """Round 2 (D), tightened in round 3 (A): absent input is not evidence of
+    health, and it is no longer a quiet pass either: the branch exits non-zero.
+    Round 2's continue-on-error made that red step a non-event for the run; the
+    agreed design is that a renew error is visible AND fails the step (and the
+    run), so nothing on the step may absorb the exit 1. Collect + Publish carry
+    if: always(), so the telemetry is still published after the red step."""
     step = _canary_step("Renew the bound intent")
-    assert step.get("continue-on-error") is True
+    assert not step.get("continue-on-error"), "a renew error must fail the step, not be absorbed"
     lines = step["run"].splitlines()
     i = next(k for k, line in enumerate(lines) if "if [ ! -f targets.json ]" in line)
     block = []
@@ -741,14 +744,20 @@ def test_a_canary_needing_replacement_or_a_lost_id_reaches_a_warning_and_the_sum
     assert "::warning::" in run and "GITHUB_STEP_SUMMARY" in run
 
 
-def test_the_renew_step_can_fail_the_run_but_never_the_collection():
-    """Round 2 (M1): a ledger error fails the STEP (red, with an error line) but the run
-    goes on to publish its telemetry: a fallback on the command, continue-on-error on
-    the step, and if: always() on the steps that carry the signal."""
+def test_a_renew_error_fails_the_step_and_the_run_but_not_the_collection():
+    """Round 3 (A): the agreed design replaces round 2's continue-on-error. A renew
+    error must be visible AND fail the step: the command's rc is captured so the
+    ledger answer is read, lands on an ::error line, and is the step's exit code,
+    so the run is red behind it. The collection is never lost to a red renew:
+    Collect + Publish carry if: always(), which runs them after a failed step,
+    so the telemetry this job exists to publish is published."""
     steps = _canary_steps()
     renew = steps["Renew the bound intent for every live canary"]
-    assert renew.get("continue-on-error") is True
-    assert "|| rc=" in renew["run"], "the command's rc is a report, not a wall"
+    assert not renew.get("continue-on-error"), "a renew error must fail the step and the run"
+    run = renew["run"]
+    assert "|| rc=" in run, "the command's rc is captured so the ledger answer is read"
+    assert "::error::" in run, "the failure must leave an error line"
+    assert 'exit "$rc"' in run, "the captured rc must be the step's exit code"
     for name in ("Collect from inside every deployment", "Publish to the telemetry branch"):
         assert steps[name].get("if") == "always()"
 
