@@ -215,8 +215,12 @@ class TestParseAmount:
         assert rna.parse_amount("256M") == 256 * 1024**2
         assert rna.parse_amount("1M") == 1024**2
 
+    def test_gi_and_mi_are_the_same_amounts(self):
+        assert rna.parse_amount("8Gi") == rna.parse_amount("8G")
+        assert rna.parse_amount("256Mi") == rna.parse_amount("256M")
+
     @pytest.mark.parametrize(
-        "bad", ["", "lots", "0G", "0M", "8", "8K", "8k", "-8G", "1.5G", "G", "GB", "8 G"]
+        "bad", ["", "lots", "0G", "0M", "8", "8K", "8k", "-8G", "1.5G", "G", "GB", "8 G", "8GiB"]
     )
     def test_everything_else_is_none(self, bad):
         assert rna.parse_amount(bad) is None
@@ -634,6 +638,13 @@ class TestLeaseStorage:
         assert code == rna.REFUSAL_EXIT
         assert "missing: disk:200G" in capsys.readouterr().err
 
+    def test_the_pools_own_way_to_write_the_size_is_read(self, probe_env, capsys):
+        # The pool's storage input is written 30Gi.
+        probe_env.state["disk"] = 500 * 1024**3
+        code = rna.main(["probe", "--require", "disk:20Gi", "--lease-storage", "30Gi"])
+        assert code == 0
+        assert "have disk:20Gi" in capsys.readouterr().out
+
     def test_disk_is_missing_without_a_lease_storage(self, probe_env, capsys, monkeypatch):
         monkeypatch.delenv(rna.LEASE_STORAGE_ENV, raising=False)
         probe_env.state["disk"] = 500 * 1024**3
@@ -771,10 +782,10 @@ class TestTheTwoCallerJobsFromTheIncident:
 
     def test_docker_build_with_a_variable_image_name_is_refused(self, monkeypatch, capsys):
         # The original incident, GA D-20261224-143: 'docker build -t "$IMAGE" .'. The
-        # refusal names the tool, the line and the way to declare it.
+        # refusal names the tool, the line and the remedy.
         assert _scan_cli(monkeypatch, self._deploy()) == 3
         err = capsys.readouterr().err
-        for named in ("'work' step 1 line 5: 'docker'", "declare it (RUNNER_POOL_DECLARES_NEEDS)"):
+        for named in ("'work' step 1 line 5: 'docker'", "run it on ubuntu-latest"):
             assert named in err
 
     def test_the_needs_the_pool_cannot_give_refuse_at_check_declared_and_the_scan(self):
@@ -1740,7 +1751,10 @@ class TestScanWorkflow:
         assert "'work'" in message
         assert "step 1" in message
         assert "line 4" in message
-        assert "declare it (RUNNER_POOL_DECLARES_NEEDS) or run it on ubuntu-latest" in message
+        assert "run it on ubuntu-latest" in message
+        # Declaring the need is refused as well, so it is never offered as a remedy.
+        assert "declaring the need does not change that" in message
+        assert "declare it" not in message
 
     def test_printed_job_ids_escape_control_chars(self):
         text = 'jobs:\n  "work\\n2":\n    steps:\n      - run: docker build -t app .\n'
@@ -2156,7 +2170,8 @@ class TestCli:
         err = capsys.readouterr().err
         assert "REFUSED at admission" in err
         assert "'work'" in err
-        assert "declare it (RUNNER_POOL_DECLARES_NEEDS) or run it on ubuntu-latest" in err
+        assert "run it on ubuntu-latest" in err
+        assert "declare it" not in err
         assert out.read_text() == "failure_reason=" + "JOB_REQUIRES_NAMESPACES\n"
 
     def test_workflow_mode_an_impossible_declaration_refuses(self, tmp_path, capsys, monkeypatch):
