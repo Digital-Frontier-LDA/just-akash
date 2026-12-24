@@ -610,8 +610,7 @@ def renew_one(
     if ledger.renew(intent_id, plan["max_hours"], plan["max_spend_act"]):
         return (
             RENEWED,
-            f"intent {intent_id} renewed ({plan['max_hours']:g} h, "
-            f"{plan['max_spend_act']:g} ACT)",
+            f"intent {intent_id} renewed ({plan['max_hours']:g} h, {plan['max_spend_act']:g} ACT)",
             plan["max_hours"],
         )
     return (
@@ -655,8 +654,11 @@ def _renew(
         dseq = str(entry.get("dseq") or "")
         if not _DSEQ.fullmatch(dseq):
             results.append(
-                (dseq or provider, ERROR, f"dseq {dseq!r} in the targets is not "
-                "digits - refusing it")
+                (
+                    dseq or provider,
+                    ERROR,
+                    f"dseq {dseq!r} in the targets is not digits - refusing it",
+                )
             )
             continue
         intent_id = str(entry.get("intent_id") or "")

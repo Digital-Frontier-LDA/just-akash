@@ -887,10 +887,12 @@ def test_the_outcomes_come_from_a_closed_list_and_one_function():
     assert LI.NOTHING_TO_EXTEND in LI.GREEN_OUTCOMES
     for outcome in (LI.NOT_MEASURED, LI.NO_INTENT_ID, LI.DUE_FOR_REPLACEMENT, LI.ERROR):
         assert outcome not in LI.GREEN_OUTCOMES
-    known = (
-        set(LI.GREEN_OUTCOMES)
-        | {LI.NOT_MEASURED, LI.NO_INTENT_ID, LI.DUE_FOR_REPLACEMENT, LI.ERROR}
-    )
+    known = set(LI.GREEN_OUTCOMES) | {
+        LI.NOT_MEASURED,
+        LI.NO_INTENT_ID,
+        LI.DUE_FOR_REPLACEMENT,
+        LI.ERROR,
+    }
     for row in RENEW_FAULTS_AND_OUTCOMES + BIND_FAULTS_AND_OUTCOMES:
         assert row["expect"][1] is None or row["expect"][1] in known
 
