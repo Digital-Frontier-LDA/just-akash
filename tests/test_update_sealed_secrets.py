@@ -466,9 +466,7 @@ def test_update_refuses_a_reference_the_prepared_text_carries_that_is_not_listed
     reference it carries must be listed in sealed_names."""
     if expected is None:
         dp.update("42", _file(tmp_path, sdl), sealed_secrets=_seal, sealed_names=sealed_names)
-        assert client.update_deployment.call_args == call(
-            "42", sdl, sealed_secrets=_seal(sdl)
-        )
+        assert client.update_deployment.call_args == call("42", sdl, sealed_secrets=_seal(sdl))
         return
     with pytest.raises(RuntimeError) as caught:
         dp.update("42", _file(tmp_path, sdl), sealed_secrets=_seal, sealed_names=sealed_names)
