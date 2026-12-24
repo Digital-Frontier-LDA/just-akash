@@ -1070,6 +1070,10 @@ _NO_TOOL_RUNS = [
     ("docker#x", "line 5"),
     ("docker<(ls)", "line 5"),
     ("docker>(cat)", "line 5"),
+    # a process substitution split by a line continuation: bash removes the continuation
+    # first, so the command word is `docker<(ls)` or `docker>(cat)`, not `docker`
+    ("docker<\\\n(ls)", "line 5"),
+    ("docker>\\\n(cat)", "line 5"),
     # a function of the same name
     ("docker\\\n() { :; }\ndocker build .", "line 6"),
     ("docker \\\n () { :; }\ndocker build .", "line 6"),
