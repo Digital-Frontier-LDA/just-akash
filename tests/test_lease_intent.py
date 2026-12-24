@@ -727,12 +727,12 @@ def test_a_missing_targets_json_fails_the_renew_step_visibly():
     step = _canary_step("Renew the bound intent")
     assert step.get("continue-on-error") is True
     lines = step["run"].splitlines()
-    i = next(k for k, l in enumerate(lines) if "if [ ! -f targets.json ]" in l)
+    i = next(k for k, line in enumerate(lines) if "if [ ! -f targets.json ]" in line)
     block = []
-    for l in lines[i + 1:]:
-        if l.strip() == "fi":
+    for line in lines[i + 1:]:
+        if line.strip() == "fi":
             break
-        block.append(l)
+        block.append(line)
     block = "\n".join(block)
     assert "exit 1" in block, "the absent-file branch must fail the step"
     assert "exit 0" not in block, "...and not also pass it"
