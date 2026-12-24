@@ -147,27 +147,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     limit, and is 0 when no limit file is visible. Disk is bounded by `--lease-storage` (or
     `RUNNER_POOL_LEASE_STORAGE`), and is missing without it.
   - the workflow scan (`--workflow-path`, with the text in `ADMISSION_WORKFLOW_TEXT` or
-    `--workflow-text-file`): `docker`, `podman`, `buildah`, `docker-compose`,
-    `podman-compose` or `unshare` as the first word of a simple command in a run step refuses.
-    A job that only calls a reusable workflow is skipped, and a finding refuses even when
-    another job cannot be read.
+    `--workflow-text-file`): only refuses early. `docker`, `podman`, `buildah`,
+    `docker-compose`, `podman-compose` or `unshare` refuses when it is the command word of a
+    simple, fully literal command in a run step (just-akash-0pul). A command with an operator,
+    a redirection, a variable, a substitution, a pattern, a GitHub expression, an escape or a
+    launcher (`sudo`, `env`, `timeout`) is not refused, and a step is read only up to its first
+    line that is anything but a simple literal command or a comment.
 
-  The scan's text rule is a hint and can miss a need: a tool inside a script, or behind a
-  launcher it does not list. The in-lease probe verifies only the needs passed to it; it cannot prove that the
-  declaration is complete. The wiring will run it for every job. Exit codes:
-  0 nothing found (or every required need present), 2 bad input, 3 refused, 4 not checked, which
-  means the probe is required. The file is parsed as data by a `yaml.SafeLoader` subclass that
-  refuses merge keys; text over 1,000,000 characters, brackets nested over 100 deep, and a scan
-  over 10,000 steps or 2,000,000 characters of run text are not checked.
-- The admission scan reads run steps with a small shell reader, so quoting, launcher options,
-  groups, substitutions, redirections, case arms and function bodies neither hide a tool nor
-  refuse plain text; shell text it cannot read is not checked, exit 4 (just-akash-0pul).
-  What a step runs must be literal: a command word, or text that `eval`, `trap` or a shell is
-  given (`-c`, a script name, a here-string, a here-document, a pipe), is not checked when it
-  holds a variable, a substitution or a GitHub expression, whether or not it names a tool. A
-  variable that is a plain argument (`echo "$X"`) is admitted. `timeout`, `nice`, `ionice`,
-  `setsid`, `stdbuf`, `flock`, `xargs`, `doas`, `builtin` and `find -exec` are read as
-  launchers, so a tool they start is refused.
+  The scan never says that a job is clean. When it does not refuse, a file it could not read
+  included, it exits 0 with one line: nothing was proven, and the in-lease probe decides. It does
+  not read `uses:`, `container:`, `services:`, scripts, or steps under a shell other than
+  `bash` or `sh`. The probe verifies only the needs passed to it, so it cannot prove that the
+  declaration is complete; with no need in `--require` it ends as "nothing checked", exit 5,
+  never as a pass. The wiring will run it for every job. Exit codes: 0 nothing proven (scan) or
+  every required need present (probe), 2 bad input, 3 refused, 5 nothing checked (probe). The
+  file is parsed as data by a `yaml.SafeLoader` subclass that refuses merge keys; text over
+  1,000,000 characters, brackets nested over 100 deep, and anything past 10,000 steps or
+  2,000,000 characters of run text are not read.
 
 ### Fixed
 
