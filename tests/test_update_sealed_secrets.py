@@ -105,6 +105,12 @@ def _visible(error, caplog, capsys) -> str:
 HDR = {"alg": "dir", "enc": "A256GCM"}
 VALID_SEAL = _seal_parts(HDR, MARK, MARK, MARK, MARK)
 
+#: A JWE whose first part is raw, deeply nested JSON text: the base64url decode succeeds and
+#: json.loads fails with RecursionError, so the row drives the except clause, not the
+#: not-an-object check.
+NESTED_HEADER = _b64u(b"[" * 3000 + b"]" * 3000)
+RECURSION_SEAL = ".".join([NESTED_HEADER, MARK, MARK, MARK, MARK])
+
 
 # ── AkashConsoleAPI ──────────────────────────────────────────────────
 
@@ -246,7 +252,7 @@ def test_check_seal_refuses_a_part_count_other_than_five(client, tmp_path, seal,
         (_seal_parts(HDR, MARK, MARK, MARK, "##"), _SHAPE),
         (_seal_parts(HDR, MARK, "aaaaa", MARK, MARK), _SHAPE),
         (_seal_parts(HDR, MARK, MARK, MARK, "aaaaa"), _SHAPE),
-        (_seal_parts("[[" * 3000 + "]]" * 3000, MARK, MARK, MARK, MARK), _SHAPE),
+        (RECURSION_SEAL, _SHAPE),
         (VALID_SEAL, None),
     ],
     ids=[
@@ -266,6 +272,11 @@ def test_check_seal_refuses_a_part_that_does_not_decode_as_unpadded_base64url(
     """Every part decodes as unpadded base64url through the one helper, and a decode
     failure (ValueError, RecursionError) is the fixed refusal and never another
     exception."""
+    if seal == RECURSION_SEAL:
+        # The header really does fail with RecursionError, so the row drives the except
+        # clause: removing RecursionError from it makes this row fail.
+        with pytest.raises(RecursionError):
+            json.loads(base64.urlsafe_b64decode(seal.split(".")[0]))
     _run_seal_case(client, tmp_path, seal, expected)
 
 
@@ -349,6 +360,7 @@ def test_check_seal_refuses_a_header_that_is_not_an_object_naming_an_alg_and_an_
         (_seal("other"), _OTHER_SDL),
         (_seal_parts({**HDR, "sdlHash": "deadbeef"}, MARK, MARK, MARK, MARK), _OTHER_SDL),
         (_seal_parts({**HDR, "sdlHash": 12345}, MARK, MARK, MARK, MARK), _OTHER_SDL),
+        (_seal_parts({**HDR, "sdlHash": None}, MARK, MARK, MARK, MARK), _OTHER_SDL),
     ],
     ids=[
         "no-hash",
@@ -356,6 +368,7 @@ def test_check_seal_refuses_a_header_that_is_not_an_object_naming_an_alg_and_an_
         "a-hash-of-other-text",
         "a-hash-that-is-not-one",
         "a-hash-that-is-not-a-string",
+        "a-null-hash",
     ],
 )
 def test_check_seal_checks_the_sdl_hash(client, tmp_path, seal, expected):
@@ -378,6 +391,9 @@ def test_check_seal_checks_the_sdl_hash(client, tmp_path, seal, expected):
         (["FAKE_ONE=ac-secret://FAKE_ONE"], ["FAKE_ONE"], None, None, None),
         (["FAKE_ONE=ac-secret://FAKE_TWO"], ["FAKE_ONE"], None, _UNLISTED, None),
         (["NEW=ac-secret://FAKE_ONE"], ["FAKE_ONE"], None, None, None),
+        (["APP_VALUE=ac-secret://FAKE_ONE #plain-text"], ["FAKE_ONE"], None, _ENV, None),
+        (["APP_VALUE=ac-secret://FAKE_ONE\n      - OTHER=z"], ["FAKE_ONE"], None, _ENV, None),
+        (["APP_VALUE=ac-secret://FAKE_ONE\n      - APP_VALUE=plain"], ["FAKE_ONE"], None, _ENV, None),
         (["APP_VALUE=x"], ["FAKE_ONE"], SDL_AFTER_SWAP_REMOVED, _ENV, None),
         (["EXTRA=x"], ["FAKE_ONE"], SDL_AFTER_SWAP_ADDED, None, "EXTRA=ac-secret://"),
     ],
@@ -390,6 +406,9 @@ def test_check_seal_checks_the_sdl_hash(client, tmp_path, seal, expected):
         "a-reference-value-under-a-sealed-name-its-name-is-listed",
         "a-reference-value-under-a-sealed-name-its-name-is-not-listed",
         "a-reference-value-under-a-new-name-its-name-is-listed",
+        "a-reference-value-followed-by-a-space-and-a-comment",
+        "a-reference-value-followed-by-a-newline-and-another-entry",
+        "a-reference-value-followed-by-a-newline-and-more-text",
         "a-plain-value-and-the-file-loses-the-reference-after-the-read",
         "a-plain-value-and-the-file-gains-a-reference-after-the-read",
     ],
