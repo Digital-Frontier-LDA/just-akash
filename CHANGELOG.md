@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed (create after an upstream timeout)
 
-- **A create that ends in an upstream timeout is read back before anything else is sent (#266).** `deploy` waits `retry_after` (120s when absent, at most 180s), then reads both the chain and the Console listing. One deployment proven to be this run's is adopted, with no second create. If both listings are readable and hold nothing that could be ours, the create is sent once more, and that answer is final. Anything else fails as before. `retryable: true` alone still never causes a second create, and other errors are unchanged.
+- **A create that ends in an upstream timeout is read back before anything else is sent (#266).** `deploy` waits `retry_after` (at least 120s, at most 180s), then reads every chain endpoint and the Console listing. One deployment proven to be this run's is adopted, with no second create. The create is sent once more, and that answer is final, only when nothing listed could be ours, at least two chain endpoints have a block newer than the timeout, and the Console lists the same deployments as they do. Anything else fails as before, including every such timeout with nothing to adopt when `AKASH_REST_URL` pins a single endpoint. `retryable: true` alone still never causes a second create, and other errors are unchanged.
 - A lease request leaves out `manifest` when it is not known (an adopted deployment); the Console uses the definition it recorded.
 - The e2e and smoke callers let a paid create run for 660s (was 300s and 420s), so they do not kill it during the read-back.
 
