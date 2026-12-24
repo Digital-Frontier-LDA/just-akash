@@ -140,7 +140,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     another job cannot be read.
 
   The scan's text rule is a hint and can miss a need: a tool inside a script, `sh -c`, `eval`,
-  quoting. The in-lease probe is the proof, and the wiring will run it for every job. Exit codes:
+  quoting. The in-lease probe verifies only the needs passed to it; it cannot prove that the
+  declaration is complete. The wiring will run it for every job. Exit codes:
   0 nothing found (or every required need present), 2 bad input, 3 refused, 4 not checked, which
   means the probe is required. The file is parsed as data by a `yaml.SafeLoader` subclass that
   refuses merge keys; text over 1,000,000 characters, brackets nested over 100 deep, and a scan
