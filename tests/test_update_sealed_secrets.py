@@ -278,7 +278,8 @@ def test_check_seal_refuses_a_part_that_does_not_decode_as_unpadded_base64url(
         # The header really does fail with RecursionError, so the row drives the except
         # clause: removing RecursionError from it makes this row fail.
         with pytest.raises(RecursionError):
-            json.loads(base64.urlsafe_b64decode(seal.split(".")[0]))
+            header_part = seal.split(".")[0]
+            json.loads(base64.urlsafe_b64decode(header_part + "=" * (-len(header_part) % 4)))
     _run_seal_case(client, tmp_path, seal, expected)
 
 
