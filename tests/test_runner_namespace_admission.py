@@ -91,6 +91,9 @@ def probe_env(monkeypatch, tmp_path):
     fake_fds: set = set()
 
     def fake_open(path, flags, *a, **k):
+        if path in (rna.KVM_DEVICE, rna.FUSE_DEVICE):
+            # Read and write: a weaker open succeeds on a device it cannot use.
+            assert flags == os.O_RDWR
         if path in state["device_open_error"]:
             raise state["device_open_error"][path]
         if path in (rna.KVM_DEVICE, rna.FUSE_DEVICE):
@@ -105,12 +108,15 @@ def probe_env(monkeypatch, tmp_path):
 
     class _fake_socket:
         def __init__(self, family, type_):
-            pass
+            assert (family, type_) == (rna.socket.AF_UNIX, rna.socket.SOCK_STREAM)
+            self.timeout = None
 
         def settimeout(self, timeout):
-            pass
+            self.timeout = timeout
 
         def connect(self, address):
+            assert address == rna.DOCKER_SOCKET
+            assert self.timeout == rna.PROBE_TIMEOUT_S  # set before the connect
             if state["socket_connect_error"] is not None:
                 raise state["socket_connect_error"]
 
@@ -1035,6 +1041,202 @@ class TestPoolCallers:
         assert "'build' step 2" in capsys.readouterr().err
 
 
+class TestShellShapes:
+    """just-akash-0pul: a tool that runs is found, a tool that is only text is
+    not, and shell text that cannot be read is NOT CHECKED (exit 4)."""
+
+    @pytest.mark.parametrize(
+        ("text", "tool"),
+        [
+            # quoted and partly quoted assignments before the command
+            ('IMAGE="$REPO":latest docker build .', "docker"),
+            ('PATH="$HOME/bin":$PATH docker build .', "docker"),
+            ('URL="http://h/?a&b" docker run x', "docker"),
+            ('PATTERN="a|b" docker run x', "docker"),
+            ('OPTS=--x="a b" docker build .', "docker"),
+            ('MSG="a \\"b\\" c" docker build .', "docker"),
+            ('ARGS=(--pull "a b") docker build .', "docker"),
+            ('A[0]="a b" B+=c docker build .', "docker"),
+            # launcher options that take a value
+            ("sudo -u root docker build .", "docker"),
+            ("sudo -Eu root docker build .", "docker"),
+            ("sudo --user root -g wheel docker build .", "docker"),
+            ("env -u FOO docker build .", "docker"),
+            ("env -C /src --unset FOO A=1 docker build .", "docker"),
+            ("exec -a name docker run x", "docker"),
+            ("time -f %e -o log docker build .", "docker"),
+            ("/usr/bin/env docker build .", "docker"),
+            ("sudo -u root env -u FOO docker build .", "docker"),
+            # subshells and groups
+            ("(docker build .)", "docker"),
+            ("(cd app; (podman build .))", "podman"),
+            ("if (docker info); then echo up; fi", "docker"),
+            ("!(docker info)", "docker"),
+            ("time (docker build .)", "docker"),
+            ('[[ "$a" == b ]] && (docker build .)', "docker"),
+            # substitutions and expansions in an assignment, and what they run
+            ("TAG=$(git rev-parse HEAD) docker build .", "docker"),
+            ("TAG=`git rev-parse HEAD` docker build .", "docker"),
+            ('TAG=$(git log -1 --format="%h (%s)") docker build .', "docker"),
+            ("N=$((1 + 2)) docker build .", "docker"),
+            ("TAG=${REF:-a b} docker build .", "docker"),
+            ("TAG=${{ github.ref == 'a b' && 'x' || 'y' }} docker build .", "docker"),
+            ("ID=$(docker ps -q)", "docker"),
+            ("ID=`docker ps -q`", "docker"),
+            ('echo "up: $(docker ps -q)"', "docker"),
+            ("diff <(docker ps) old.txt", "docker"),
+            # a redirection first
+            (">log docker build .", "docker"),
+            ("> log 2>err docker build .", "docker"),
+            ('>"a b" docker build .', "docker"),
+            ("<in docker load", "docker"),
+            ("&>log docker build .", "docker"),
+            # case arms
+            ('case "$X" in a) docker build . ;; esac', "docker"),
+            ('case "$X" in\n  a|b) ls ;;\n  (*) docker build . ;;\nesac', "docker"),
+            ("a) docker build . ;;", "docker"),
+            ("ID=$(case x in x) docker ps;; esac)", "docker"),
+            # function bodies, and a loop header with parentheses
+            ("f() { docker build .; }", "docker"),
+            ("f () { docker build .; }", "docker"),
+            ("function f { docker build .; }", "docker"),
+            ("f() (docker build .)", "docker"),
+            ("for ((i=0;i<3;i++)) do docker build .; done", "docker"),
+            # a quoted command word is still the command
+            ('"docker" build .', "docker"),
+            # an apostrophe in a here-document opens no quote
+            ("cat <<'EOF'\nit's text\nEOF\n(docker build .)", "docker"),
+        ],
+    )
+    def test_a_tool_that_runs_is_refused(self, monkeypatch, text, tool):
+        assert rna.tool_uses(text) == (tool,)
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 3
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # separators inside quotes, comments and escapes
+            'echo "ok; docker ps"',
+            "echo 'a && docker ps'",
+            'echo "a | docker b"',
+            'echo "one\ndocker two"',
+            'git commit -m "fix: x; docker y"',
+            "echo ok # then; docker ps",
+            "echo a\\; docker ps",
+            'ssh host "cd x && docker ps"',
+            'echo "${X:-a; docker b}"',
+            # a quote is a plain character in a default, and quotes in a pattern
+            'echo "${X:-it\'s}; docker ps"',
+            "echo \"${X//$'\\n'/; docker }\"",
+            "echo ${{ x || docker }}",
+            # tests, arrays, option values, and a lookup that runs nothing
+            "[[ $a == b || docker == $a ]]",
+            "X=(a\ndocker\n) ls",
+            "sudo -u docker ls",
+            "env -u docker ls",
+            "command -v docker",
+            "command -v docker >/dev/null && echo yes",
+        ],
+    )
+    def test_a_tool_that_is_only_text_is_admitted(self, monkeypatch, text):
+        assert rna.tool_uses(text) == ()
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 0
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # something that never closes, or closes nothing
+            "echo 'never closed; docker ps",
+            'echo "never closed',
+            "(ls",
+            "X=$(ls",
+            "X=`ls",
+            "X=${Y",
+            "[[ a == b",
+            "case $x in a) ls",
+            "cat <<EOF\nnever ends",
+            "echo ${{ never closed",
+            "a) ls",
+            "ls )",
+            "ls >",
+            # text that a shell may run, and names a tool
+            'bash -c "cd x && docker build ."',
+            "sh -c 'docker build .'",
+            "sudo bash -c 'docker build .'",
+            "eval 'docker build .'",
+            "trap 'docker rm x' EXIT",
+            "bash <<EOF\ndocker build .\nEOF",
+            "cat <<EOF\ndocker build .\nEOF",
+            "bash <<< 'docker build .'",
+            # a command name that a variable decides
+            "$SUDO docker build .",
+            "${{ inputs.sudo }} docker build .",
+            "${TOOL:-docker} build .",
+            # shapes with two readings, or an option with an unknown value
+            "((docker build .) && ls)",
+            "X=$((docker ps) | wc -l)",
+            "ls @(a|docker) x",
+            "2>&1 docker build .",
+            "sudo --frob x ls",
+            'env -S "docker run x"',
+            # nested past the bound
+            "$(" * 1000,
+            "${" * 50,
+            "((" * 1000,
+            "$((" * 500,
+            '"$(' * 500,
+        ],
+    )
+    def test_text_that_cannot_be_read_is_not_checked(self, monkeypatch, capsys, text):
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 4
+        assert "NOT CHECKED: job 'work' step 1 " in capsys.readouterr().out
+
+    def test_a_declared_tool_beside_unreadable_text_is_not_checked(self):
+        text = _block_wf("docker build .\necho 'never closed")
+        assert rna.scan_workflow(text).refused
+        assert not rna.scan_workflow(text, frozenset(rna.TOOL_NEEDS["docker"])).checked
+
+
+class TestShellShapesAlreadyRead:
+    """Shapes the rule read correctly before just-akash-0pul, kept so."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "A='x y'z B=\"p q\"r docker build .",
+            "sudo \\\n  docker build .",
+            "docker build .\necho 'never closed",
+        ],
+    )
+    def test_a_tool_that_runs_is_refused(self, monkeypatch, text):
+        assert rna.tool_uses(text) == ("docker",)
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 3
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'URL="http://h/?a&docker" curl x',
+            'echo "it is (docker)"',
+            "ls > docker",
+            "[[ $a =~ ^(x|docker)$ ]] && ls",
+            "[[ $v =~ ^v([0-9]+)$ ]] && ls",
+            "case docker in docker) ls;; esac",
+            "case $x in\n  docker) ls;;\nesac",
+            "case $x in a|docker) ls;; esac",
+            "docker() { ls; }",
+            "f() { ls; }",
+            "for t in docker podman; do echo $t; done",
+            "echo $((1 + 2)); [[ -f x ]]",
+            "exec >log 2>&1",
+            "cat <<EOF\nplain; text (here)\nEOF",
+            'echo "${{ github.ref }}"',
+        ],
+    )
+    def test_a_tool_that_is_only_text_is_admitted(self, monkeypatch, text):
+        assert rna.tool_uses(text) == ()
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 0
+
+
 # Jobs the scan cannot read, and the reason it must give.
 _UNREADABLE_JOBS = [
     ("  junk: 42\n", "job 'junk' is not a mapping"),
@@ -1225,7 +1427,11 @@ class TestNotChecked:
         assert "merge key" in scan.not_checked_reason
 
     def test_an_explicit_key_merge_key_is_refused(self):
-        scan = rna.scan_workflow("a: &x {b: 1}\nm:\n  ? <<\n  : [*x, *x]\n")
+        # The comment keeps the ':' away from the '<<', so the text regex does
+        # not see a merge key and only the loader can refuse it.
+        text = "a: &x {b: 1}\nm:\n  ? << # key\n  : [*x, *x]\n"
+        assert rna._MERGE_KEY_RE.search(text) is None
+        scan = rna.scan_workflow(text)
         assert not scan.checked
         assert "merge key" in scan.not_checked_reason
 
