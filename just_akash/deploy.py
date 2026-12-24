@@ -3339,17 +3339,31 @@ def _sealed_references(sdl_content: str) -> tuple[set[str], set[str]]:
     return names, variables
 
 
+_B64URL_ALPHABET = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+)
+
+
 def _check_seal(seal: object, sdl_content: str) -> str:
     """Return ``seal`` if it is a compact JWE that is not bound to another SDL text.
 
-    Only the readable header is looked at. Its ``sdlHash`` is optional, as it is for the
-    Console: the base64url SHA-256 of the exact SDL text submitted."""
-    parts = seal.split(".") if isinstance(seal, str) else []
+    The structure is checked, not the encryption: five parts, each base64url, with a
+    header that decodes to a JSON object naming an ``alg`` and an ``enc``. The encrypted
+    key part may be empty where the algorithm does not wrap one (``dir``). The header's
+    ``sdlHash`` is optional, as it is for the Console: the base64url SHA-256 of the exact
+    SDL text submitted."""
+    if not isinstance(seal, str):
+        raise RuntimeError(SEALED_NOT_A_JWE)
+    parts = seal.split(".")
+    if len(parts) != 5 or any(any(c not in _B64URL_ALPHABET for c in part) for part in parts):
+        raise RuntimeError(SEALED_NOT_A_JWE)
     try:
         header = json.loads(base64.urlsafe_b64decode(parts[0] + "=" * (-len(parts[0]) % 4)))
-    except (IndexError, ValueError):
+    except ValueError:
         header = None
-    if not isinstance(seal, str) or len(parts) != 5 or not isinstance(header, dict):
+    if not isinstance(header, dict) or "alg" not in header or "enc" not in header:
+        raise RuntimeError(SEALED_NOT_A_JWE)
+    if any(i != 1 or header["alg"] != "dir" for i, part in enumerate(parts) if not part):
         raise RuntimeError(SEALED_NOT_A_JWE)
     digest = base64.urlsafe_b64encode(hashlib.sha256(sdl_content.encode()).digest())
     if header.get("sdlHash") not in (None, digest.rstrip(b"=").decode()):
@@ -3408,11 +3422,12 @@ def update(
     sdl_content = _prepare_sdl_content(sdl_path, image=image, env_vars=env_vars, run_id=None)
     names = set(sealed_names or ())
     if sealed_secrets is not None:
-        # Read from the file: an --env value has already replaced the reference in sdl_content.
-        _, variables = _sealed_references(Path(sdl_path).read_text())
+        # The same text that gets submitted: an --env value has already replaced the
+        # reference in it, and a second read of the file could disagree with it.
+        references, variables = _sealed_references(sdl_content)
         if {var.partition("=")[0] for var in env_vars or ()} & (names | variables):
             raise RuntimeError(SEALED_ENV_CONFLICT)
-        if not _sealed_references(sdl_content)[0] <= names:
+        if not references <= names:
             raise RuntimeError(SEALED_NAME_UNLISTED)
     sdl_content = _restamp_charter_for_update(client, str(dseq), sdl_content, charter_id)
     sdl_content = _restamp_run_for_update(client, str(dseq), sdl_content)
