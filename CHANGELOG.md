@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added (sealed secrets)
 
-- `update()` and `AkashConsoleAPI.update_deployment` accept sealed secrets, like create. `update()` takes `sealed_secrets`, the compact JWE for the SDL's `ac-secret://NAME` references (or a function that is given the exact SDL text submitted and returns it), and `sealed_names`, the names it covers. It refuses, before submitting, a reference that `sealed_names` does not list, an `env_vars` name that is also sealed, and a seal bound to another SDL text. `AkashConsoleAPI.create_deployment` has the same optional `sealed_secrets`. Calls without sealed secrets are unchanged.
+- `update()` and `AkashConsoleAPI.update_deployment` accept sealed secrets, like create. `update()` takes `sealed_secrets`, the compact JWE for the SDL's `ac-secret://NAME` references (or a function that is given the exact SDL text submitted and returns it), and `sealed_names`, the names it covers. It reads the SDL file once and refuses, before submitting: on the prepared text that is sent, a reference that `sealed_names` does not list; an `env_vars` entry whose value is not a whole `ac-secret://NAME` reference and whose variable is set to a reference in the SDL as read, or is itself one of the sealed names (a value that is a reference is allowed, and the name it names is checked by the coverage rule); and a seal that is not a compact JWE or is bound to another SDL text. `AkashConsoleAPI.create_deployment` has the same optional `sealed_secrets`. Calls without sealed secrets are unchanged.
 
 ### Fixed (create after an upstream timeout)
 

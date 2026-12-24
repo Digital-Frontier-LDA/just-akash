@@ -3346,33 +3346,49 @@ def _sealed_references(sdl_content: str) -> tuple[set[str], set[str]]:
 
 
 _B64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
-#: Algorithms that do not wrap a key: the encrypted key part of their compact JWE is empty.
-_DIRECT_KEY_ALGOS = frozenset({"dir", "ECDH-ES"})
+
+
+def _decode_seal_part(part: str) -> bytes:
+    """Decode one part of a compact JWE as unpadded base64url, raising ValueError for a
+    character outside the alphabet or a length the unpadded rules do not carry.
+
+    The caller turns a decode failure into the fixed refusal: the Console unseals, so
+    nothing here is decrypted."""
+    if any(c not in _B64URL_ALPHABET for c in part):
+        raise ValueError
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
 
 
 def _check_seal(seal: object, sdl_content: str) -> str:
     """Return ``seal`` if it is a compact JWE that is not bound to another SDL text.
 
-    The structure is checked, not the encryption: five parts, each base64url, with a
-    header that decodes to a JSON object naming an ``alg`` and an ``enc``. The encrypted
-    key part may be empty where the algorithm does not wrap one (``dir``, or direct key
-    agreement such as ``ECDH-ES``). The header's ``sdlHash`` is optional, as it is for
-    the Console: the base64url SHA-256 of the exact SDL text submitted."""
+    The whole contract, nothing more: the value is a string; it splits on the dot into
+    exactly five parts; each part decodes as unpadded base64url through the one helper
+    above, and a decode failure (ValueError, RecursionError) is the fixed not-a-JWE
+    refusal and never another exception; every part is non-empty except the second, the
+    encrypted key, which may be empty for any algorithm; the first part decodes to a
+    JSON object with a non-empty string alg and a non-empty string enc; and a header
+    sdlHash, if present, equals the base64url SHA-256 of the text that is sent. Nothing
+    else is checked: the Console unseals and judges the rest.
+    """
     if not isinstance(seal, str):
         raise RuntimeError(SEALED_NOT_A_JWE)
     parts = seal.split(".")
-    if len(parts) != 5 or any(any(c not in _B64URL_ALPHABET for c in part) for part in parts):
+    if len(parts) != 5:
         raise RuntimeError(SEALED_NOT_A_JWE)
     try:
-        header = json.loads(base64.urlsafe_b64decode(parts[0] + "=" * (-len(parts[0]) % 4)))
-    except ValueError:
-        header = None
-    if not isinstance(header, dict) or "alg" not in header or "enc" not in header:
+        decoded = [_decode_seal_part(part) for part in parts]
+        header = json.loads(decoded[0])
+    except (ValueError, RecursionError):
+        raise RuntimeError(SEALED_NOT_A_JWE) from None
+    if any(not part for i, part in enumerate(decoded) if i != 1):
         raise RuntimeError(SEALED_NOT_A_JWE)
-    if any(
-        i != 1 or header["alg"] not in _DIRECT_KEY_ALGOS
-        for i, part in enumerate(parts)
-        if not part
+    if (
+        not isinstance(header, dict)
+        or not isinstance(header.get("alg"), str)
+        or not header["alg"]
+        or not isinstance(header.get("enc"), str)
+        or not header["enc"]
     ):
         raise RuntimeError(SEALED_NOT_A_JWE)
     digest = base64.urlsafe_b64encode(hashlib.sha256(sdl_content.encode()).digest())
@@ -3407,8 +3423,13 @@ def update(
     ``ac-secret://NAME``, passed on unchanged; ``sealed_names`` lists the names it covers,
     which cannot be read from it. The steps above can change the SDL text, so a seal bound to
     the text is best given as a function: it is called once with the exact text submitted and
-    returns the seal. Refused before submitting: a reference ``sealed_names`` does not list,
-    an ``env_vars`` name that is also sealed, and a seal bound to another text.
+    returns the seal. The SDL file is read once. Refused before submitting, on the prepared
+    text that is sent: a reference ``sealed_names`` does not list. And one rule for
+    ``env_vars``: an entry is refused when its value is not a whole ``ac-secret://NAME``
+    reference and its variable is set to a reference in the SDL as read, or is itself one
+    of the sealed names; a value that is a reference is allowed, and the name it names is
+    then checked by the coverage rule above. A seal is refused when it is not a compact JWE
+    by the rules of ``_check_seal``, or when it is bound to another text.
     """
     api_key = api_key or os.environ.get("AKASH_API_KEY")
     if not api_key:
@@ -3435,12 +3456,15 @@ def update(
     )
     names = set(sealed_names or ())
     if sealed_secrets is not None:
-        # The conflict check sees the text as read, before any --env value replaced a
-        # reference in it, so a value that takes a sealed reference's place is refused.
-        # The coverage check sees the prepared text, the text that gets submitted.
+        # One read of the file serves both checks: the conflict check takes its variables
+        # from the text as read, before any --env value replaced a reference in it, and
+        # the coverage check takes its references from the prepared text, the text that
+        # gets submitted.
         _, variables = _sealed_references(read[0])
-        if {var.partition("=")[0] for var in env_vars or ()} & (names | variables):
-            raise RuntimeError(SEALED_ENV_CONFLICT)
+        for entry in env_vars or ():
+            variable, _, value = str(entry).partition("=")
+            if not value.startswith(_SEALED_REFERENCE) and variable in (names | variables):
+                raise RuntimeError(SEALED_ENV_CONFLICT)
         references, _ = _sealed_references(sdl_content)
         if not references <= names:
             raise RuntimeError(SEALED_NAME_UNLISTED)
