@@ -578,20 +578,21 @@ jobs:
       # dseq in targets.json, which this workflow already carries between runs; a lease
       # with no recorded id is stopped for, never guessed at (no close, no create).
       #
-      # THE RUN IS NEVER HELD HOSTAGE BY THE LEDGER. continue-on-error plus a fallback on
-      # the command: an unexpected failure leaves an error line and a RED STEP, and the
-      # run goes on; Collect + Publish carry if: always() so the telemetry this job
-      # exists to publish is published even when this step is red.
+      # THE COLLECTION IS NEVER LOST TO A RED RENEW. A renew error is visible AND fails
+      # the step and the run (the agreed design): the command's rc is captured so the
+      # ledger answer is read, lands on an ::error line, and is the step's exit code.
+      # Collect + Publish carry if: always(), which runs them after a failed step, so
+      # the telemetry this job exists to publish is published, and the run is red
+      # behind them.
       - name: Renew the bound intent for every live canary
-        continue-on-error: true
         env:
           JUST_AKASH_INTENT_MODE: ${{ vars.CANARY_INTENT_RENEW == 'true' && 'enforce' || 'off' }}
         run: |
           set -euo pipefail
           # ABSENT INPUT IS NOT EVIDENCE OF HEALTH: without targets.json the live canaries
           # have not been resolved. That is a VISIBLE failure, not a quiet pass: exit 1
-          # under continue-on-error, so the step is red and the run still reaches the
-          # collection.
+          # fails the step and the run; Collect + Publish carry if: always(), so the
+          # telemetry is still published after it.
           if [ ! -f targets.json ]; then
             echo "::error::targets.json was never written, so the live canaries could not be read - no intents renewed this run"
             exit 1
@@ -623,7 +624,7 @@ jobs:
             --margin-hours 72 2>&1)" || rc=$?
           if [ -n "$out" ]; then echo "$out"; fi
           if [ "$rc" != "0" ]; then
-            echo "::error::the renew command failed (rc=${rc}) - the failing dseq and the ledger answer are in the lines above; the run goes on"
+            echo "::error::the renew command failed (rc=${rc}) - the failing dseq and the ledger answer are in the lines above; the step and the run fail on purpose, so a renew error is never absorbed"
             exit "$rc"
           fi
           # A canary the ledger says cannot be extended, or one whose intent id was never

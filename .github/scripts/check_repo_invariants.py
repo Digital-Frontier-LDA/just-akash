@@ -111,6 +111,10 @@ def declared_call_secrets(text: str) -> set[str]:
     file that actually has one. A reusable workflow reaching for some other
     ``${{ secrets.X }}`` is still a violation, because that one WOULD have to come
     from this repo.
+
+    A file that does not parse RAISES: its declared secrets were not measured, and
+    an unmeasured result must fail or report, never be read as "none" (the ratchet's
+    R1). The caller reports the file.
     """
     try:
         import yaml
@@ -118,8 +122,11 @@ def declared_call_secrets(text: str) -> set[str]:
         return set()
     try:
         doc = yaml.safe_load(text) or {}
-    except Exception:
-        return set()
+    except yaml.YAMLError as err:
+        raise ValueError(
+            f"workflow YAML does not parse, so its declared workflow_call secrets "
+            f"cannot be measured: {err}"
+        ) from err
     on = doc.get("on") or doc.get(True) or {}
     if not isinstance(on, dict):
         return set()
@@ -159,7 +166,13 @@ def check_secrets(root: Path) -> list[str]:
     )
     for path in targets:
         text = path.read_text(encoding="utf-8")
-        exempt = ALLOWED_SECRETS | declared_call_secrets(text)
+        try:
+            exempt = ALLOWED_SECRETS | declared_call_secrets(text)
+        except ValueError as err:
+            # A file the guard cannot parse is reported, not measured as clean:
+            # the check fails with the file named, so the YAML gets fixed.
+            problems.append(f"{path.relative_to(root)}: {err}; fix the YAML so it can be checked")
+            continue
         for name in sorted(secret_refs(text) - exempt):
             # Report the line so the fix is obvious, not just the file.
             for lineno in _lines_referencing(text, name, f"secrets.{name}", secret_refs):
