@@ -68,6 +68,7 @@ from .deployment_receipt import (
     outcome_complete_line,
     prepare_receipt,
 )
+from .orphan_detect import MIN_CONFIRMATIONS
 from .owned_providers import OWNED_PROVIDERS, is_owned_provider
 from .provenance import (
     CHARTER_ID_RE,
@@ -93,8 +94,9 @@ logger = logging.getLogger("akash.deploy")
 # it survives `_KEY_RE`'s charset and reads back through provenance.run_id_of.
 _RUN_ID = uuid.uuid4().hex[:12]
 
-# After an upstream timeout on create (#266): how long to wait before reading back whether it
-# landed when the upstream names no retry_after, and the most a retry_after can make us wait.
+# After an upstream timeout on create (#266): the least and the most we wait before reading
+# back whether it landed. A shorter retry_after does not shorten the wait: it says when to
+# retry, not that the create has settled, and one still in flight is in no listing yet.
 READ_BACK_DEFAULT_WAIT_S = 120
 READ_BACK_MAX_WAIT_S = 180
 # A DSEQ comes from the Console's clock, not ours. A deployment dated this much before the
@@ -614,48 +616,60 @@ def _read_back_timed_out_create(
     account provably holds nothing that could be. RAISES for everything in between, so a
     caller cannot mistake "could not tell" for "nothing there" and pay twice. Closes nothing.
 
-    Two independent listings are read and both must be readable: the Console's can answer an
-    empty page for an account that is not empty, so on its own it never proves absence. A
-    deployment is not this create's only when its group names, fixed at create, are readable
-    and differ from the submitted SDL's. It is this create's only when those names match,
-    carry THIS process's run id, it is no older than the request, and it holds no lease; with
-    a receipt, two chain sources must also agree on its groups.
+    The chain's sources and the Console are all read, and a deployment any of them lists is
+    looked at. It is not this create's only when its group names, fixed at create, are
+    readable and differ from the submitted SDL's. It is this create's only when those names
+    match, carry THIS process's run id, it is no older than the request, and it holds no
+    lease; with a receipt, two chain sources must also agree on its groups.
+
+    Seeing nothing is weaker than seeing something: a chain source can lag, and the Console
+    can answer an empty page or another account's listing. So None also needs MIN_CONFIRMATIONS
+    chain sources whose latest block is newer than the end of the timed-out request, and a
+    Console that lists exactly the deployments they list. With AKASH_REST_URL pinned there is
+    one source, so absence cannot be proven.
     """
+    timed_out_at = time.time()
     expected = sorted(str(group["name"]) for group in artifact_identity(sdl_content)[0])
-    advertised = error.retry_after
-    wait = (
-        READ_BACK_DEFAULT_WAIT_S
-        if advertised is None
-        else max(0, min(advertised, READ_BACK_MAX_WAIT_S))
-    )
+    wait = min(max(error.retry_after or 0, READ_BACK_DEFAULT_WAIT_S), READ_BACK_MAX_WAIT_S)
     _log(
         logging.WARNING,
         f"The create got an upstream timeout ({error_text(error)}). It may have landed: "
         f"reading back in {wait}s, before anything else is sent.",
     )
-    if wait:
-        time.sleep(wait)
+    time.sleep(wait)
 
     owner = receipt["expected_owner"] if receipt is not None else client.account_address()
     if not is_canonical_akash_address(owner):
         raise RuntimeError("the creating account could not be read")
-    on_chain = chain.list_active_deployments(owner)
-    if on_chain is None:
-        raise RuntimeError("the chain listing could not be read")
-    since_ms = int(since_epoch_s * 1000)
-    recent: set[str] = set()
     leased: set[str] = set()
-    for row in [*on_chain, *client.list_deployments(active_only=True)]:
-        if _extract_owner(row) not in (None, owner):
-            continue
-        dseq = str(_extract_dseq(row))
-        if not canonical_dseq(dseq):
-            raise RuntimeError("a listed deployment has no readable identity")
-        if int(dseq) < since_ms - READ_BACK_CLOCK_SKEW_S * 1000:
-            continue
-        recent.add(dseq)
-        if row.get("leases") or row.get("lease"):
-            leased.add(dseq)
+
+    def dseqs_of(rows: list[dict]) -> set[str]:
+        dseqs: set[str] = set()
+        for row in rows:
+            if _extract_owner(row) not in (None, owner):
+                continue
+            dseq = str(_extract_dseq(row))
+            if not canonical_dseq(dseq):
+                raise RuntimeError("a listed deployment has no readable identity")
+            dseqs.add(dseq)
+            if row.get("leases") or row.get("lease"):
+                leased.add(dseq)
+        return dseqs
+
+    on_chain = [
+        (dseqs_of(rows), block_time)
+        for rows, block_time in chain.active_deployments_by_source(owner)
+    ]
+    if not on_chain:
+        raise RuntimeError("the chain listing could not be read")
+    console_rows = client.list_deployments(active_only=True)
+    on_console = dseqs_of(console_rows)
+    since_ms = int(since_epoch_s * 1000)
+    recent = {
+        dseq
+        for dseq in on_console.union(*(dseqs for dseqs, _ in on_chain))
+        if int(dseq) >= since_ms - READ_BACK_CLOCK_SKEW_S * 1000
+    }
 
     matches: list[str] = []
     unattributed = 0
@@ -666,6 +680,20 @@ def _read_back_timed_out_create(
         elif sorted(names) == expected:
             matches.append(dseq)
     if not matches and not unattributed:
+        current = [
+            dseqs
+            for dseqs, block_time in on_chain
+            if block_time is not None and block_time.timestamp() > timed_out_at
+        ]
+        if len(current) < MIN_CONFIRMATIONS:
+            raise RuntimeError(
+                f"nothing of ours is listed, but only {len(current)} of the "
+                f"{MIN_CONFIRMATIONS} chain sources needed to prove that are up to date"
+            )
+        if console_rows and not on_console:
+            raise RuntimeError("the Console listed only another account's deployments")
+        if any(dseqs != on_console for dseqs in current):
+            raise RuntimeError("the Console and the chain do not list the same deployments")
         return None
     if len(matches) != 1:
         raise RuntimeError(
