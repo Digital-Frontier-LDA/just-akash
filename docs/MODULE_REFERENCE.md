@@ -133,8 +133,9 @@ The lease carries no trusted host key, so the host cannot be verified (just-akas
 
 - `inject` always raises, before any ssh process starts.
 - `exec` calls `refuse_ssh_input()`, then runs ssh with `stdin=DEVNULL`. The check looks at
-  file descriptor 0 without blocking: a regular file, or a pipe or socket with data in it,
-  raises; an open but idle pipe or socket prints one warning; anything else runs.
+  file descriptor 0 without blocking, reading from it or changing its flags: a regular file,
+  or a pipe or socket with data in it, raises; an open but idle pipe or socket prints one
+  warning; anything else runs.
 - `connect` calls `require_ssh_terminal()`, which raises unless file descriptor 0 is a
   terminal, then `warn_ssh_host_unverified()`, which prints one warning.
 

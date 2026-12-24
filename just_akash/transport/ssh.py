@@ -11,6 +11,7 @@ import select
 import stat
 import subprocess
 import sys
+import termios
 from typing import Any
 
 from just_akash.api import _build_ssh_cmd, _extract_ssh_info, _find_ssh_key
@@ -34,9 +35,15 @@ SSH_CONNECT_REFUSED = (
     "'just-akash status' and retry."
 )
 
+# The other end is closed, or (POLLRDHUP, Linux only) a socket's peer stopped writing.
+_NO_MORE_INPUT = select.POLLHUP | getattr(select, "POLLRDHUP", 0)
+
 
 def refuse_ssh_input() -> None:
     """Raise if input is waiting on file descriptor 0; never block.
+
+    It reads nothing and never changes the file-status flags: the open pipe may be shared with
+    other processes, and so are its flags (just-akash-pbvx).
 
     Call it before starting ssh with ``stdin=DEVNULL``: dropping the input silently would
     let a remote ``cat > file`` empty the file and report success.
@@ -49,25 +56,25 @@ def refuse_ssh_input() -> None:
         raise RuntimeError(SSH_INPUT_REFUSED)
     if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
         return
-    first = None
+    waiting, ended = 0, False
     try:
         readable, _, _ = select.select([0], [], [], 0)
         if readable:
-            # Another reader of the same pipe can take the byte after select, so this read must
-            # not block. The flags belong to the open pipe, which may be shared: restore them.
-            flags = fcntl.fcntl(0, fcntl.F_GETFL)
-            fcntl.fcntl(0, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-            try:
-                first = os.read(0, 1)
-            finally:
-                fcntl.fcntl(0, fcntl.F_SETFL, flags)
+            # No bytes waiting means end of input, or that another reader took them: only a
+            # hang-up tells which. Look for it before counting, so that a writer that writes
+            # and closes in between is not taken for one that wrote nothing.
+            poller = select.poll()
+            poller.register(0, _NO_MORE_INPUT)
+            ended = any(event & _NO_MORE_INPUT for _, event in poller.poll(0))
+            count = fcntl.ioctl(0, termios.FIONREAD, bytes(4))
+            waiting = int.from_bytes(count, sys.byteorder)
     except OSError:
-        pass  # BlockingIOError included: the byte is gone and the writer is still open
-    if first is None:
+        ended = False  # it can't be inspected, so input may be lost
+    if waiting:
+        raise RuntimeError(SSH_INPUT_REFUSED)
+    if not ended:
         # Open but idle, which is common in CI, or unreadable: input may still come, so say so.
         print("Warning: piped input is not sent over ssh.", file=sys.stderr)
-    elif first:
-        raise RuntimeError(SSH_INPUT_REFUSED)
 
 
 def require_ssh_terminal() -> None:
