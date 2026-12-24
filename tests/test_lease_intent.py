@@ -999,9 +999,7 @@ BIND_FAULTS_AND_OUTCOMES = [
         bind=(
             409,
             json.dumps(
-                {
-                    "detail": "900001 is already bound to 99999999-8888-7777-6666-555555555555"
-                }
+                {"detail": "900001 is already bound to 99999999-8888-7777-6666-555555555555"}
             ).encode(),
         ),
         expect=(1, "ERROR", True, True),
