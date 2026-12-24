@@ -337,6 +337,8 @@ def _tmpdir_executable(tmpdir: str) -> bool:
         # (a shared TMPDIR) is never written through.
         fd, script = tempfile.mkstemp(prefix=f"{EXEC_TMP_SCRIPT}-", dir=tmpdir)
         with os.fdopen(fd, "w", encoding="ascii") as fh:
+            # Owner-only and executable: the probe must run it. Stricter than 0o644.
+            # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
             os.fchmod(fh.fileno(), 0o700)
             fh.write("#!/bin/sh\nexit 0\n")
         proc = subprocess.run(  # noqa: S603 - a fixed script, no shell
