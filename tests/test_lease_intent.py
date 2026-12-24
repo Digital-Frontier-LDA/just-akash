@@ -1056,10 +1056,7 @@ def test_renew_one_maps_age_recorded_hours_and_answer_to_one_outcome(row):
     if row["answer"] == "must-extend":
         fake.codes["renew"] = 409
         fake.bodies["renew"] = json.dumps(
-            {
-                "detail": f"intent {I1} must extend: the ask is not above "
-                "the current declaration"
-            }
+            {"detail": f"intent {I1} must extend: the ask is not above the current declaration"}
         ).encode()
     outcome, detail, hours = LI.renew_one(
         ledger=LI.Ledger(SECRET, transport=fake),
