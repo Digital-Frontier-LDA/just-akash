@@ -28,6 +28,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any
 
+from ._confidential import WithheldTransportError
 from .api import AkashAPIError
 
 if TYPE_CHECKING:
@@ -174,11 +175,13 @@ def is_transport_error(exc: BaseException) -> bool:
     Measured through the real AkashConsoleAPI with only urlopen patched (DEV7 on #366):
     connect-phase resets, timeouts and DNS failures arrive as "Connection error: …"; a reset or
     timeout while reading the body arrives raw; a truncated body arrives as
-    http.client.IncompleteRead, which is NOT an OSError; 5xx, 524, 429 and 408 arrive as
-    AkashAPIError."""
+    http.client.IncompleteRead, which is NOT an OSError, or as WithheldTransportError when its
+    text is withheld; 5xx, 524, 429 and 408 arrive as AkashAPIError."""
     if isinstance(exc, AkashAPIError):
         return exc.status is not None and (exc.status >= 500 or exc.status in (408, 429))
     if isinstance(exc, (ConnectionError, TimeoutError, OSError, http.client.IncompleteRead)):
+        return True
+    if isinstance(exc, WithheldTransportError):
         return True
     return isinstance(exc, RuntimeError) and str(exc).startswith("Connection error:")
 
