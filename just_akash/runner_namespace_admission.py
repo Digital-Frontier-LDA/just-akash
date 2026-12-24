@@ -11,10 +11,10 @@ admits them (memory:8G and disk:20G carry a byte amount) and the in-lease
 probe verifies — free memory, free workspace disk, and a real exec test in
 TMPDIR (an os.access on the directory would pass on a noexec mount).
 
-The scan (c) only refuses early: a tool that is the command word of a simple,
-fully literal command. It never says a job is clean. Without a finding it
-exits 0 and prints one line: nothing was proven, and the probe (b) decides.
-A workflow past a cap is not read, and ends the same way.
+The scan (c) only refuses early: a tool that stands as a literal word in plain
+command position, whatever its arguments. It never says a job is clean.
+Without a finding it exits 0 and prints one line: nothing was proven, and the
+probe (b) decides. A workflow past a cap is not read, and ends the same way.
 The wiring will run the probe for every job, with the needs it must check.
 
 Exit codes:
@@ -400,12 +400,15 @@ def probe_runner() -> ProbeResult:
     )
 
 
-#: (c) A line of plain characters and of quoted text without an expansion. An operator,
-#: a redirection, an expansion, a pattern, an escape or an open quote does not match.
-_LITERAL_LINE = re.compile(r"""(?:[A-Za-z0-9_@%+=:,./\t -]|'[^']*'|"[^"$`\\]*")*""")
-#: One word of such a line, and a quoted part of it.
-_LITERAL_WORD = re.compile(r"""(?:[^\t '"]|'[^']*'|"[^"]*")+""")
+#: (c) The first word of a line when it is literal: plain characters and quoted text
+#: without an expansion. A word before a parenthesis is the name of a function.
+_COMMAND_WORD = re.compile(
+    r"""[\t ]*((?:[A-Za-z0-9_@%+=:,./-]|'[^']*'|"[^"$`\\]*")+)(?=[\t ]|$)(?![\t ]*\()"""
+)
 _QUOTED = re.compile(r"""(?:'[^']*'|"[^"]*")""")
+#: A line that is literal to its end. An operator, a redirection, an expansion, a
+#: pattern, an escape or an open quote does not match.
+_LITERAL_LINE = re.compile(r"""(?:[A-Za-z0-9_@%+=:,./\t -]|'[^']*'|"[^"$`\\]*")*""")
 #: After these the next line may be no command of its own, or may never run.
 _STOP_WORDS = frozenset(
     {"if", "while", "until", "for", "case", "select", "function", "exit", "exec"}
@@ -415,29 +418,23 @@ _READ_SHELLS = ("bash", "sh")
 
 
 def tool_uses(text: str) -> tuple[str, ...]:
-    """(c) The tools that are the command word of a simple, fully literal command
-    in one step's text: its first word, by name or absolute path, quotes removed.
-    A VAR=value word in front makes it another command. Lines are read from the
-    top. Reading stops at the first line that is not literal, since what follows
-    may be inside a quote, a here-document or a group: a tool missed here is left
-    to the probe."""
+    """(c) The tools in plain command position in one step's text: the literal first
+    word of a line, by name or absolute path, quotes removed, whatever its arguments.
+    Lines are read from the top. Reading stops after the first line that is not
+    literal to its end, since what follows may be inside a quote, a here-document,
+    a group or a function. A tool missed here, such as one behind an operator, an
+    assignment or a launcher, is left to the probe."""
     tools: list[str] = []
     for line in text.split("\n"):
-        if "${{" in line:
-            break  # GitHub replaces it before the shell runs, in a comment too
-        if line.lstrip("\t ").startswith("#"):
-            continue
-        if not _LITERAL_LINE.fullmatch(line):
-            break
-        word = _LITERAL_WORD.search(line)
-        if word is None:
-            continue  # a blank line
-        name = _QUOTED.sub(lambda quoted: quoted.group()[1:-1], word.group())
-        if name in _STOP_WORDS:
-            break
+        match = _COMMAND_WORD.match(line)
+        name = _QUOTED.sub(lambda quoted: quoted.group()[1:-1], match.group(1)) if match else ""
         tool = name.rsplit("/", 1)[-1] if name.startswith("/") else name
         if tool in TOOL_NEEDS:
             tools.append(tool)
+        if name in _STOP_WORDS or "${{" in line:
+            break  # GitHub replaces an expression before the shell runs, in a comment too
+        if not (line.lstrip("\t ").startswith("#") or _LITERAL_LINE.fullmatch(line)):
+            break
     return tuple(dict.fromkeys(tools))
 
 

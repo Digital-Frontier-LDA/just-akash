@@ -148,11 +148,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     `RUNNER_POOL_LEASE_STORAGE`), and is missing without it.
   - the workflow scan (`--workflow-path`, with the text in `ADMISSION_WORKFLOW_TEXT` or
     `--workflow-text-file`): only refuses early. `docker`, `podman`, `buildah`,
-    `docker-compose`, `podman-compose` or `unshare` refuses when it is the command word of a
-    simple, fully literal command in a run step (just-akash-0pul). A command with an operator,
-    a redirection, a variable, a substitution, a pattern, a GitHub expression, an escape, a
-    `VAR=value` word in front or a launcher (`sudo`, `env`, `timeout`) is not refused, and a step
-    is read only up to its first line that is anything but a simple literal command or a comment.
+    `docker-compose`, `podman-compose` or `unshare` refuses when it is the literal first word
+    of a line in a run step, whatever its arguments (just-akash-0pul). So
+    `docker build -t "$IMAGE" .` refuses. A tool behind an operator, a condition, a
+    `VAR=value` word, a launcher (`sudo`, `env`, `timeout`) or a function of the same name, or
+    named by a variable, is not refused. A step is read only up to its first line that is not
+    a comment or literal to its end.
 
   The scan never says that a job is clean. When it does not refuse, it exits 0 with one line:
   nothing was proven, and the in-lease probe decides. An unusable workflow path, no readable
