@@ -108,7 +108,7 @@ SPEND_HEADROOM = 1.25
 # summarize(), so they cannot disagree: a red is never quiet, and a green never hides
 # an unmeasured target. A 409 is a pass only when it says so for THIS target: renew's
 # answer must be 'must extend' AND name the intent, bind's must say 'already bound'
-# AND name the dseq; any other 409 is ERROR.
+# AND name the dseq and this intent; any other 409 is ERROR.
 NOT_MEASURED = "NOT_MEASURED"  # never measured; not green
 OFF = "OFF"  # the switch is off: no call at all; green
 BOUND = "BOUND"  # bind proven (HTTP 200); the id is recorded; green
@@ -253,9 +253,11 @@ class Ledger:
 
     def bind(self, iid: str, dseq: str) -> str:
         """Attach the deployed dseq. BOUND on 200; ALREADY_BOUND_SAME on the 409 that
-        says the intent is already bound to this dseq; a refusal on anything else, which
-        the caller abandons and never records as bound (round 4: a refused bind must
-        not leave an id behind that reads as a bound one)."""
+        says the dseq is already bound AND names this intent; a refusal on anything
+        else, which the caller abandons and never records as bound (round 4: a refused
+        bind must not leave an id behind that reads as a bound one; round 5: a dseq
+        already bound to ANOTHER intent -- or an answer that names no intent at all --
+        is a refusal, not an already-bound pass)."""
         if not _ID.fullmatch(iid) or not _DSEQ.fullmatch(dseq):
             raise IntentError("bind needs an intent id and a canonical dseq")
         status, out = self._post(f"/api/v1/lease-intents/{iid}/bind", {"dseq": dseq})
@@ -263,7 +265,13 @@ class Ledger:
             return BOUND
         if status == 409:
             body = json.dumps(out)
-            if "already bound" in body.lower() and dseq in body:
+            # Both values matched as whole values: a dseq inside a longer number, or
+            # an id inside a longer one, must not read as a pass for this target.
+            if (
+                "already bound" in body.lower()
+                and re.search(rf"(?<!\d){re.escape(dseq)}(?!\d)", body)
+                and re.search(rf"(?<![A-Za-z0-9-]){re.escape(iid)}(?![A-Za-z0-9-])", body)
+            ):
                 return ALREADY_BOUND_SAME
         raise IntentError(f"bind {dseq} refused (HTTP {status})")
 
@@ -535,20 +543,18 @@ def _write_targets(path: str, doc: dict) -> None:
         _log(f"WARN: could not write the targets {path} ({type(e).__name__})")
 
 
-def summarize(
-    results: list[tuple[str, str, str]], *, empty_line: str | None = None
-) -> tuple[int, list[str]]:
+def summarize(results: list[tuple[str, str, str]]) -> tuple[int, list[str]]:
     """(exit code, report lines) over a list of (label, outcome, detail).
 
     The ONE place the exit code and the report come from, both computed from the
     outcomes: the step is green only when every target ended in a green outcome, and
     every target is named in the report. A red is never quiet, and a green never hides
-    an unmeasured target. An empty list with empty_line set is a measured empty fleet:
-    green, one line.
+    an unmeasured target -- which includes the empty list: a green that names no
+    target measured nothing, so it is red.
     """
     lines = [f"{label}: {outcome} - {detail}" for label, outcome, detail in results]
-    if not lines and empty_line:
-        lines = [empty_line]
+    if not lines:
+        return 1, lines
     rc = 0 if all(outcome in GREEN_OUTCOMES for _, outcome, _ in results) else 1
     return rc, lines
 
@@ -613,11 +619,25 @@ def renew_one(
             f"intent {intent_id} renewed ({plan['max_hours']:g} h, {plan['max_spend_act']:g} ACT)",
             plan["max_hours"],
         )
+    # The ledger says the bound intent already allows at least the ask: the ask is
+    # now the PROVEN value, so it is returned and recorded -- a stale recorded hours
+    # must not keep hiding what the ledger actually allows (round 5). And when the
+    # ask IS the cap, the measured age has used up the margin: a near-cap canary is
+    # due for replacement now, not green a few hours from its intent running out.
+    if plan["max_hours"] >= FLYNN_MAX_HOURS:
+        return (
+            DUE_FOR_REPLACEMENT,
+            f"needs replacement - the ledger confirms the bound intent is already "
+            f"declared to the {FLYNN_MAX_HOURS:g} h cap (measured age "
+            f"{plan['age_h']:.0f} h, {plan['max_hours'] - plan['age_h']:.0f} h left, "
+            f"margin {margin_h:g} h); a renewal cannot extend it",
+            plan["max_hours"],
+        )
     return (
         NOTHING_TO_EXTEND,
         f"intent {intent_id} already allows at least {plan['max_hours']:g} h "
         f"(nothing to extend) - not renewed",
-        None,
+        plan["max_hours"],
     )
 
 
@@ -636,42 +656,40 @@ def _renew(
     canary's intent is raised in place, only when it is due: never recorded, already
     exceeded, or down to the margin. The ledger has no read-by-dseq, so a lease without
     a recorded intent id is stopped for (one line naming the dseq), never guessed at.
-    Every target ends in one outcome from the closed list; the exit code and the report
-    both come from summarize(), so they cannot disagree.
+    Every target starts as NOT_MEASURED and ends in exactly one outcome from the
+    closed list; an exception for one target is that target's ERROR and the others
+    still run; an empty target list with the switch on is an ERROR, not a green
+    (round 5). The exit code and the report both come from summarize(), so they
+    cannot disagree.
     """
     doc = _read_targets(targets_path)
-    results: list[tuple[str, str, str]] = []
+    # One slot per target, and every live target starts as NOT_MEASURED: no branch
+    # may leave a target unmeasured, so a green can never hide one it forgot.
+    slots: list[list[str]] = []
     dirty = False
     for provider in sorted(doc):
         entry = doc[provider]
         if not isinstance(entry, dict):
-            results.append(
-                (provider, ERROR, f"the entry for {provider} is not an object - refusing it")
+            slots.append(
+                [provider, ERROR, f"the entry for {provider} is not an object - refusing it"]
             )
             continue
         if not entry.get("live"):
             continue  # not a target
         dseq = str(entry.get("dseq") or "")
+        slot = [dseq or provider, NOT_MEASURED, ""]
+        slots.append(slot)
         if not _DSEQ.fullmatch(dseq):
-            results.append(
-                (
-                    dseq or provider,
-                    ERROR,
-                    f"dseq {dseq!r} in the targets is not digits - refusing it",
-                )
-            )
+            slot[1:] = [ERROR, f"dseq {dseq!r} in the targets is not digits - refusing it"]
             continue
         intent_id = str(entry.get("intent_id") or "")
         if not _ID.fullmatch(intent_id):
-            results.append(
-                (
-                    dseq,
-                    NO_INTENT_ID,
-                    f"no intent id recorded for {provider} - nothing renewed; the "
-                    f"ledger has no read-by-dseq yet, so recover the id from the run that "
-                    f"bound it, or the canary keeps its current declaration",
-                )
-            )
+            slot[1:] = [
+                NO_INTENT_ID,
+                f"no intent id recorded for {provider} - nothing renewed; the "
+                f"ledger has no read-by-dseq yet, so recover the id from the run that "
+                f"bound it, or the canary keeps its current declaration",
+            ]
             continue
         try:
             outcome, detail, hours = renew_one(
@@ -686,15 +704,30 @@ def _renew(
                 margin_h=margin_h,
             )
         except IntentError as e:
-            results.append((dseq, ERROR, str(e)))
+            slot[1:] = [ERROR, str(e)]
+            continue
+        except Exception as e:  # noqa: BLE001
+            # A bad value in the targets (a hand-typed intent_max_hours) or a chain
+            # answer of an unexpected shape is THIS target's ERROR, never the run's:
+            # the other targets still run, and the run ends red behind them (round 5).
+            slot[1:] = [ERROR, f"{type(e).__name__}: {e}"]
             continue
         if hours is not None:
             entry["intent_max_hours"] = hours
             dirty = True
-        results.append((dseq, outcome, detail))
+        slot[1:] = [outcome, detail]
+    if not slots:
+        slots.append(
+            [
+                "renew",
+                ERROR,
+                "no live canary in the targets - an empty target list with the switch "
+                "on is not a pass: nothing was measured",
+            ]
+        )
     if dirty:
         _write_targets(targets_path, doc)
-    rc, lines = summarize(results, empty_line="no live canary in the targets - nothing to renew")
+    rc, lines = summarize([tuple(slot) for slot in slots])
     for line in lines:
         _log(line)
     return rc
