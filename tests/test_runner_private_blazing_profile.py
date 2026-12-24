@@ -99,8 +99,8 @@ def test_pool_probe_and_mirrors_all_pin_the_qualified_runner_digest(tmp_path, mo
     ]
     assert images == [public]
     mirror = "docker.io/digitalfrontierunipessoallda/"
-    assert subject.PRIVATE_BLAZING_AAF_IMAGE == mirror + "df-akash-runner@" + QUALIFIED_DIGEST
-    assert subject.NATIVE_READER_IMAGE == mirror + "akash-runner@" + QUALIFIED_DIGEST
+    assert mirror + "df-akash-runner@" + QUALIFIED_DIGEST == subject.PRIVATE_BLAZING_AAF_IMAGE
+    assert mirror + "akash-runner@" + QUALIFIED_DIGEST == subject.NATIVE_READER_IMAGE
 
 
 @pytest.mark.parametrize("role", ["fast", "e2e"])
