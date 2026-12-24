@@ -221,6 +221,17 @@ def test_a_value_from_the_map_cannot_open_a_workflow_command():
     assert "%250A" in message
 
 
+@pytest.mark.parametrize(
+    "memory,problem",
+    [("16Gi", "each runner of this pool has 16Gi"), ("lots", "can't be compared")],
+)
+def test_a_newline_in_an_amount_is_escaped_in_the_size_refusals(memory, problem):
+    # Space around an amount is allowed, a newline included, so this need is well formed.
+    [message] = refusals(check(json.dumps({"build": "memory:\n17Gi"}), memory))
+    assert message.startswith("job 'build' needs memory:\\x0a17Gi, but ")
+    assert problem in message
+
+
 # --------------------------------------------------------------------------
 # The step in the workflow
 # --------------------------------------------------------------------------

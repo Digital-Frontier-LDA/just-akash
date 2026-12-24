@@ -30,6 +30,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from just_akash import runner_namespace_admission as rna
 from just_akash import runner_needs
@@ -1999,6 +2000,12 @@ class TestScanBounds:
 
 
 _DOCKER_JOB = _wf("docker build .")
+# Every way to write a merge key.
+_MERGE_KEYS = (
+    "a: &x {b: 1}\nm: {<<: [*x, *x]}\n",
+    "a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n",
+    "a: &x {b: 1}\nm:\n  ? << # key\n  : [*x, *x]\n",
+)
 
 
 class TestUnusableText:
@@ -2020,13 +2027,11 @@ class TestUnusableText:
             ("jobs: [unclosed", "not valid YAML"),
             # valid YAML that the loader refuses or cannot build
             ("x: 2026-13-45\n" + _DOCKER_JOB, "could not be loaded (ValueError)"),
+            *((merge + _DOCKER_JOB, "has a YAML merge key") for merge in _MERGE_KEYS),
             (
-                "a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n" + _DOCKER_JOB,
-                "could not be loaded (ValueError)",
-            ),
-            (
-                "a: &x {b: 1}\nm:\n  ? << # key\n  : [*x, *x]\n" + _DOCKER_JOB,
-                "could not be loaded (ValueError)",
+                "x: &base\n  timeout-minutes: 5\n"
+                + _DOCKER_JOB.replace("  work:\n", "  work:\n    <<: *base\n"),
+                "has a YAML merge key",
             ),
         ],
     )
@@ -2047,31 +2052,34 @@ class TestUnusableText:
         "text",
         [
             "jobs:\n  work: 42\n",
-            # past a bound; '<<:' is matched in the text, where it may be part of a script
-            "a: &x {b: 1}\nm: {<<: [*x, *x]}\n" + _DOCKER_JOB,
+            # past a bound
             _DOCKER_JOB + "x: " + "[" * 150 + "]" * 150 + "\n",
         ],
     )
     def test_a_valid_text_that_is_not_read_proves_nothing(self, monkeypatch, capsys, text):
         _assert_nothing_proven(monkeypatch, capsys, text)
 
-    def test_merge_keys_are_refused_before_any_expansion(self):
-        text = "a: &x {b: 1, c: 2}\nm: {<<: [*x, *x]}\n"
-        assert rna.scan_workflow(text + _DOCKER_JOB).findings == ()
+    @pytest.mark.parametrize("merge", _MERGE_KEYS)
+    def test_a_merge_key_is_refused_before_any_expansion(self, monkeypatch, merge):
+        # SafeLoader's own flatten_mapping does the expansion: no merge key may reach it.
+        reached: list[str] = []
+        expand = yaml.SafeLoader.flatten_mapping
 
-    def test_an_explicit_merge_tag_is_refused_before_any_expansion(self):
-        # '!!merge' (and '? <<') carry no '<<' the text could spell out for a
-        # regex; the loader itself must refuse the merge key node.
-        text = "a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n"
-        assert rna._MERGE_KEY_RE.search(text) is None
-        assert rna.scan_workflow(text + _DOCKER_JOB).findings == ()
+        def spy(loader, node):
+            reached.extend(key.tag for key, _value in node.value)
+            return expand(loader, node)
 
-    def test_an_explicit_key_merge_key_is_refused(self):
-        # The comment keeps the ':' away from the '<<', so the text regex does
-        # not see a merge key and only the loader can refuse it.
-        text = "a: &x {b: 1}\nm:\n  ? << # key\n  : [*x, *x]\n"
-        assert rna._MERGE_KEY_RE.search(text) is None
-        assert rna.scan_workflow(text + _DOCKER_JOB).findings == ()
+        monkeypatch.setattr(yaml.SafeLoader, "flatten_mapping", spy)
+        assert rna.scan_workflow(merge + _DOCKER_JOB).findings == ()
+        assert reached
+        assert "tag:yaml.org,2002:merge" not in reached
+
+    @pytest.mark.parametrize(
+        "text",
+        ["# <<: in a comment\n" + _DOCKER_JOB, _block_wf("docker build .\necho '<<: x'")],
+    )
+    def test_a_text_that_only_looks_like_a_merge_key_is_read(self, monkeypatch, text):
+        assert _scan_cli(monkeypatch, text) == 3
 
     def test_a_non_string_job_id_is_kept_and_other_findings_survive(self):
         # 4000 hex digits parse as a giant int; the id prints as str() cut to
