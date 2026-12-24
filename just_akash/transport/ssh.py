@@ -5,6 +5,7 @@ The lease carries no trusted ssh host key, so the host that answers cannot be ve
 host whose key can't be verified; without a terminal on stdin it refuses.
 """
 
+import fcntl
 import os
 import select
 import stat
@@ -48,11 +49,20 @@ def refuse_ssh_input() -> None:
         raise RuntimeError(SSH_INPUT_REFUSED)
     if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
         return
+    first = None
     try:
         readable, _, _ = select.select([0], [], [], 0)
-        first = os.read(0, 1) if readable else None
+        if readable:
+            # Another reader of the same pipe can take the byte after select, so this read must
+            # not block. The flags belong to the open pipe, which may be shared: restore them.
+            flags = fcntl.fcntl(0, fcntl.F_GETFL)
+            fcntl.fcntl(0, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            try:
+                first = os.read(0, 1)
+            finally:
+                fcntl.fcntl(0, fcntl.F_SETFL, flags)
     except OSError:
-        first = None
+        pass  # BlockingIOError included: the byte is gone and the writer is still open
     if first is None:
         # Open but idle, which is common in CI, or unreadable: input may still come, so say so.
         print("Warning: piped input is not sent over ssh.", file=sys.stderr)
