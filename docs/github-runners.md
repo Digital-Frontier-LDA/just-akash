@@ -121,15 +121,19 @@ the pool job checks it before anything is deployed:
       job-needs: '{"build": "memory:4Gi,disk:20Gi,exec-tmp", "lint": "memory:2Gi"}'
 ```
 
-- `memory` and `disk` take a whole number of `Gi` or `Mi` (`G` and `M` mean the same here),
-  up to the pool's own `memory` and `storage`. `exec-tmp` is a temp directory that can run
-  programs.
+- `memory` and `disk` take a whole number of `Gi` or `Mi`, up to the pool's own `memory` and
+  `storage`. `exec-tmp` is a temp directory that can run programs.
+- Write `Gi` or `Mi` in both places. In a need, `G` and `M` are read as `Gi` and `Mi`. In the
+  pool's `memory` and `storage` they are powers of 1000, as in the SDL, so a pool with
+  `memory: '16G'` has less than `16Gi` and refuses a need of `memory:16G`.
 - The pool can't give `container-build`, `container-run`, `compose`, `user-namespace`,
   `mount-namespace`, `kvm`, `fuse` or `docker-socket`. Declaring one is refused: run that job on
   `ubuntu-latest`. A job that brings its own, such as a build inside an emulated machine, does
   not need it from the runner and should not declare it.
-- A refusal fails the pool job. Jobs that need it are skipped, unless they run after a failure,
-  as with `always()`; those get the `ubuntu-latest` fallback.
+- A refusal fails the pool job, and the jobs that need it are skipped. `always()` lets such a job
+  run anyway, but doesn't change its `runs-on`. It gets the `ubuntu-latest` fallback only if
+  `runs-on` is `${{ fromJSON(needs.pool.outputs.runner-targets) }}`, as in the example above.
+  With the pool's label written out, it waits for a runner that never comes.
 - Without a map nothing is refused, and the log says that nothing was declared and nothing was
   checked. A job that is not in the map is unknown to the check.
 - A pass means that the pool's settings allow what was declared. It tests nothing on a runner,

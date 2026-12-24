@@ -25,7 +25,7 @@ Exit codes:
   0  scan: nothing proven; probe: every required need is present
   2  bad input, with a short reason: an unknown or malformed need for the probe;
      for the scan an unusable workflow path, no readable text, YAML that is
-     invalid or cannot be loaded, or no jobs mapping
+     invalid, has a merge key or cannot be loaded, or no jobs mapping
   3  refused: a finding, a declared need the pool cannot give, or a missing need
   5  probe: nothing checked, since no need was given with --require
 """
@@ -66,7 +66,7 @@ DECLARES_NEEDS_ENV = "RUNNER_POOL_DECLARES_NEEDS"
 #: text (never a shell-interpolated string).
 WORKFLOW_PATH_PREFIX = ".github/workflows/"
 WORKFLOW_TEXT_ENV = "ADMISSION_WORKFLOW_TEXT"
-#: Parse caps: text size and raw bracket nesting; a merge key anywhere.
+#: Parse caps: text size and raw bracket nesting.
 MAX_WORKFLOW_TEXT_CHARS = 1_000_000
 MAX_YAML_NESTING_DEPTH = 100
 #: The bounds on the scan itself, since YAML aliases make a small file mean a
@@ -82,7 +82,6 @@ MAX_NAMED_STOPS = 10
 #: The env var carrying the lease's storage size to the probe, alongside
 #: `probe --lease-storage`. Not given or unreadable = disk missing.
 LEASE_STORAGE_ENV = "RUNNER_POOL_LEASE_STORAGE"
-_MERGE_KEY_RE = re.compile(r"<<\s*:")
 #: The files the memory probe reads; /proc/meminfo is the HOST's free
 #: memory, the cgroup limit headroom (v2, else v1) is the lease's.
 MEMINFO_PATH = "/proc/meminfo"
@@ -427,10 +426,14 @@ class _YamlText(str):
         return self.first_line + line - 1 if self.keeps_lines else self.first_line
 
 
+class _MergeKeyError(ValueError):
+    """The workflow file has a merge key."""
+
+
 class _NoMergeLoader(yaml.SafeLoader):
     """A SafeLoader that refuses merge key nodes (the tag '<<', '!!merge'
-    and '? <<' all become), which a text regex cannot always see — SafeLoader
-    otherwise expands them. Its texts know their line."""
+    and '? <<' all become) before SafeLoader would expand them. A '<<:' in a
+    comment or a script is no such node. Its texts know their line."""
 
     def construct_scalar(self, node):
         value = super().construct_scalar(node)
@@ -445,7 +448,7 @@ class _NoMergeLoader(yaml.SafeLoader):
     def flatten_mapping(self, node):
         for key_node, _value in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
-                raise ValueError("merge key")
+                raise _MergeKeyError
         super().flatten_mapping(node)
 
 
@@ -563,21 +566,21 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     kept and printed as str() cut to 80 chars. Not read: a job on hosted
     labels or without a steps list, a step under a shell other than bash or
     sh, a value that is not text, and whatever is past a cap. No text, invalid
-    YAML, YAML that cannot be loaded and a text without a jobs mapping are bad
-    input."""
+    YAML, a merge key, YAML that cannot be loaded and a text without a jobs
+    mapping are bad input."""
     if text is None:
         return WorkflowScan(bad_input="no readable workflow file text was given")
-    if (
-        len(text) > MAX_WORKFLOW_TEXT_CHARS
-        or _MERGE_KEY_RE.search(text)
-        or _max_bracket_depth(text) > MAX_YAML_NESTING_DEPTH
-    ):
+    if len(text) > MAX_WORKFLOW_TEXT_CHARS or _max_bracket_depth(text) > MAX_YAML_NESTING_DEPTH:
         return WorkflowScan()
     try:
         doc = yaml.load(text, Loader=_NoMergeLoader)  # noqa: S506 - a SafeLoader subclass
     except yaml.YAMLError:
         return WorkflowScan(bad_input="the workflow file is not valid YAML")
-    except Exception as exc:  # valid YAML that the loader refuses (a merge key) or cannot build
+    except _MergeKeyError:
+        return WorkflowScan(
+            bad_input="the workflow file has a YAML merge key ('<<'), which is not supported"
+        )
+    except Exception as exc:  # valid YAML that the loader cannot build
         return WorkflowScan(
             bad_input=f"the workflow file could not be loaded ({type(exc).__name__})"
         )

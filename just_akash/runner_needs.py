@@ -196,15 +196,15 @@ def job_problem(job: str, needs: Iterable[str], memory: str, storage: str) -> st
             continue
         given, size = ("memory", memory) if name == "memory" else ("storage", storage)
         wanted, have = parse_amount(amount), _amount_bytes(size, _SDL_MULTIPLIERS)
-        size = _escape_log_text(size)
+        need, size = _escape_log_text(part), _escape_log_text(size)
         if wanted is None or have is None:
             return (
-                f"job '{job}' needs {part}, but the pool's '{given}' input is '{size}', which "
+                f"job '{job}' needs {need}, but the pool's '{given}' input is '{size}', which "
                 "can't be compared with it; write that input as a whole number of Gi or Mi"
             )
         if wanted > have:
             return (
-                f"job '{job}' needs {part}, but each runner of this pool has {size} (the "
+                f"job '{job}' needs {need}, but each runner of this pool has {size} (the "
                 f"'{given}' input); raise that input or lower the need"
             )
     return None
