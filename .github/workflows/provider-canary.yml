@@ -430,6 +430,16 @@ jobs:
               if [ -n "$iid" ] && ! uv run python -m just_akash.lease_intent bind --id "$iid" \
                   --dseq "$dseq"; then
                 echo "::warning::lease intent ${iid} could not be bound to ${dseq}"
+              elif [ -n "$iid" ]; then
+                # just-akash-v1x: the bound intent id is DURABLE STATE, not a log line. The
+                # renew step can only raise it in place (POST /api/v1/lease-intents/{id}/renew)
+                # and the ledger has no read-by-dseq, so it lives next to the dseq in
+                # targets.json, which this workflow already carries between runs (the
+                # canary-targets.json on the telemetry branch). intent_max_hours is the
+                # create default above; renew re-derives everything else from the chain.
+                # python3 -c rather than a heredoc: the program must fit the YAML block indent.
+                python3 -c 'import json, sys; provider, dseq, iid = sys.argv[1:4]; doc = json.load(open("targets.json")); entry = doc.get(provider) or {}; entry.update({"dseq": dseq, "intent_id": iid, "intent_max_hours": 720.0}); doc[provider] = entry; open("targets.json", "w").write(json.dumps(doc, indent=2, sort_keys=True) + "\n")' "$provider" "$dseq" "$iid" || \
+                    echo "::warning::could not record the intent id in targets.json - the renew step will stop for this canary until it is"
               fi
               uv run just-akash auto-topup --dseq "$dseq" --on || \
                 echo "::warning::auto-topup could not be enabled on ${dseq}; escrow will need watching"
@@ -550,10 +560,105 @@ jobs:
             --details details.json --akash-providers "$AKASH_PROVIDERS" \
             --targets targets.json
 
+      # just-akash-v1x (round 2): a bound intent is a finite max_hours measured from the
+      # lease's CREATION, so a canary that simply keeps running ages out of it on schedule.
+      # This step raises each live canary's intent IN PLACE (the ledger's /renew endpoint:
+      # measured from creation, going up, stopping at the per-lease cap) -- never close
+      # plus create -- and only when it is due: never recorded, already exceeded, or down
+      # to the margin (72 h); otherwise one log line and no ledger call. A canary whose
+      # own age has reached the cap is not renewable and is reported as due for
+      # replacement instead -- and so is one already declared to the cap, once it is
+      # within the margin of it, so the notice comes 72 h before the intent runs out.
+      # A 409 is nothing to do only when it is the 'must extend' answer naming the
+      # intent; any other 409 fails the step.
+      #
+      # OFF BY DEFAULT. The ledger is production and the owner has not yet agreed to
+      # renewal writes on this cadence, so the step makes NO ledger call unless the
+      # repository variable CANARY_INTENT_RENEW equals 'true': that maps
+      # JUST_AKASH_INTENT_MODE to 'enforce' (a ledger error fails the STEP), every other
+      # value -- including an unset variable -- to 'off', where the command is inert and
+      # the step logs one line. The bound intent id each renew raises lives next to its
+      # dseq in targets.json, which this workflow already carries between runs; a lease
+      # with no recorded id is stopped for, never guessed at (no close, no create).
+      #
+      # THE COLLECTION IS NEVER LOST TO A RED RENEW. The command reports ONE OUTCOME PER
+      # CANARY from a closed list, and the step is green only when every outcome is a
+      # pass: a missing secret with the switch on, a wrong-shape targets file, a 409 that
+      # is not the 'must extend' answer, a ledger error, a lost intent id, and a canary
+      # due for replacement are all not green, and each fails the STEP AND THE RUN --
+      # reported first (::warning:: + summary for the state ones), the command's rc is
+      # captured so the ledger answer is read, lands on an ::error line, and is the step's
+      # exit code. Collect + Publish carry if: always(), which runs them after a failed
+      # step, so the telemetry this job exists to publish is published, and the run is
+      # red behind them.
+      - name: Renew the bound intent for every live canary
+        env:
+          JUST_AKASH_INTENT_MODE: ${{ vars.CANARY_INTENT_RENEW == 'true' && 'enforce' || 'off' }}
+        run: |
+          set -euo pipefail
+          # ABSENT INPUT IS NOT EVIDENCE OF HEALTH: without targets.json the live canaries
+          # have not been resolved. That is a VISIBLE failure, not a quiet pass: exit 1
+          # fails the step and the run; Collect + Publish carry if: always(), so the
+          # telemetry is still published after it.
+          if [ ! -f targets.json ]; then
+            echo "::error::targets.json was never written, so the live canaries could not be read - no intents renewed this run"
+            exit 1
+          fi
+          # OFF BY DEFAULT: without owner approval the step makes no ledger call at all --
+          # not even a token request -- and says so in one line.
+          case "${JUST_AKASH_INTENT_MODE:-}" in
+            enforce|warn) ;;
+            *)
+              echo "CANARY_INTENT_RENEW is not 'true' (mode ${JUST_AKASH_INTENT_MODE:-unset}) - renew is off, no ledger calls this run"
+              exit 0
+              ;;
+          esac
+          owner=""
+          owner="$(python3 -c 'import json;print(json.load(open("credit.json")).get("account",""))' 2>/dev/null)" || owner=""
+          if [ -z "$owner" ]; then
+            # The switch is on, so this step has committed to renewal: an owner it
+            # cannot read is not a quiet pass. ::error + exit 1 fails the step and the
+            # run (Collect + Publish still run: if: always()).
+            echo "::error::renew is enabled but no owner address could be read from credit.json - nothing was measured or renewed this run"
+            exit 1
+          fi
+          # The CLI reads the dseqs, liveness and recorded intent ids from targets.json
+          # itself, so there is no shell word-splitting of dseqs at all: a crafted or
+          # broken value never reaches a command line (it is a refusal in the CLI, which
+          # validates every dseq as digits before any call).
+          rc=0
+          out="$(uv run python -m just_akash.lease_intent renew \
+            --owner "$owner" \
+            --targets targets.json \
+            --horizon-hours 720 \
+            --margin-hours 72 2>&1)" || rc=$?
+          if [ -n "$out" ]; then echo "$out"; fi
+          # REPORT BEFORE FAILING. Every target's outcome is in the lines above; the two
+          # that name a state to be READ (a canary due for replacement, or one with no
+          # recorded intent id) must reach the warning and the step summary even though
+          # they now fail the step and the run on purpose.
+          for marker in "needs replacement" "no intent id recorded"; do
+            if printf '%s\n' "$out" | grep -q "$marker"; then
+              echo "::warning::renew: ${marker} - a canary needs attention; see the step log and summary"
+              {
+                echo "### :rotating_light: renew: ${marker}"
+                echo ""
+                printf '%s\n' "$out" | grep "$marker"
+                echo ""
+                echo "A canary at or near the ledger's per-lease cap needs replacing (a human decision); a canary with no recorded intent id keeps its current declaration until the id is recovered (a read-by-dseq is coming on the ledger's side)."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [ "$rc" != "0" ]; then
+            echo "::error::the renew command failed (rc=${rc}) - the failing dseq and the ledger answer are in the lines above; the step and the run fail on purpose, so a renew error is never absorbed"
+            exit "$rc"
+          fi
+
       # An unreachable canary is the MEASUREMENT, so this step must not fail the run —
       # collect.py exits 0 on an outage by design. If it failed here the file would never
       # be published and we would lose the very reading we came for.
       - name: Collect from inside every deployment
+        if: always()
         run: |
           set -euo pipefail
           cp prior/canary-state.json state.json 2>/dev/null || echo '{}' > state.json
@@ -613,6 +718,7 @@ jobs:
           echo "--- exposition ---"; cat canary-metrics.prom
 
       - name: Publish to the telemetry branch
+        if: always()
         env:
           SRC_PROM: canary-metrics.prom
           SRC_STATE: state.json

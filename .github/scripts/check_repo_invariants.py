@@ -73,6 +73,17 @@ DECLARED_VARS: dict[str, str] = {
         "still reports success, and the fleet goes dark -- see akash_canary_active_deployments "
         "and the AkashCanaryNoDeployments alert, which exist because of exactly this."
     ),
+    "CANARY_INTENT_RENEW": (
+        "gates the intent-renew step in provider-canary.yml. WHEN UNSET (the default): the "
+        "step runs in mode 'off' and makes NO ledger call, so a canary's bound intent is never "
+        "raised and, once its declared max_hours run out, the ledger reports the canary as "
+        "exceeding its intent again - the just-akash-v1x bug, invisible until it happens. "
+        "Set to 'true' to enable in-place renewal; the step then reports one outcome per "
+        "canary from a closed list, and the run is green only when every outcome is a pass "
+        "(a renewal made, a proven bind, or the ledger's 'must extend' answer naming the "
+        "intent). A missing secret, a wrong-shape targets file, a 409 that is not that "
+        "answer, a lost intent id, or a canary due for replacement fails the step and the run."
+    ),
 }
 
 _EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
@@ -103,6 +114,10 @@ def declared_call_secrets(text: str) -> set[str]:
     file that actually has one. A reusable workflow reaching for some other
     ``${{ secrets.X }}`` is still a violation, because that one WOULD have to come
     from this repo.
+
+    A file that does not parse RAISES: its declared secrets were not measured, and
+    an unmeasured result must fail or report, never be read as "none" (the ratchet's
+    R1). The caller reports the file.
     """
     try:
         import yaml
@@ -110,8 +125,11 @@ def declared_call_secrets(text: str) -> set[str]:
         return set()
     try:
         doc = yaml.safe_load(text) or {}
-    except Exception:
-        return set()
+    except yaml.YAMLError as err:
+        raise ValueError(
+            f"workflow YAML does not parse, so its declared workflow_call secrets "
+            f"cannot be measured: {err}"
+        ) from err
     on = doc.get("on") or doc.get(True) or {}
     if not isinstance(on, dict):
         return set()
@@ -151,7 +169,13 @@ def check_secrets(root: Path) -> list[str]:
     )
     for path in targets:
         text = path.read_text(encoding="utf-8")
-        exempt = ALLOWED_SECRETS | declared_call_secrets(text)
+        try:
+            exempt = ALLOWED_SECRETS | declared_call_secrets(text)
+        except ValueError as err:
+            # A file the guard cannot parse is reported, not measured as clean:
+            # the check fails with the file named, so the YAML gets fixed.
+            problems.append(f"{path.relative_to(root)}: {err}; fix the YAML so it can be checked")
+            continue
         for name in sorted(secret_refs(text) - exempt):
             # Report the line so the fix is obvious, not just the file.
             for lineno in _lines_referencing(text, name, f"secrets.{name}", secret_refs):

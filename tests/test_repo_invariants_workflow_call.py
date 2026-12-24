@@ -12,6 +12,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location(
     "_inv", ROOT / ".github/scripts/check_repo_invariants.py"
@@ -61,10 +63,28 @@ def test_a_workflow_call_without_secrets_grants_nothing():
     )
 
 
-def test_malformed_yaml_grants_no_exemption():
-    """A parse failure must fail CLOSED. Returning a permissive set on bad input
-    would let a syntax error switch the guard off."""
-    assert inv.declared_call_secrets("on: [[[") == set()
+def test_malformed_yaml_fails_instead_of_returning_an_unmeasured_empty_set():
+    """Round 3 (R1): an unparseable workflow is a result this function did not
+    measure. The broad `except` returning an empty set read that absence as
+    'no declared secrets' -- going green on what was not measured (the ratchet's
+    R1). The parse failure must fail loudly instead; the caller reports the
+    file. (Still fail-closed in the guard's direction: no exemption is granted,
+    but now as a REPORTED problem, not a silent empty set.)"""
+    with pytest.raises(ValueError, match="parse"):
+        inv.declared_call_secrets("on: [[[")
+
+
+def test_check_secrets_reports_an_unparseable_workflow(tmp_path: Path):
+    """Round 3 (R1): the guard measures a file it cannot read by reporting it, with
+    the file named so the fix is obvious. A non-empty problem list fails the
+    check (main returns 1), so an unreadable workflow can never pass silently."""
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / ".github" / "actions").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows" / "broken.yml").write_text("on: [[[")
+    problems = inv.check_secrets(tmp_path)
+    assert len(problems) == 1
+    assert "broken.yml" in problems[0]
+    assert "parse" in problems[0]
 
 
 def test_the_repo_itself_is_clean():
