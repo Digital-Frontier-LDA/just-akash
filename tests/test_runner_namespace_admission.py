@@ -13,10 +13,11 @@ module holds three checks:
 * (b) `probe_runner` — FIRST in the lease: which needs THIS runner really
   has, each by a direct check with a short timeout.
 * (c) `scan_workflow` — an early refusal over the caller's workflow file: a tool
-  counts only as the command word of a simple, fully literal command. Any
-  operator, redirection, expansion, substitution or launcher, and any tool word
-  that is only text, is no finding. A scan without a finding proves nothing: it
-  exits 0 with one line that says so, and the in-lease probe decides.
+  counts only as a literal word in plain command position, whatever its
+  arguments. A tool behind an operator, an assignment, a launcher or a function
+  of its name, and a tool word that is only text, is no finding. A scan without
+  a finding proves nothing: it exits 0 with one line that says so, and the
+  in-lease probe decides.
 """
 
 from __future__ import annotations
@@ -696,8 +697,8 @@ class TestWorkspaceDisk:
 
 
 # --------------------------------------------------------------------------
-# (c) the scan refuses early and proves nothing: a tool counts only as the command
-# word of a simple, fully literal command. Everything else is left to the probe.
+# (c) the scan refuses early and proves nothing: a tool counts only as a literal word
+# in plain command position, whatever its arguments. The rest is left to the probe.
 # --------------------------------------------------------------------------
 # The two real jobs that started #398, as caller workflow steps: a
 # build-smoke step and a build-and-deploy step. Named for what they are —
@@ -736,6 +737,9 @@ class TestTheTwoCallerJobsFromTheIncident:
     def _smoke(self) -> str:
         return _block_wf(_BUILD_SMOKE_STEP)
 
+    def _deploy(self) -> str:
+        return _block_wf(_BUILD_AND_DEPLOY_STEP)
+
     def test_a_build_smoke_step_refuses_without_a_declaration_and_names_file_job_step_line(self):
         scan = rna.scan_workflow(self._smoke())
         assert scan.refused
@@ -745,11 +749,13 @@ class TestTheTwoCallerJobsFromTheIncident:
         for named in (".github/workflows/ci.yml", "'work'", "step 1", "line 5", "'docker'"):
             assert named in message
 
-    def test_a_build_and_deploy_step_with_a_variable_is_left_to_the_probe(
-        self, monkeypatch, capsys
-    ):
-        # The image name is a variable, so the command is not literal.
-        _assert_nothing_proven(monkeypatch, capsys, _block_wf(_BUILD_AND_DEPLOY_STEP))
+    def test_docker_build_with_a_variable_image_name_is_refused(self, monkeypatch, capsys):
+        # The original incident, GA D-20261224-143: 'docker build -t "$IMAGE" .'. The
+        # refusal names the tool, the line and the way to declare it.
+        assert _scan_cli(monkeypatch, self._deploy()) == 3
+        err = capsys.readouterr().err
+        for named in ("'work' step 1 line 5: 'docker'", "declare it (RUNNER_POOL_DECLARES_NEEDS)"):
+            assert named in err
 
     def test_the_needs_the_pool_cannot_give_refuse_at_check_declared_and_the_scan(self):
         # RUNNER_POOL_DECLARES_NEEDS=container-build,container-run: both
@@ -760,12 +766,13 @@ class TestTheTwoCallerJobsFromTheIncident:
         decision = rna.check_declared(declared)
         assert not decision.admitted
         assert "the runner pool can't give 'container-build'" in decision.reason
-        scan = rna.scan_workflow(self._smoke(), frozenset(declared))
-        assert scan.refused
-        assert scan.findings[0].tool == "docker"
+        for text in (self._smoke(), self._deploy()):
+            scan = rna.scan_workflow(text, frozenset(declared))
+            assert scan.refused
+            assert scan.findings[0].tool == "docker"
 
 
-# Simple, fully literal commands whose command word is a tool: the only ones refused.
+# Commands whose first word is a literal tool: the only ones refused.
 _SIMPLE_LITERAL = [
     ("docker build .", "docker"),
     ("podman run --rm app", "podman"),
@@ -776,30 +783,50 @@ _SIMPLE_LITERAL = [
     # by an absolute path, in quotes
     ("/usr/bin/docker build .", "docker"),
     ('"docker" build .', "docker"),
-    # quoted text is literal, whatever it holds
+    # an argument may hold anything
     ("docker run 'a; b' \"c | d\"", "docker"),
 ]
 
-# "@" is one of those commands. Each addition makes it something else.
-_ADDITIONS = [
-    # an operator, a redirection, a group or a control word
+# "@" is one of those commands. What follows its first word does not matter.
+_AFTER = [
     "@ && ls",
-    "ls && @",
     "@ || true",
     "@; ls",
-    "cd x; @",
     "@ &",
-    "sleep 1 & @",
     "@ | tee log",
-    "echo hi | @",
     "@ |& cat",
     "@ > log",
-    "> log @",
     "@ 2>&1",
-    "2>&1 @",
     "@ < in",
     "@ <<< x",
     "@ <<EOF\nx\nEOF",
+    "@ $(cat args)",
+    "@ `cat args`",
+    "@ $TAG",
+    '@ "$TAG"',
+    "@ ${TAG:-x}",
+    "@ $((1 + 1))",
+    "@ $'a'",
+    "@ *.txt",
+    "@ a?",
+    "@ [ab]",
+    "@ {a,b}",
+    "@ ~/x",
+    "@ a\\ b",
+    "@ \\\n--x",
+    "@ ${{ inputs.x }}",
+    "@ '${{ inputs.x }}'",
+]
+
+# "@" is one of those commands. Here the scan cannot decide what runs, or does not try.
+_IN_FRONT = [
+    # an operator, a redirection, a group or a control word in front
+    "ls && @",
+    "cd x; @",
+    "sleep 1 & @",
+    "echo hi | @",
+    "> log @",
+    "2>&1 @",
     "(@)",
     "{ @; }",
     "! @",
@@ -815,27 +842,11 @@ _ADDITIONS = [
     "X=$(@)",
     "`@`",
     "diff <(@) old.txt",
-    "@ $(cat args)",
-    "@ `cat args`",
     "X=$(date) @",
     "$(echo sudo) @",
-    # an expansion, a pattern, an escape or a GitHub expression
-    "@ $TAG",
-    '@ "$TAG"',
-    "@ ${TAG:-x}",
-    "@ $((1 + 1))",
-    "@ $'a'",
-    "@ *.txt",
-    "@ a?",
-    "@ [ab]",
-    "@ {a,b}",
-    "@ ~/x",
-    "@ a\\ b",
-    "@ \\\n--x",
+    # an expansion or a GitHub expression
     'X="$Y" @',
     "$SUDO @",
-    "@ ${{ inputs.x }}",
-    "@ '${{ inputs.x }}'",
     "${{ inputs.sudo }} @",
     # an assignment in front
     "A=1 @",
@@ -868,6 +879,11 @@ _ADDITIONS = [
     "su - runner -c '@'",
     "find . -exec @ {} \\;",
     "find . -exec echo -exec @ \\;",
+    # a function of the same name
+    "docker() { :; }\n@",
+    "docker () { :; }\n@",
+    "docker ()\n{ :; }\n@",
+    "function docker { :; }\n@",
 ]
 
 # "@" is one of those commands. Here it is only text, or it never runs.
@@ -895,23 +911,30 @@ _ONLY_TEXT = [
 
 
 class TestTheOneRule:
-    """just-akash-0pul, GA D-20261224-104 and -128: exit 3 only for a tool that is
-    the command word of a simple, fully literal command. Everything else exits 0
-    with the line that says nothing was proven."""
+    """just-akash-0pul, GA D-20261224-104, -128 and -143: exit 3 only for a literal
+    tool in plain command position, the first word of a line, whatever its arguments.
+    Everything else exits 0 with the line that says nothing was proven."""
 
     def test_every_tool_is_in_the_table(self):
         assert {tool for _, tool in _SIMPLE_LITERAL} == set(rna.TOOL_NEEDS)
 
     @pytest.mark.parametrize(("command", "tool"), _SIMPLE_LITERAL)
-    def test_a_simple_literal_tool_command_is_refused(self, monkeypatch, capsys, command, tool):
+    def test_a_literal_tool_command_is_refused(self, monkeypatch, capsys, command, tool):
         assert rna.tool_uses(command) == (tool,)
         assert _scan_cli(monkeypatch, _block_wf(command)) == 3
         assert f"'work' step 1 line 5: '{tool}' needs" in capsys.readouterr().err
 
-    @pytest.mark.parametrize("addition", _ADDITIONS)
+    @pytest.mark.parametrize("addition", _AFTER)
+    @pytest.mark.parametrize(("command", "tool"), _SIMPLE_LITERAL)
+    def test_nothing_after_the_tool_stops_the_refusal(self, monkeypatch, command, tool, addition):
+        text = addition.replace("@", command)
+        assert rna.tool_uses(text) == (tool,)
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 3
+
+    @pytest.mark.parametrize("position", _IN_FRONT)
     @pytest.mark.parametrize("command", [command for command, _ in _SIMPLE_LITERAL])
-    def test_any_addition_stops_the_refusal(self, monkeypatch, capsys, command, addition):
-        _assert_nothing_proven(monkeypatch, capsys, _block_wf(addition.replace("@", command)))
+    def test_anything_in_front_goes_to_the_probe(self, monkeypatch, capsys, command, position):
+        _assert_nothing_proven(monkeypatch, capsys, _block_wf(position.replace("@", command)))
 
     @pytest.mark.parametrize("position", _ONLY_TEXT)
     @pytest.mark.parametrize("command", [command for command, _ in _SIMPLE_LITERAL])
@@ -926,13 +949,16 @@ class TestTheOneRule:
             "docker build .\necho 'never closed",
         ],
     )
-    def test_simple_literal_lines_are_read_from_the_top(self, monkeypatch, text):
+    def test_literal_lines_are_read_from_the_top(self, monkeypatch, text):
         assert rna.tool_uses(text) == ("docker",)
         assert _scan_cli(monkeypatch, _block_wf(text)) == 3
 
     def test_reading_stops_at_the_first_line_that_is_anything_else(self, monkeypatch, capsys):
         # What follows such a line may be inside a quote, a here-document or a group.
         _assert_nothing_proven(monkeypatch, capsys, _block_wf('echo "$X"\ndocker build .'))
+
+    def test_reading_stops_after_a_tool_line_that_is_not_literal(self):
+        assert rna.tool_uses('docker build "$X"\npodman ps') == ("docker",)
 
     def test_each_tool_is_named_once(self):
         assert rna.tool_uses("docker build .\npodman ps\ndocker push x") == ("docker", "podman")
@@ -944,7 +970,7 @@ class TestTheOneRule:
 
 
 # Every input of the read rounds, and of the tables written for them, that is not a
-# simple literal tool command.
+# literal tool in plain command position.
 _READ_INPUTS = [
     # literal assignments before the command
     "FOO=1 podman build .",
@@ -1139,7 +1165,6 @@ _READ_INPUTS = [
     # two commands on one line, a launcher or a redirection in front, an expansion after
     "cd x && docker compose up",
     "echo hi | unshare -m true",
-    "docker build . && docker run x",
     "FOO=1 sudo nohup podman build .",
     "sudo FOO=1 docker run x",
     "time podman-compose up",
@@ -1148,18 +1173,12 @@ _READ_INPUTS = [
     'echo "ok"; docker image build .',
     "TAG=${GITHUB_REF##*/} && docker build -t app .",
     "pip install git+https://host/x.git#egg=x && docker run app",
-    'docker compose -f "$COMPOSE_FILE" up -d',
-    'docker --context "$CTX" build -t app .',
-    'docker compose "--file=$F" up -d',
-    'docker "--context=$CTX" build .',
     "./server & docker build .",
     "echo hi |& docker build .",
     "ls >&all docker build .",
     "echo x &> log && docker build .",
     "then docker build .",
     "while true; do docker build .; done",
-    "docker \\\nbuild -t app .",
-    "unshare \\\n-m true",
     # a tool that is only a name in other text
     "pytest -q",
     "python3 scripts/podman_x.py",
@@ -1330,7 +1349,25 @@ _POSITIONS = [
 ]
 
 
+# The inputs of the same tables whose first word is a literal tool. They went to the
+# probe while an argument had to be literal too; GA D-20261224-143 refuses them.
+_READ_INPUTS_REFUSED = [
+    ("docker build . && docker run x", "docker"),
+    ('docker compose -f "$COMPOSE_FILE" up -d', "docker"),
+    ('docker --context "$CTX" build -t app .', "docker"),
+    ('docker compose "--file=$F" up -d', "docker"),
+    ('docker "--context=$CTX" build .', "docker"),
+    ("docker \\\nbuild -t app .", "docker"),
+    ("unshare \\\n-m true", "unshare"),
+]
+
+
 class TestReadRounds:
+    @pytest.mark.parametrize(("text", "tool"), _READ_INPUTS_REFUSED)
+    def test_a_read_input_that_starts_with_a_tool_is_refused(self, monkeypatch, text, tool):
+        assert rna.tool_uses(text) == (tool,)
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 3
+
     @pytest.mark.parametrize("text", _READ_INPUTS)
     def test_a_read_input_is_not_refused(self, monkeypatch, capsys, text):
         assert rna.tool_uses(text) == ()
