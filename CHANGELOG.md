@@ -134,6 +134,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   common finalized state height and complete agreeing deployment/group/lease populations.
   Registered observations refuse redirects and missing height echoes. Financial
   settlement remains separate; runner migration and durable broker wiring remain gated.
+- `just_akash.runner_namespace_admission`: refuse a pool job that needs what the runner pool
+  cannot give (#398, GA D-20261223-171 and D-20261223-287). Nothing calls the module yet; the
+  workflow wiring is a separate change. Three checks:
+  - `check_declared`, before any lease: the needs in `RUNNER_POOL_DECLARES_NEEDS`. The pool
+    cannot give `container-build`, `container-run`, `compose`, `user-namespace`,
+    `mount-namespace`, `kvm`, `fuse` or `docker-socket`, so those refuse, as does an unknown
+    name. `memory:8G`, `disk:20G` (an amount in G or M) and `exec-tmp` admit, for the probe to
+    verify.
+  - `probe --require a,b`, in the lease: tests each need directly and exits 3 naming every
+    missing one; a check that could not be made is missing. Memory is bounded by the cgroup
+    limit, and is 0 when no limit file is visible. Disk is bounded by `--lease-storage` (or
+    `RUNNER_POOL_LEASE_STORAGE`), and is missing without it.
+  - the workflow scan (`--workflow-path`, with the text in `ADMISSION_WORKFLOW_TEXT` or
+    `--workflow-text-file`): `docker`, `podman`, `buildah`, `docker-compose`,
+    `podman-compose` or `unshare` as the first word of a simple command in a run step refuses.
+    A job that only calls a reusable workflow is skipped, and a finding refuses even when
+    another job cannot be read.
+
+  The scan's text rule is a hint and can miss a need: a tool inside a script, `sh -c`, `eval`,
+  quoting. The in-lease probe verifies only the needs passed to it; it cannot prove that the
+  declaration is complete. The wiring will run it for every job. Exit codes:
+  0 nothing found (or every required need present), 2 bad input, 3 refused, 4 not checked, which
+  means the probe is required. The file is parsed as data by a `yaml.SafeLoader` subclass that
+  refuses merge keys; text over 1,000,000 characters, brackets nested over 100 deep, and a scan
+  over 10,000 steps or 2,000,000 characters of run text are not checked.
 
 ### Fixed
 
