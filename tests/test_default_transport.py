@@ -155,33 +155,28 @@ class TestFallbackToSSH:
         )
         assert mock_subprocess.called, "Expected SSH subprocess to be invoked on fallback"
 
-    def test_inject_fallback_to_ssh_when_validate_false(self, monkeypatch, capsys):
-        """inject falls back to SSH and logs notice when lease-shell not available."""
+    def test_inject_does_not_fall_back_to_ssh(self, monkeypatch, capsys):
+        """inject exits 1 when lease-shell is unavailable: a secret never goes over ssh."""
         client = _mock_client_no_lease()
-        mock_result = MagicMock()
-        mock_result.returncode = 0
         with (
             patch("just_akash.api.AkashConsoleAPI", return_value=client),
             patch(
                 "just_akash.transport.lease_shell.LeaseShellTransport.validate", return_value=False
             ),
-            patch("just_akash.cli._require_ssh") as mock_require_ssh,
-            patch("just_akash.cli.subprocess.run", return_value=mock_result),
+            patch("just_akash.cli._require_ssh", return_value=({}, ["ssh"])),
+            patch("just_akash.cli.subprocess.run", return_value=MagicMock(returncode=0)) as run,
         ):
-            mock_require_ssh.return_value = (
-                {"host": "1.2.3.4", "port": "10022"},
-                ["ssh", "-p", "10022", "root@1.2.3.4"],
+            code = _run(
+                monkeypatch, ["just-akash", "inject", "--dseq", "99999", "--env", "KEY=VALUE"]
             )
-            _run(monkeypatch, ["just-akash", "inject", "--dseq", "99999", "--env", "KEY=VALUE"])
-        captured = capsys.readouterr()
-        assert "fallback" in captured.err.lower() or "ssh" in captured.err.lower(), (
-            "Expected a fallback notice on stderr when lease-shell is unavailable. "
-            f"Got stderr: {captured.err!r}"
-        )
+        assert code == 1
+        run.assert_not_called()
+        assert "lease-shell transport is not available" in capsys.readouterr().err
 
     def test_connect_fallback_to_ssh_when_validate_false(self, monkeypatch, capsys):
         """connect falls back to SSH (os.execvp) when lease-shell not available."""
         client = _mock_client_no_lease()
+        monkeypatch.setattr("os.isatty", lambda _fd: True)  # ssh connect needs a terminal
         with (
             patch("just_akash.api.AkashConsoleAPI", return_value=client),
             patch(

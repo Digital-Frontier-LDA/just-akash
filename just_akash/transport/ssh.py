@@ -1,14 +1,93 @@
-"""SSH transport — exact v1.4 behavior wrapped in Transport interface."""
+"""SSH transport: exec and connect only.
 
+The lease carries no trusted ssh host key, so the host that answers cannot be verified
+(just-akash-xit). exec never sends input. connect sends what you type in a terminal, to a
+host whose key can't be verified; without a terminal on stdin it refuses.
+"""
+
+import fcntl
 import os
-import shlex
+import select
+import stat
 import subprocess
+import sys
+import termios
 from typing import Any
 
-from just_akash._confidential import withheld_scope
 from just_akash.api import _build_ssh_cmd, _extract_ssh_info, _find_ssh_key
 
 from .base import Transport, TransportConfig
+
+SSH_INJECT_REFUSED = (
+    "the ssh host key cannot be verified, so secrets are not sent over ssh. Use the "
+    "lease-shell transport (the default). While lease-shell is unavailable, inject does not "
+    "work: a refused secret is better than a leaked one. Check 'just-akash status' and retry."
+)
+SSH_INPUT_REFUSED = (
+    "the ssh host key cannot be verified, so input is not sent over ssh. Use lease-shell "
+    "(for secrets, use 'just-akash inject'). If lease-shell is unavailable, check "
+    "'just-akash status' and retry."
+)
+SSH_CONNECT_REFUSED = (
+    "connect over ssh needs a terminal on stdin: the ssh host key cannot be verified, so "
+    "piped or redirected input is not sent. Use lease-shell ('just-akash exec' for commands, "
+    "'just-akash inject' for secrets). If lease-shell is unavailable, check "
+    "'just-akash status' and retry."
+)
+
+# The other end is closed, or (POLLRDHUP, Linux only) a socket's peer stopped writing.
+_NO_MORE_INPUT = select.POLLHUP | getattr(select, "POLLRDHUP", 0)
+
+
+def refuse_ssh_input() -> None:
+    """Raise if input is waiting on file descriptor 0; never block.
+
+    It reads nothing and never changes the file-status flags: the open pipe may be shared with
+    other processes, and so are its flags (just-akash-pbvx).
+
+    Call it before starting ssh with ``stdin=DEVNULL``: dropping the input silently would
+    let a remote ``cat > file`` empty the file and report success.
+    """
+    try:
+        mode = os.fstat(0).st_mode
+    except OSError:
+        return  # stdin is closed: there is no input
+    if stat.S_ISREG(mode):
+        raise RuntimeError(SSH_INPUT_REFUSED)
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        return
+    waiting, ended = 0, False
+    try:
+        readable, _, _ = select.select([0], [], [], 0)
+        if readable:
+            # No bytes waiting means end of input, or that another reader took them: only a
+            # hang-up tells which. Look for it before counting, so that a writer that writes
+            # and closes in between is not taken for one that wrote nothing.
+            poller = select.poll()
+            poller.register(0, _NO_MORE_INPUT)
+            ended = any(event & _NO_MORE_INPUT for _, event in poller.poll(0))
+            count = fcntl.ioctl(0, termios.FIONREAD, bytes(4))
+            waiting = int.from_bytes(count, sys.byteorder)
+    except OSError:
+        ended = False  # it can't be inspected, so input may be lost
+    if waiting:
+        raise RuntimeError(SSH_INPUT_REFUSED)
+    if not ended:
+        # Open but idle, which is common in CI, or unreadable: input may still come, so say so.
+        print("Warning: piped input is not sent over ssh.", file=sys.stderr)
+
+
+def require_ssh_terminal() -> None:
+    """Raise unless file descriptor 0 is a terminal. Call it before connect starts ssh."""
+    if not os.isatty(0):  # also False when stdin is closed
+        raise RuntimeError(SSH_CONNECT_REFUSED)
+
+
+def warn_ssh_host_unverified() -> None:
+    print(
+        "Warning: the ssh host key is not verified. Do not type a password or any other secret.",
+        file=sys.stderr,
+    )
 
 
 class SSHTransport(Transport):
@@ -16,7 +95,6 @@ class SSHTransport(Transport):
     SSH-based shell transport.
 
     Wraps the SSH subprocess helpers from just_akash.api.
-    Behavior is byte-for-byte identical to v1.4 CLI SSH commands.
     """
 
     def __init__(self, config: TransportConfig) -> None:
@@ -36,72 +114,29 @@ class SSHTransport(Transport):
             raise RuntimeError("No SSH key found. Specify with --key")
 
     def exec(self, command: str) -> int:
-        """Run command via SSH subprocess; return exit code."""
+        """Run command via SSH subprocess; return exit code. Input is refused, not sent."""
         assert self._ssh_info is not None, "Call prepare() first"  # noqa: S101 type-narrowing
         assert self._key_path is not None, "Call prepare() first"  # noqa: S101 type-narrowing
         ssh_cmd = _build_ssh_cmd(self._ssh_info, self._key_path)
         ssh_cmd.append(command)
-        result = subprocess.run(ssh_cmd, text=True)
+        refuse_ssh_input()
+        result = subprocess.run(ssh_cmd, text=True, stdin=subprocess.DEVNULL)
         return result.returncode
 
     def inject(self, remote_path: str, content: str) -> None:
-        """Inject secrets via SSH — private before any secret byte (just-akash-lll).
+        """Always refuse: the host key cannot be verified, so no secret is sent over ssh."""
+        raise RuntimeError(SSH_INJECT_REFUSED)
 
-        Mirrors ``LeaseShellTransport.inject``: ``umask 077; : > path && chmod 600
-        path`` runs BEFORE the write, so a pre-existing 0644 file (whose mode a
-        bare ``>`` would keep) is emptied and made private before any byte exists,
-        and a new file is created 0600 by the umask. The command fails on ANY error
-        of those steps, and a write counts only once its own byte-count check passes
-        (``wc -c`` == N), never an exit code alone. The secret travels on ssh's
-        stdin, never in argv.
+    def connect(self) -> None:
+        """Interactive SSH shell (replaces process via os.execvp — never returns).
+
+        Refuses unless stdin is a terminal.
         """
         assert self._ssh_info is not None, "Call prepare() first"  # noqa: S101 type-narrowing
         assert self._key_path is not None, "Call prepare() first"  # noqa: S101 type-narrowing
         ssh_cmd = _build_ssh_cmd(self._ssh_info, self._key_path)
-        # Quote the path before it reaches the remote shell, matching the
-        # lease-shell transport and the CLI's SSH inject path.
-        quoted_path = shlex.quote(remote_path)
-        # The content is secret by definition, so an error raised here is always withheld,
-        # whoever the caller is.
-        with withheld_scope(True):
-            # mkdir -p — quote the command substitution too, so a dirname result
-            # containing spaces stays a single argument to mkdir.
-            subprocess.run(
-                ssh_cmd + [f'mkdir -p "$(dirname {quoted_path})"'],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            # Private before any secret byte exists: `umask 077` makes a NEW file 0600,
-            # and `: >` empties a PRE-EXISTING one so the chmod runs on an empty file.
-            # `&&` chains make the write run only when both succeeded. The bytes travel
-            # on ssh's stdin (never argv), exactly as `LeaseShellTransport.inject` feeds
-            # them: `head -c N` writes at most N, and the `wc -c` check makes the write
-            # count only once exactly N bytes landed — an exit code alone is never
-            # success. Fed as bytes (not text mode) so the count is locale-independent
-            # and matches `len(data)`.
-            data = content.encode("utf-8")
-            if not data:
-                shell_cmd = f"umask 077; : > {quoted_path} && chmod 600 {quoted_path}"
-            else:
-                shell_cmd = (
-                    f"umask 077; : > {quoted_path} && chmod 600 {quoted_path} && "
-                    f"head -c {len(data)} > {quoted_path} && "
-                    f'[ "$(wc -c < {quoted_path} | tr -d " ")" = "{len(data)}" ]'
-                )
-            result = subprocess.run(ssh_cmd + [shell_cmd], input=data, capture_output=True)
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"Failed to write {remote_path} over SSH: exit {result.returncode} "
-                "(remote output withheld) — the private step (chmod 600), the write "
-                "or the byte-count check failed"
-            )
-
-    def connect(self) -> None:
-        """Interactive SSH shell (replaces process via os.execvp — never returns)."""
-        assert self._ssh_info is not None, "Call prepare() first"  # noqa: S101 type-narrowing
-        assert self._key_path is not None, "Call prepare() first"  # noqa: S101 type-narrowing
-        ssh_cmd = _build_ssh_cmd(self._ssh_info, self._key_path)
+        require_ssh_terminal()
+        warn_ssh_host_unverified()
         os.execvp("ssh", ssh_cmd)
 
     def validate(self) -> bool:

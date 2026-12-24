@@ -12,7 +12,7 @@ feature). Features covered:
   inject    write a file over lease-shell
   logs      stream container logs (bounded snapshot)
   events    stream kube events (bounded snapshot)
-  ssh       exec + inject over the SSH transport (provider port-forwarding)
+  ssh       exec over the SSH transport (provider port-forwarding)
   connect   interactive session over SSH
   ingress   the provider routes the exposed HTTP port to the container
   update    in-place manifest update (provider applies a new revision)
@@ -1680,10 +1680,9 @@ def _check_exec(dseq: str) -> bool:
     return ok
 
 
-def _inject_and_read(dseq: str, transport: str, key: str = "") -> bool:
+def _inject_and_read(dseq: str, transport: str) -> bool:
     """Inject an env file over ``transport`` then read it back via exec."""
     remote = f"/tmp/smoke-inject-{transport}.env"  # path is inside the probe container
-    key_args = ["--key", key] if key else []
     with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as f:
         f.write("SMOKE_SECRET=injected_ok\nSECOND_VAR=hello_world\n")  # pragma: allowlist secret
         env_file = f.name
@@ -1702,7 +1701,6 @@ def _inject_and_read(dseq: str, transport: str, key: str = "") -> bool:
                 remote,
                 "--transport",
                 transport,
-                *key_args,
             ],
             timeout=60,
         )
@@ -1725,7 +1723,6 @@ def _inject_and_read(dseq: str, transport: str, key: str = "") -> bool:
                     dseq,
                     "--transport",
                     transport,
-                    *key_args,
                 ],
                 timeout=45,
             )
@@ -1772,7 +1769,7 @@ def _check_stream(dseq: str, command: str) -> bool:
 
 
 def _check_ssh(dseq: str, key: str) -> bool:
-    """exec + inject over the SSH transport (provider port-forwarding)."""
+    """exec over the SSH transport (provider port-forwarding). Inject is refused over ssh."""
     r = _run(
         [
             "uv",
@@ -1789,21 +1786,30 @@ def _check_ssh(dseq: str, key: str) -> bool:
         ],
         timeout=45,
     )
-    if not (r.returncode == 0 and "SSH_OK" in (r.stdout or "")):
-        return False
-    return _inject_and_read(dseq, "ssh", key)
+    return r.returncode == 0 and "SSH_OK" in (r.stdout or "")
 
 
 def _check_connect(dseq: str, key: str) -> bool:
-    """Interactive session over SSH, driven by piped stdin.
+    """Interactive session over SSH, driven through a pseudo-terminal.
 
-    Lease-shell connect deliberately refuses a non-TTY stdin, so it can't be
-    exercised headlessly; SSH connect accepts piped input and is what this covers.
+    connect refuses a stdin that is not a terminal. Only this fixed marker command is sent:
+    the host key cannot be verified (just-akash-xit).
     """
-    marker = f"CONNECT_{dseq[-6:]}"
+    import termios  # POSIX only, and deploy.py imports this module
+
+    tag = dseq[-6:]
+    # A terminal echoes what is typed, so the typed text must not contain the marker itself.
+    typed = f"printf 'CONNECT_%s\\n' {tag}\nexit\n"
+    marker = f"CONNECT_{tag}"
+    terminal, stdin = os.openpty()
     try:
-        # List form (no shell) — the connect command needs piped stdin, which _run
-        # doesn't provide. Args are internal (a numeric dseq and a temp key path).
+        # No local echo: nobody reads it, and unread output can block ssh's switch to raw mode.
+        attrs = termios.tcgetattr(stdin)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(stdin, termios.TCSANOW, attrs)
+        os.write(terminal, typed.encode())
+        # List form (no shell) — connect needs a terminal on stdin, which _run doesn't
+        # provide. Args are internal (a numeric dseq and a temp key path).
         r = subprocess.run(
             [
                 "uv",
@@ -1817,13 +1823,16 @@ def _check_connect(dseq: str, key: str) -> bool:
                 "--key",
                 key,
             ],
-            input=f"echo {marker}\nexit\n",
+            stdin=stdin,
             capture_output=True,
             text=True,
             timeout=45,
         )
     except subprocess.TimeoutExpired:
         return False
+    finally:
+        os.close(stdin)
+        os.close(terminal)
     return r.returncode == 0 and marker in (r.stdout or "")
 
 

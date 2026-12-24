@@ -331,7 +331,7 @@ def _run(
     def ssh_ok(cmd, **kwargs):
         return subprocess.CompletedProcess(cmd, 0, stdout=console.text, stderr=console.text)
 
-    # Never a real ssh: a lease without a provider address falls back to it.
+    # Never a real ssh, whatever the command does.
     monkeypatch.setattr("just_akash.cli.subprocess.run", ssh_run or ssh_ok)
 
     pair = ["--env", f"HF_TOKEN={user}"]
@@ -439,26 +439,21 @@ def test_each_provider_operation_fails(monkeypatch, tmp_path, capsys, caplog, fa
     _check_nothing_left(capsys, caplog, tmp_path, exc, user, remote)
 
 
-@pytest.mark.parametrize("failure", ["exit", "raise"])
-@pytest.mark.parametrize("fail_at", [0, 1])
-def test_each_ssh_step_fails(monkeypatch, tmp_path, capsys, caplog, fail_at, failure):
-    """Control: the ssh branch already withheld remote output."""
+def test_ssh_inject_is_refused(monkeypatch, tmp_path, capsys, caplog):
+    """The ssh branch makes no remote call for a secret, so there is no step to fail."""
     caplog.set_level(logging.DEBUG)
     user, remote = _body(), _body()
-    steps: list[Any] = []
+    started: list[Any] = []
 
     def ssh_run(cmd, **kwargs):
-        steps.append(kwargs.get("input"))
-        failed = len(steps) - 1 == fail_at
-        if failed and failure == "raise":
-            raise OSError(errno.EIO, remote, remote)
-        text: Any = remote.encode() if "input" in kwargs else remote
-        return subprocess.CompletedProcess(cmd, 9 if failed else 0, stdout=text, stderr=text)
+        started.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=remote, stderr=remote)
 
     exc = _run(monkeypatch, tmp_path, "inject", user, FakeConsole(remote), ssh_run=ssh_run)
-    assert len(steps) == fail_at + 1
+    assert started == []
     assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)
-    _check_nothing_left(capsys, caplog, tmp_path, exc, user, remote)
+    _, err = _check_nothing_left(capsys, caplog, tmp_path, exc, user, remote)
+    assert "host key" in err, err
 
 
 # ── 4. lease-shell frames: withheld while active, unchanged otherwise ─────────

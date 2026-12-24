@@ -7,7 +7,7 @@ Subcommands:
   update      — Update a running deployment in place (no re-bid)
   connect     — SSH into a running deployment
   exec        — Execute a command on a running deployment
-  inject      — Inject secrets into a running deployment via SSH
+  inject      — Inject secrets into a running deployment via lease-shell
   logs        — Stream container logs from a deployment
   events      — Stream Kubernetes events for a deployment
   add-funds   — Add funds (USD) to a deployment's escrow
@@ -29,7 +29,6 @@ import argparse
 import logging
 import math
 import os
-import shlex
 import subprocess
 import sys
 from contextlib import suppress
@@ -40,7 +39,7 @@ from .owner_lookup import OwnerLookupUnresolved
 NO_SSH_MSG = (
     "No SSH port found on this deployment.\n"
     "\n"
-    "To use connect, exec, or inject via SSH, your SDL must:\n"
+    "To use connect or exec via SSH, your SDL must:\n"
     "  1. Expose port 22 (SSH)\n"
     "  2. Include SSH_PUBKEY_B64 in the env block\n"
     "  3. Run sshd in the container entrypoint\n"
@@ -541,7 +540,7 @@ def main():
     # ── inject ─────────────────────────────────────────
     inject_p = subparsers.add_parser("inject", help="Inject secrets into a running deployment")
     inject_p.add_argument("--dseq", default="")
-    inject_p.add_argument("--key", default="")
+    inject_p.add_argument("--key", default="", help="Ignored: inject never uses ssh")
     inject_p.add_argument(
         "--env",
         action="append",
@@ -566,7 +565,7 @@ def main():
         choices=["ssh", "lease-shell"],
         default="lease-shell",
         dest="transport",
-        help="Transport to use: 'lease-shell' (default) or 'ssh'",
+        help="'lease-shell' (default). 'ssh' is refused: the host key cannot be verified",
     )
 
     # ── logs ───────────────────────────────────────────
@@ -1105,7 +1104,11 @@ def main():
                 transport.prepare()
                 transport.connect()
             else:
+                from .transport.ssh import require_ssh_terminal, warn_ssh_host_unverified
+
                 ssh, ssh_cmd = _require_ssh(client, dseq, args.key)
+                require_ssh_terminal()
+                warn_ssh_host_unverified()
                 print(f"Connecting to {ssh['host']}:{ssh['port']}...")
                 os.execvp("ssh", ssh_cmd)
         except RuntimeError as e:
@@ -1140,12 +1143,15 @@ def main():
                 rc = transport.exec(args.remote_cmd)
                 sys.exit(rc)
             else:
+                from .transport.ssh import refuse_ssh_input
+
                 ssh, ssh_cmd = _require_ssh(client, dseq, args.key)
                 ssh_cmd.append(args.remote_cmd)
+                refuse_ssh_input()
                 print(f"Executing on {ssh['host']}:{ssh['port']}...")
                 # `exec` runs a user-supplied command on the user's own deployment
                 # by design (this is `ssh host <cmd>`); the command is the feature.
-                result = subprocess.run(ssh_cmd, text=True)
+                result = subprocess.run(ssh_cmd, text=True, stdin=subprocess.DEVNULL)
                 sys.exit(result.returncode)
         except RuntimeError as e:
             print(f"Error: {e}", file=sys.stderr)
@@ -1276,82 +1282,33 @@ def main():
                     print("Error: No secrets to inject. Use --env KEY=VALUE or --env-file PATH")
                     sys.exit(1)
 
-                use_lease_shell = args.transport == "lease-shell"
-                if use_lease_shell:
-                    from .transport import make_transport
+                from .transport.ssh import SSH_INJECT_REFUSED
 
-                    deployment = _enrich_deployment_with_provider(
-                        client, client.get_deployment(dseq)
+                if args.transport == "ssh":
+                    print(f"Error: {SSH_INJECT_REFUSED}", file=sys.stderr)
+                    sys.exit(1)
+
+                from .transport import make_transport
+
+                deployment = _enrich_deployment_with_provider(client, client.get_deployment(dseq))
+                transport = make_transport(
+                    "lease-shell",
+                    dseq=dseq,
+                    api_key=client.api_key,
+                    deployment=deployment,
+                )
+                if not transport.validate():
+                    print(
+                        "Notice: lease-shell transport is not available for this deployment "
+                        "(no active lease or provider hostUri missing).",
+                        file=sys.stderr,
                     )
-                    transport = make_transport(
-                        "lease-shell",
-                        dseq=dseq,
-                        api_key=client.api_key,
-                        deployment=deployment,
-                    )
-                    if not transport.validate():
-                        print(
-                            "Notice: lease-shell transport is not available for this deployment "
-                            "(no active lease or provider hostUri missing). Falling back to SSH.",
-                            file=sys.stderr,
-                        )
-                        use_lease_shell = False
-                if use_lease_shell:
-                    secrets_content = "\n".join(env_lines) + "\n"
-                    transport.prepare()
-                    transport.inject(args.remote_path, secrets_content)
-                    print(f"Injected {len(env_lines)} secret(s) into {dseq}:{args.remote_path}")
-                else:
-                    ssh, ssh_cmd = _require_ssh(client, dseq, args.key)
-                    remote_path = args.remote_path
-                    # Quote the user-supplied path before it reaches the remote
-                    # shell (ssh runs the trailing arg via /bin/sh), matching the
-                    # lease-shell transport. Prevents metacharacters in --remote-path
-                    # from being interpreted remotely.
-                    quoted_path = shlex.quote(remote_path)
-                    secrets_content = "\n".join(env_lines) + "\n"
-
-                    mkdir_cmd = ssh_cmd + [f"mkdir -p $(dirname {quoted_path})"]
-                    result = subprocess.run(mkdir_cmd, capture_output=True, text=True)
-                    if result.returncode != 0:
-                        print(
-                            f"Error creating remote directory: exit {result.returncode} "
-                            "(remote output withheld)"
-                        )
-                        sys.exit(1)
-
-                    # Private before any secret byte (just-akash-lll), mirroring the
-                    # lease-shell transport: `umask 077` makes a NEW file 0600, and
-                    # `: >` empties a PRE-EXISTING one (whose mode a bare `>` would
-                    # keep) so the chmod runs on an empty file. `&&` makes the write
-                    # run only when both succeeded — the old code wrote first and
-                    # chmod'd after, ignoring a failed chmod, so a pre-existing
-                    # world-readable or foreign-owned file left the secret readable
-                    # while this command reported success. The write counts only once
-                    # its own byte-count check (wc -c == N) passes, never an exit code
-                    # alone. The bytes travel on ssh's stdin, never in argv — fed as
-                    # bytes (not text mode) so the count is locale-independent and
-                    # matches N.
-                    data = secrets_content.encode("utf-8")
-                    if not data:
-                        shell_cmd = f"umask 077; : > {quoted_path} && chmod 600 {quoted_path}"
-                    else:
-                        shell_cmd = (
-                            f"umask 077; : > {quoted_path} && chmod 600 {quoted_path} && "
-                            f"head -c {len(data)} > {quoted_path} && "
-                            f'[ "$(wc -c < {quoted_path} | tr -d " ")" = "{len(data)}" ]'
-                        )
-                    result = subprocess.run(ssh_cmd + [shell_cmd], input=data, capture_output=True)
-                    if result.returncode != 0:
-                        print(
-                            f"Error writing secrets to {remote_path}: exit {result.returncode} "
-                            "(remote output withheld) — the private step (chmod 600), "
-                            "the write or the byte-count check failed",
-                            file=sys.stderr,
-                        )
-                        sys.exit(1)
-
-                    print(f"Injected {len(env_lines)} secret(s) into {dseq}:{remote_path}")
+                    print(f"Error: {SSH_INJECT_REFUSED}", file=sys.stderr)
+                    sys.exit(1)
+                secrets_content = "\n".join(env_lines) + "\n"
+                transport.prepare()
+                transport.inject(args.remote_path, secrets_content)
+                print(f"Injected {len(env_lines)} secret(s) into {dseq}:{args.remote_path}")
         except Exception as e:
             # Whatever left the boundary is already sanitized; anything else here was
             # raised before a value was touched.

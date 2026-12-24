@@ -89,14 +89,15 @@ Selection.
 
 ```text
 Transport (ABC)              base.py — prepare / exec / inject / connect / validate
-  ├── SSHTransport           ssh.py   — wraps ssh subprocess (the fallback)
+  ├── SSHTransport           ssh.py   — wraps ssh subprocess (exec/connect fallback)
   └── LeaseShellTransport    lease_shell.py — WebSocket via Console provider-proxy
 make_transport(name, **kw)   __init__.py — factory → TransportConfig
 ```
 
-`connect`, `exec`, `inject` default to **lease-shell** (no SSH required) and fall
-back to SSH when the deployment has no active lease / provider hostUri. `logs` and
-`events` are lease-shell only (no SSH equivalent).
+`connect`, `exec`, `inject` default to **lease-shell** (no SSH required). `connect` and
+`exec` fall back to SSH when the deployment has no active lease / provider hostUri.
+`inject` does not: the ssh host key cannot be verified, so it is refused instead. `logs`
+and `events` are lease-shell only (no SSH equivalent).
 
 ### Lease-shell data flow (exec)
 
