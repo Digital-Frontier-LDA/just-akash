@@ -211,6 +211,14 @@ _FIXED_LOCAL_MESSAGES = frozenset(
         "AKASH_API_KEY or AKASH_API_KEYS must be set",
         "No deployment selected",
         INVALID_LISTED_DSEQ,
+        # The one-shot create client's refusals (authorized_console.py), raised in _request.
+        "Console request differs from the registered HTTPS origin",
+        "Only the bound status-only owner probe is supported",
+        "Only the exact deployment create mutation is supported",
+        "Console create POST already consumed",
+        "Console create requires exact prepared bytes",
+        "No bound Console create authority",
+        "Console create authority differs from the exact current request",
     }
 )
 _FIXED_LOCAL_PATTERNS = (

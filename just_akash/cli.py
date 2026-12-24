@@ -94,10 +94,11 @@ def _warn_if_listing_degraded(client, listings):
         # primary source is its own class (chain.corroborate_listing handles it).
         address = ""
     from . import chain as _chain
+    from ._confidential import display
 
     chain_active = _chain.active_deployment_count(address) if address else None
     for reason in _chain.corroborate_listing(
-        listing_is_empty=True, chain_active=chain_active, address=address
+        listing_is_empty=True, chain_active=chain_active, address=display(address, "address")
     ):
         print(f"⚠ DEGRADED: {reason}", file=sys.stderr)
 

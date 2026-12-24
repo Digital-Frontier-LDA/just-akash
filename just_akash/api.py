@@ -580,6 +580,12 @@ class AkashConsoleAPI:
             if confidential and not active():
                 raise_sanitized(WithheldError("malformed Console response"))
             raise
+        except Exception as e:
+            # Anything else, such as an error raised while the request is being built, can
+            # hold the request's own values.
+            if confidential and not active():
+                raise_sanitized(e)
+            raise
 
     def _open_request(self, request: urllib.request.Request) -> Any:
         # S310: the URL is built from the operator-configured Console origin.

@@ -278,9 +278,11 @@ def active_deployment_count(owner: str, timeout: int = 15) -> int | None:
     CORROBORATE a Console listing, so collapsing "could not ask" into "zero" would
     defeat its only purpose: it would confirm an empty listing with an empty answer.
     """
+    if not isinstance(owner, str):
+        return None  # no address, so nothing to ask the chain about
     path = (
         f"{_DEPLOYMENT_API}/deployments/list"
-        f"?filters.owner={owner}&filters.state=active&pagination.limit=1000"
+        f"?filters.owner={urllib.parse.quote(owner)}&filters.state=active&pagination.limit=1000"
     )
     try:
         data = _lcd_get(path, timeout=timeout)
