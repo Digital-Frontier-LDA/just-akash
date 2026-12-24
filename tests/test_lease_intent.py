@@ -10,6 +10,7 @@ import json
 import math
 import urllib.parse
 from pathlib import Path
+from typing import cast
 
 import pytest
 import yaml
@@ -1566,7 +1567,11 @@ def test_the_outcomes_come_from_a_closed_list_and_one_function():
         LI.ERROR,
     }
     for row in RENEW_FAULTS_AND_OUTCOMES + BIND_FAULTS_AND_OUTCOMES:
-        assert row["expect"][1] is None or row["expect"][1] in known
+        # the sentinel (ABSENT) among the table values widens the row dicts, so the
+        # expect tuple is cast back to its shape before it is indexed (pyright)
+        expect = cast("tuple[int, object, object, object]", row["expect"])
+        outcome = expect[1]
+        assert outcome is None or (isinstance(outcome, str) and outcome in known)
 
 
 def test_summarize_is_red_on_an_unmeasured_or_unknown_outcome():

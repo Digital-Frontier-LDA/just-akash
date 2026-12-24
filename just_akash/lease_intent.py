@@ -621,10 +621,13 @@ def renew_one(
         )
     # The ledger says the bound intent already allows at least the ask: the ask is
     # now the PROVEN value, so it is returned and recorded -- a stale recorded hours
-    # must not keep hiding what the ledger actually allows (round 5). And when the
-    # ask IS the cap, the measured age has used up the margin: a near-cap canary is
-    # due for replacement now, not green a few hours from its intent running out.
-    if plan["max_hours"] >= FLYNN_MAX_HOURS:
+    # must not keep hiding what the ledger actually allows (round 5). When the ask IS
+    # the cap, the canary is due for replacement only once the MEASURED age has used
+    # up the margin: at the cap the lease still has 2160 - age h declared, and that
+    # remainder must be down to the margin. A lease aged 1500 h still has 660 h left
+    # against the 72 h margin -- its must-extend 409 is a measured pass, not a
+    # replacement (round 6).
+    if plan["max_hours"] >= FLYNN_MAX_HOURS and (plan["max_hours"] - plan["age_h"]) <= margin_h:
         return (
             DUE_FOR_REPLACEMENT,
             f"needs replacement - the ledger confirms the bound intent is already "
@@ -727,7 +730,7 @@ def _renew(
         )
     if dirty:
         _write_targets(targets_path, doc)
-    rc, lines = summarize([tuple(slot) for slot in slots])
+    rc, lines = summarize([(slot[0], slot[1], slot[2]) for slot in slots])
     for line in lines:
         _log(line)
     return rc
