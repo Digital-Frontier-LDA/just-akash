@@ -566,8 +566,11 @@ jobs:
       # measured from creation, going up, stopping at the per-lease cap) -- never close
       # plus create -- and only when it is due: never recorded, already exceeded, or down
       # to the margin (72 h); otherwise one log line and no ledger call. A canary whose
-      # own age has reached the cap is not renewable and is reported as needing
-      # replacement instead. A 409 ('must extend') is nothing to do.
+      # own age has reached the cap is not renewable and is reported as due for
+      # replacement instead -- and so is one already declared to the cap, once it is
+      # within the margin of it, so the notice comes 72 h before the intent runs out.
+      # A 409 is nothing to do only when it is the 'must extend' answer naming the
+      # intent; any other 409 fails the step.
       #
       # OFF BY DEFAULT. The ledger is production and the owner has not yet agreed to
       # renewal writes on this cadence, so the step makes NO ledger call unless the
@@ -578,12 +581,16 @@ jobs:
       # dseq in targets.json, which this workflow already carries between runs; a lease
       # with no recorded id is stopped for, never guessed at (no close, no create).
       #
-      # THE COLLECTION IS NEVER LOST TO A RED RENEW. A renew error is visible AND fails
-      # the step and the run (the agreed design): the command's rc is captured so the
-      # ledger answer is read, lands on an ::error line, and is the step's exit code.
-      # Collect + Publish carry if: always(), which runs them after a failed step, so
-      # the telemetry this job exists to publish is published, and the run is red
-      # behind them.
+      # THE COLLECTION IS NEVER LOST TO A RED RENEW. The command reports ONE OUTCOME PER
+      # CANARY from a closed list, and the step is green only when every outcome is a
+      # pass: a missing secret with the switch on, a wrong-shape targets file, a 409 that
+      # is not the 'must extend' answer, a ledger error, a lost intent id, and a canary
+      # due for replacement are all not green, and each fails the STEP AND THE RUN --
+      # reported first (::warning:: + summary for the state ones), the command's rc is
+      # captured so the ledger answer is read, lands on an ::error line, and is the step's
+      # exit code. Collect + Publish carry if: always(), which runs them after a failed
+      # step, so the telemetry this job exists to publish is published, and the run is
+      # red behind them.
       - name: Renew the bound intent for every live canary
         env:
           JUST_AKASH_INTENT_MODE: ${{ vars.CANARY_INTENT_RENEW == 'true' && 'enforce' || 'off' }}
@@ -609,8 +616,11 @@ jobs:
           owner=""
           owner="$(python3 -c 'import json;print(json.load(open("credit.json")).get("account",""))' 2>/dev/null)" || owner=""
           if [ -z "$owner" ]; then
-            echo "::warning::no owner address in credit.json - canary intents will not be renewed this run"
-            exit 0
+            # The switch is on, so this step has committed to renewal: an owner it
+            # cannot read is not a quiet pass. ::error + exit 1 fails the step and the
+            # run (Collect + Publish still run: if: always()).
+            echo "::error::renew is enabled but no owner address could be read from credit.json - nothing was measured or renewed this run"
+            exit 1
           fi
           # The CLI reads the dseqs, liveness and recorded intent ids from targets.json
           # itself, so there is no shell word-splitting of dseqs at all: a crafted or
@@ -623,13 +633,10 @@ jobs:
             --horizon-hours 720 \
             --margin-hours 72 2>&1)" || rc=$?
           if [ -n "$out" ]; then echo "$out"; fi
-          if [ "$rc" != "0" ]; then
-            echo "::error::the renew command failed (rc=${rc}) - the failing dseq and the ledger answer are in the lines above; the step and the run fail on purpose, so a renew error is never absorbed"
-            exit "$rc"
-          fi
-          # A canary the ledger says cannot be extended, or one whose intent id was never
-          # recorded: neither fails the run, but both must be READ, so they get the same
-          # treatment as every other refusal in this job.
+          # REPORT BEFORE FAILING. Every target's outcome is in the lines above; the two
+          # that name a state to be READ (a canary due for replacement, or one with no
+          # recorded intent id) must reach the warning and the step summary even though
+          # they now fail the step and the run on purpose.
           for marker in "needs replacement" "no intent id recorded"; do
             if printf '%s\n' "$out" | grep -q "$marker"; then
               echo "::warning::renew: ${marker} - a canary needs attention; see the step log and summary"
@@ -638,10 +645,14 @@ jobs:
                 echo ""
                 printf '%s\n' "$out" | grep "$marker"
                 echo ""
-                echo "A canary past the ledger's per-lease cap needs replacing (a human decision); a canary with no recorded intent id keeps its current declaration until the id is recovered (a read-by-dseq is coming on the ledger's side)."
+                echo "A canary at or near the ledger's per-lease cap needs replacing (a human decision); a canary with no recorded intent id keeps its current declaration until the id is recovered (a read-by-dseq is coming on the ledger's side)."
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           done
+          if [ "$rc" != "0" ]; then
+            echo "::error::the renew command failed (rc=${rc}) - the failing dseq and the ledger answer are in the lines above; the step and the run fail on purpose, so a renew error is never absorbed"
+            exit "$rc"
+          fi
 
       # An unreachable canary is the MEASUREMENT, so this step must not fail the run —
       # collect.py exits 0 on an outage by design. If it failed here the file would never

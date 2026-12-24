@@ -78,8 +78,12 @@ DECLARED_VARS: dict[str, str] = {
         "step runs in mode 'off' and makes NO ledger call, so a canary's bound intent is never "
         "raised and, once its declared max_hours run out, the ledger reports the canary as "
         "exceeding its intent again - the just-akash-v1x bug, invisible until it happens. "
-        "Set to 'true' to enable in-place renewal; the step then runs in enforce mode, so a "
-        "ledger error fails the step (never the run, continue-on-error)."
+        "Set to 'true' to enable in-place renewal; the step then reports one outcome per "
+        "canary from a closed list, and the run is green only when every outcome is a pass "
+        "(a renewal made, a proven bind, or the ledger's 'must extend' answer naming the "
+        "intent). A missing secret, a wrong-shape targets file, a 409 that is not that "
+        "answer, a lost intent id, or a canary due for replacement fails the step and the "
+        "run."
     ),
 }
 

@@ -13,8 +13,10 @@ console-2). This module is the just-akash writer:
   renew    POST /api/v1/lease-intents/{id}/renew   every canary run raises the bound
                                               intent's limits in place, only when it is due
                                               (missing, exceeded, or within its margin);
-                                              at or past the per-lease cap it reports the
-                                              canary as needing replacement instead
+                                              at or near the per-lease cap (within the
+                                              margin of it) it reports the canary as due
+                                              for replacement instead, so the notice
+                                              comes before the intent runs out
   backfill   register + bind leases that already run (the three canaries above)
 
 CREDENTIAL. Keycloak machine client `just-akash-lease-intent` (Akash-Console #1147), realm
@@ -24,10 +26,16 @@ secrets/ci.sops.env. It and the access token travel only in request BODIES and h
 argv, never a file, never a log line.
 
 NO SECRET = INERT AND SILENT. Until the secret exists every command does nothing and exits 0,
-so wiring this into a workflow changes nothing before the credential lands.
+so wiring this into a workflow changes nothing before the credential lands. The one exception
+is a command whose whole job is the measurement: `renew` in enforce mode (the switch on) with
+no secret refuses visibly and exits 1, because a green step that measured nothing is the
+defect this module exists to remove.
 
 MODE (JUST_AKASH_INTENT_MODE): `warn` (default) logs a failure and exits 0, so the canary is
-never blocked by the ledger; `enforce` exits 1 on failure; `off` does nothing.
+never blocked by the ledger; `enforce` exits 1 on failure; `off` does nothing. For `renew`
+and `bind` the exit code comes from the target's OUTCOME (the closed list below), in every
+mode that measures: a refused bind is never read as bound, and an unmeasured renew is never
+read as a pass, warn or enforce.
 
 BOTH LIMITS RUN FROM THE LEASE'S CREATION ON CHAIN, not from the intent's: Flynn flags
 INTENT_EXCEEDED when `age_h > max_hours` or `act_per_day * age_h / 24 > max_spend_act`, with
@@ -39,8 +47,10 @@ Flynn #1504/#1506). `backfill` computes max_hours from chain heights for that re
 THE BOUND INTENT ID IS DURABLE CANARY STATE. `renew` raises an intent in place and needs
 its id, but the ledger has no read-by-dseq, so the id lives next to its dseq in the canary
 targets file (provider -> {dseq, intent_id, intent_max_hours}), which the canary workflow
-carries between runs (canary-targets.json). The deploy step records it at bind; renew
-updates the hours after each raise. A lease without a recorded id is stopped for, never
+carries between runs (canary-targets.json). The deploy step records it only on a proven
+bind (a 200, or a 409 that says the intent is already bound to the same dseq); a refused
+or failed bind abandons the intent and records nothing. renew updates the hours after each
+raise. A lease without a recorded id is stopped for, never
 guessed at: no close, no create, one clear line naming the dseq.
 """
 
@@ -89,6 +99,28 @@ FLYNN_MAX_HOURS = 2160.0
 #: Spend cap headroom over price x hours, so a price move within the auction does not trip it.
 SPEND_HEADROOM = 1.25
 
+# ── One outcome per target, from a closed list (round 4 design) ──────────────────────────────
+#
+# Each target (a live canary in renew, the single bind) starts as NOT_MEASURED and ends
+# in exactly one of these. GREEN_OUTCOMES are the only ones a step may end green on;
+# everything else -- including a target that never left NOT_MEASURED -- is not a pass.
+# The exit code and the report are both computed from the list of outcomes by
+# summarize(), so they cannot disagree: a red is never quiet, and a green never hides
+# an unmeasured target. A 409 is a pass only when it says so for THIS target: renew's
+# answer must be 'must extend' AND name the intent, bind's must say 'already bound'
+# AND name the dseq; any other 409 is ERROR.
+NOT_MEASURED = "NOT_MEASURED"  # never measured; not green
+OFF = "OFF"  # the switch is off: no call at all; green
+BOUND = "BOUND"  # bind proven (HTTP 200); the id is recorded; green
+ALREADY_BOUND_SAME = "ALREADY_BOUND_SAME"  # ledger: already bound to this dseq; green
+RENEWED = "RENEWED"  # limits raised in place; the hours are recorded; green
+NOTHING_TO_EXTEND = "NOTHING_TO_EXTEND"  # 409 'must extend' naming this intent; green
+NO_INTENT_ID = "NO_INTENT_ID"  # no id recorded: stopped for, reported; not green
+DUE_FOR_REPLACEMENT = "DUE_FOR_REPLACEMENT"  # at/near the cap: reported; not green
+ERROR = "ERROR"  # refusal, ledger error, unrecognized 409; not green
+
+GREEN_OUTCOMES = frozenset({OFF, BOUND, ALREADY_BOUND_SAME, RENEWED, NOTHING_TO_EXTEND})
+
 _DSEQ = re.compile(r"^[1-9][0-9]{0,19}$")
 _ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 
@@ -125,12 +157,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+# How much of an error body to carry back. The 409 answers are told apart from the one
+# that is a pass by their WORDS, and the words are in the body. It is never logged.
+ERROR_BODY_LIMIT = 4096
+
+
 def _urlopen(req: urllib.request.Request) -> tuple[int, bytes]:
     try:
         with _OPENER.open(req, timeout=TIMEOUT_S) as r:  # noqa: S310 - https-only, guarded by _https
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, b""
+        try:
+            body = e.read(ERROR_BODY_LIMIT)
+        except OSError:
+            body = b""
+        return e.code, body
     except Exception as e:  # network failure: say what kind, never the payload
         raise IntentError(f"request failed ({type(e).__name__})") from None
 
@@ -210,29 +251,46 @@ class Ledger:
             raise IntentError(f"register refused (HTTP {status})")
         return iid
 
-    def bind(self, iid: str, dseq: str) -> None:
+    def bind(self, iid: str, dseq: str) -> str:
+        """Attach the deployed dseq. BOUND on 200; ALREADY_BOUND_SAME on the 409 that
+        says the intent is already bound to this dseq; a refusal on anything else, which
+        the caller abandons and never records as bound (round 4: a refused bind must
+        not leave an id behind that reads as a bound one)."""
         if not _ID.fullmatch(iid) or not _DSEQ.fullmatch(dseq):
             raise IntentError("bind needs an intent id and a canonical dseq")
-        status, _ = self._post(f"/api/v1/lease-intents/{iid}/bind", {"dseq": dseq})
-        if status != 200:
-            raise IntentError(f"bind {dseq} refused (HTTP {status})")
+        status, out = self._post(f"/api/v1/lease-intents/{iid}/bind", {"dseq": dseq})
+        if status == 200:
+            return BOUND
+        if status == 409:
+            body = json.dumps(out)
+            if "already bound" in body.lower() and dseq in body:
+                return ALREADY_BOUND_SAME
+        raise IntentError(f"bind {dseq} refused (HTTP {status})")
 
     def renew(self, iid: str, max_hours: float, max_spend_act: float) -> bool:
         """Raise a bound intent's limits in place (the ledger's /{id}/renew): measured
         from the lease's creation, must go UP, stops at the per-lease cap. True when
-        raised; False when the ledger answers 409 ('must extend'): the ask is not above
-        what is already allowed, and that is not an error. Any other answer is one."""
+        raised. False only for the 409 that says the limits must extend AND names this
+        intent: the ask is not above what is already allowed, and that is not an error.
+        Any other 409 -- a closed, abandoned or unbound intent -- is an error, not a
+        pass (round 4)."""
         if not _ID.fullmatch(iid):
             raise IntentError("renew needs an intent id")
-        status, _ = self._post(
+        status, out = self._post(
             f"/api/v1/lease-intents/{iid}/renew",
             {"max_hours": float(max_hours), "max_spend_act": float(max_spend_act)},
         )
+        if status == 200:
+            return True
         if status == 409:
-            return False
-        if status != 200:
-            raise IntentError(f"renew {iid} refused (HTTP {status})")
-        return True
+            body = json.dumps(out)
+            if "must extend" in body.lower() and iid in body:
+                return False
+            raise IntentError(
+                f"renew {iid} conflict (HTTP 409): the ledger's answer is not "
+                f"'must extend' for this intent"
+            )
+        raise IntentError(f"renew {iid} refused (HTTP {status})")
 
     def abandon(self, iid: str, reason: str) -> None:
         if not _ID.fullmatch(iid):
@@ -458,7 +516,12 @@ def _read_targets(path: str) -> dict:
         raise IntentError(f"cannot read the targets {path} ({type(e).__name__})") from None
     except ValueError:
         raise IntentError(f"the targets {path} is not JSON") from None
-    return doc if isinstance(doc, dict) else {}
+    if not isinstance(doc, dict):
+        # Valid JSON that is not an object ([] or null) is a wrong shape, not an
+        # empty fleet: 'nothing to renew' read off it would be a green on an
+        # unmeasured result.
+        raise IntentError(f"the targets {path} is not a JSON object")
+    return doc
 
 
 def _write_targets(path: str, doc: dict) -> None:
@@ -472,6 +535,24 @@ def _write_targets(path: str, doc: dict) -> None:
         _log(f"WARN: could not write the targets {path} ({type(e).__name__})")
 
 
+def summarize(
+    results: list[tuple[str, str, str]], *, empty_line: str | None = None
+) -> tuple[int, list[str]]:
+    """(exit code, report lines) over a list of (label, outcome, detail).
+
+    The ONE place the exit code and the report come from, both computed from the
+    outcomes: the step is green only when every target ended in a green outcome, and
+    every target is named in the report. A red is never quiet, and a green never hides
+    an unmeasured target. An empty list with empty_line set is a measured empty fleet:
+    green, one line.
+    """
+    lines = [f"{label}: {outcome} - {detail}" for label, outcome, detail in results]
+    if not lines and empty_line:
+        lines = [empty_line]
+    rc = 0 if all(outcome in GREEN_OUTCOMES for _, outcome, _ in results) else 1
+    return rc, lines
+
+
 def renew_one(
     *,
     ledger: Ledger,
@@ -483,8 +564,9 @@ def renew_one(
     group_prefix: str,
     horizon_h: float,
     margin_h: float,
-) -> tuple[str, float | None]:
-    """(log line, hours now declared or None) for one live canary with a recorded id.
+) -> tuple[str, str, float | None]:
+    """(outcome, detail, hours now declared or None) for one live canary with a
+    recorded id. One outcome per target, from the closed list.
 
     In place: the ledger raises the BOUND intent's limits (measured from the lease's
     creation, going up, stopping at its per-lease cap). Nothing is closed, so a failure
@@ -501,24 +583,40 @@ def renew_one(
     )
     if plan["status"] == "needs_replacement":
         return (
-            f"{dseq}: needs replacement - age {plan['age_h']:.0f} h is at or past "
+            DUE_FOR_REPLACEMENT,
+            f"needs replacement - age {plan['age_h']:.0f} h is at or past "
             f"the {FLYNN_MAX_HOURS:g} h cap; the bound intent is not renewed",
             None,
         )
     if declared_hours > 0 and (declared_hours - plan["age_h"]) > margin_h:
         return (
-            f"{dseq}: bound intent still has {declared_hours - plan['age_h']:.0f} h left "
+            ALREADY_BOUND_SAME,
+            f"bound intent still has {declared_hours - plan['age_h']:.0f} h left "
             f"(margin {margin_h:g} h) - not renewed",
+            None,
+        )
+    if declared_hours >= FLYNN_MAX_HOURS:
+        # Declared to the cap with the margin used up: nothing it can be raised to
+        # keeps it declared. The report comes now, at the margin, not when the
+        # intent has already run out -- and no call is made, because the ledger
+        # could only answer 409.
+        return (
+            DUE_FOR_REPLACEMENT,
+            f"needs replacement - the bound intent is declared to the "
+            f"{FLYNN_MAX_HOURS:g} h cap with {declared_hours - plan['age_h']:.0f} h left "
+            f"(margin {margin_h:g} h); a renewal cannot extend it",
             None,
         )
     if ledger.renew(intent_id, plan["max_hours"], plan["max_spend_act"]):
         return (
-            f"{dseq}: intent {intent_id} renewed ({plan['max_hours']:g} h, "
+            RENEWED,
+            f"intent {intent_id} renewed ({plan['max_hours']:g} h, "
             f"{plan['max_spend_act']:g} ACT)",
             plan["max_hours"],
         )
     return (
-        f"{dseq}: intent {intent_id} already allows at least {plan['max_hours']:g} h "
+        NOTHING_TO_EXTEND,
+        f"intent {intent_id} already allows at least {plan['max_hours']:g} h "
         f"(nothing to extend) - not renewed",
         None,
     )
@@ -539,31 +637,42 @@ def _renew(
     canary's intent is raised in place, only when it is due: never recorded, already
     exceeded, or down to the margin. The ledger has no read-by-dseq, so a lease without
     a recorded intent id is stopped for (one line naming the dseq), never guessed at.
+    Every target ends in one outcome from the closed list; the exit code and the report
+    both come from summarize(), so they cannot disagree.
     """
     doc = _read_targets(targets_path)
-    rc = 0
+    results: list[tuple[str, str, str]] = []
     dirty = False
-    live = 0
     for provider in sorted(doc):
         entry = doc[provider]
-        if not isinstance(entry, dict) or not entry.get("live"):
+        if not isinstance(entry, dict):
+            results.append(
+                (provider, ERROR, f"the entry for {provider} is not an object - refusing it")
+            )
             continue
-        live += 1
+        if not entry.get("live"):
+            continue  # not a target
         dseq = str(entry.get("dseq") or "")
         if not _DSEQ.fullmatch(dseq):
-            msg = f"{provider}: dseq {dseq!r} in the targets is not digits - refusing it"
-            rc = max(rc, _fail(msg))
+            results.append(
+                (dseq or provider, ERROR, f"dseq {dseq!r} in the targets is not "
+                "digits - refusing it")
+            )
             continue
         intent_id = str(entry.get("intent_id") or "")
         if not _ID.fullmatch(intent_id):
-            _log(
-                f"{dseq}: no intent id recorded for {provider} - nothing renewed; the "
-                f"ledger has no read-by-dseq yet, so recover the id from the run that "
-                f"bound it, or the canary keeps its current declaration"
+            results.append(
+                (
+                    dseq,
+                    NO_INTENT_ID,
+                    f"no intent id recorded for {provider} - nothing renewed; the "
+                    f"ledger has no read-by-dseq yet, so recover the id from the run that "
+                    f"bound it, or the canary keeps its current declaration",
+                )
             )
             continue
         try:
-            line, hours = renew_one(
+            outcome, detail, hours = renew_one(
                 ledger=ledger,
                 owner=owner,
                 dseq=dseq,
@@ -574,16 +683,18 @@ def _renew(
                 horizon_h=horizon_h,
                 margin_h=margin_h,
             )
-            if hours is not None:
-                entry["intent_max_hours"] = hours
-                dirty = True
-            _log(line)
         except IntentError as e:
-            rc = max(rc, _fail(f"{dseq}: {e}"))
-    if live == 0:
-        _log("no live canary in the targets - nothing to renew")
+            results.append((dseq, ERROR, str(e)))
+            continue
+        if hours is not None:
+            entry["intent_max_hours"] = hours
+            dirty = True
+        results.append((dseq, outcome, detail))
     if dirty:
         _write_targets(targets_path, doc)
+    rc, lines = summarize(results, empty_line="no live canary in the targets - nothing to renew")
+    for line in lines:
+        _log(line)
     return rc
 
 
@@ -670,7 +781,33 @@ def main(argv: list[str] | None = None, *, transport: Transport = _urlopen) -> i
     except IntentError as e:  # e.g. a non-https URL override: refused before any request
         return _fail(str(e))
     if ledger is None:
-        return 1 if (args.cmd == "create" and os.environ.get(MODE_ENV) == "enforce") else 0
+        mode = os.environ.get(MODE_ENV, "warn")
+        if args.cmd == "renew":
+            if mode == "off":
+                # The off switch: no call, no state read. One report line, same function.
+                rc, lines = summarize(
+                    [("renew", OFF, "the switch is off - no ledger call was made")]
+                )
+                for line in lines:
+                    _log(line)
+                return rc
+            if mode == "enforce":
+                # The switch is on and the secret is absent: a visible refusal before
+                # the first call, never a green that measured nothing (round 4).
+                rc, lines = summarize(
+                    [
+                        (
+                            "renew",
+                            ERROR,
+                            "the switch is on but the client secret is absent - "
+                            "nothing was measured or renewed",
+                        )
+                    ]
+                )
+                for line in lines:
+                    _log(line)
+                return rc
+        return 1 if (args.cmd == "create" and mode == "enforce") else 0
 
     try:
         if args.cmd == "create":
@@ -691,16 +828,28 @@ def main(argv: list[str] | None = None, *, transport: Transport = _urlopen) -> i
             print(iid)
         elif args.cmd == "bind":
             try:
-                ledger.bind(args.id, args.dseq)
+                outcome = ledger.bind(args.id, args.dseq)
             except IntentError as e:
-                # Never leave a requested intent behind for a lease it does not name: close_quietly
-                # finds intents by dseq and could never reach it. Same rule as backfill.
+                # Never leave a requested intent behind for a lease it does not name:
+                # close_quietly finds intents by dseq and could never reach it. Same
+                # rule as backfill. A refused or failed bind is ERROR in every mode:
+                # it must not be read as bound, and the id is not recorded (round 4).
                 try:
                     ledger.abandon(args.id, f"bind to {args.dseq} failed")
                 except IntentError as e2:
                     _log(f"WARN: could not abandon {args.id} after a failed bind ({e2})")
-                return _fail(str(e))
-            _log(f"intent {args.id} bound to {args.dseq}")
+                rc, lines = summarize([(args.dseq, ERROR, str(e))])
+                for line in lines:
+                    _log(line)
+                return rc
+            if outcome == BOUND:
+                detail = f"intent {args.id} bound to {args.dseq}"
+            else:
+                detail = f"intent {args.id} already bound to {args.dseq} - recorded as such"
+            rc, lines = summarize([(args.dseq, outcome, detail)])
+            for line in lines:
+                _log(line)
+            return rc
         elif args.cmd == "abandon":
             ledger.abandon(args.id, args.reason)
             _log(f"intent {args.id} abandoned")
@@ -709,16 +858,31 @@ def main(argv: list[str] | None = None, *, transport: Transport = _urlopen) -> i
                 _log(f"intent for {args.dseq} closed")
         elif args.cmd == "renew":
             if args.owner not in WALLET_LABELS:
-                return _fail("the owner is not one of our Console wallets")
-            return _renew(
-                ledger=ledger,
-                owner=args.owner,
-                targets_path=args.targets,
-                transport=transport,
-                horizon_h=args.horizon_hours,
-                margin_h=args.margin_hours,
-                group_prefix=args.group_prefix,
-            )
+                # The owner names the leases to read; without it nothing can be
+                # measured. ERROR before the first call, in every mode (round 4).
+                rc, lines = summarize(
+                    [("renew", ERROR, "the owner is not one of our Console wallets")]
+                )
+                for line in lines:
+                    _log(line)
+                return rc
+            try:
+                return _renew(
+                    ledger=ledger,
+                    owner=args.owner,
+                    targets_path=args.targets,
+                    transport=transport,
+                    horizon_h=args.horizon_hours,
+                    margin_h=args.margin_hours,
+                    group_prefix=args.group_prefix,
+                )
+            except IntentError as e:
+                # A missing or wrong-shape targets file: ERROR before the first
+                # ledger call, never an empty fleet (round 4).
+                rc, lines = summarize([("targets.json", ERROR, str(e))])
+                for line in lines:
+                    _log(line)
+                return rc
         elif args.cmd == "backfill":
             wallet = WALLET_LABELS.get(args.owner)
             if not wallet:
