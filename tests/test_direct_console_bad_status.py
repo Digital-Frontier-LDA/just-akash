@@ -112,7 +112,7 @@ def test_a_public_call_still_raises_the_original_error(monkeypatch):
     monkeypatch.setattr(client, "_open_request", open_request)
     with pytest.raises(BadStatusLine) as caught:
         client.get_deployment("42")
-    assert caught.value is error and error.line == "x"
+    assert caught.value is error and getattr(error, "line") == "x"  # noqa: B009 (typeshed has no .line)
 
 
 def test_a_create_inside_deploy_keeps_its_receipt_pending(monkeypatch, tmp_path, capsys):

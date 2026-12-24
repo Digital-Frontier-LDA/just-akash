@@ -174,7 +174,7 @@ def test_a_public_run_is_unchanged(monkeypatch):
     error = BadStatusLine("x")
     with pytest.raises(BadStatusLine) as caught, withheld_scope(False):
         raise error
-    assert caught.value is error and error.line == "x"
+    assert caught.value is error and getattr(error, "line") == "x"  # noqa: B009 (typeshed has no .line)
 
     def refuse(request, **_kwargs):
         raise urllib.error.HTTPError(request.full_url, 400, "x", Message(), io.BytesIO(b"{}"))
