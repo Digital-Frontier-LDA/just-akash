@@ -17,6 +17,13 @@ name: Lease intent backfill
 # ENFORCE MODE: a refusal fails the run. The canary itself runs in warn mode so the ledger can
 # never block it; a backfill exists only to write the ledger, so a silent green would hide the
 # one thing it is for.
+#
+# WHERE THE ID GOES: the bound intent id is printed to the run log only. The renew step in
+# provider-canary.yml raises an intent in place (POST /api/v1/lease-intents/{id}/renew) and the
+# ledger has no read-by-dseq, so record each id next to its dseq in canary-targets.json on the
+# telemetry branch ("<provider>": {"dseq": ..., "intent_id": ..., "intent_max_hours": ...}) or
+# the canary's intent stays at its backfilled hours and renew stops for it with a clear
+# per-dseq line.
 
 on:
   workflow_dispatch:

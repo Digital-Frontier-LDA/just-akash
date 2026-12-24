@@ -396,7 +396,18 @@ def plan(
             continue
         dep = _newest(deps)
         uri = ingress_uri(dep) or (prev.get(provider, {}) or {}).get("uri", "")
-        targets[provider] = {"uri": uri, "dseq": _dseq_of(dep), "live": True}
+        dseq = _dseq_of(dep)
+        entry = {"uri": uri, "dseq": dseq, "live": True}
+        # just-akash-v1x: the bound intent id is durable canary state (the ledger has no
+        # read-by-dseq, so renew can only raise the intent it is told about). It travels
+        # with the dseq it belongs to; a replaced lease (a new dseq) gets its own intent
+        # at deploy, and the old one must not follow it.
+        prior = prev.get(provider) or {}
+        if prior.get("dseq") == dseq:
+            for key in ("intent_id", "intent_max_hours"):
+                if prior.get(key):
+                    entry[key] = prior[key]
+        targets[provider] = entry
     return targets, missing, notes
 
 

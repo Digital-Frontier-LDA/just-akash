@@ -73,6 +73,14 @@ DECLARED_VARS: dict[str, str] = {
         "still reports success, and the fleet goes dark -- see akash_canary_active_deployments "
         "and the AkashCanaryNoDeployments alert, which exist because of exactly this."
     ),
+    "CANARY_INTENT_RENEW": (
+        "gates the intent-renew step in provider-canary.yml. WHEN UNSET (the default): the "
+        "step runs in mode 'off' and makes NO ledger call, so a canary's bound intent is never "
+        "raised and, once its declared max_hours run out, the ledger reports the canary as "
+        "exceeding its intent again - the just-akash-v1x bug, invisible until it happens. "
+        "Set to 'true' to enable in-place renewal; the step then runs in enforce mode, so a "
+        "ledger error fails the step (never the run, continue-on-error)."
+    ),
 }
 
 _EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
