@@ -7,6 +7,7 @@ lookup runs. A fresh random marker stands for the Console's text.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import sys
@@ -19,6 +20,7 @@ import pytest
 from just_akash._confidential import active
 from just_akash.api import AkashConsoleAPI
 from just_akash.cli import _resolve_deployment_client, main
+from just_akash.owned_providers import OWNED_PROVIDERS
 from tests.test_env_withholding import (
     _assert_absent,
     _body,
@@ -131,7 +133,58 @@ def test_a_listed_dseq_that_is_not_one_is_refused(
     assert not active()
 
 
+def _empty_console(monkeypatch, address: str) -> Any:
+    """A Console with an empty listing whose token names `address`; the chain counts 3."""
+    chain_answer = {"deployments": [{}, {}, {}]}
+    monkeypatch.setattr("just_akash.chain._lcd_get", lambda *_a, **_k: chain_answer)
+    claims = base64.urlsafe_b64encode(json.dumps({"iss": address}).encode()).decode()
+
+    def answer(request):
+        if request.full_url.endswith("/v1/create-jwt-token"):
+            return _http_200({"data": {"token": f"header.{claims}.signature"}})
+        return _http_200(_listing())
+
+    return answer
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_empty_listing_warning_withholds_an_unverified_address(
+    monkeypatch, tmp_path, capsys, caplog, command
+):
+    """Without --dseq: the warning names the account, which is the Console's text."""
+    caplog.set_level(logging.DEBUG)
+    body = _body()
+    console = _empty_console(monkeypatch, f"akash1{body}")
+    exc = _run(monkeypatch, tmp_path, command, console)
+    out, err = capsys.readouterr()
+    assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
+    assert "DEGRADED" in err and "reports 3 ACTIVE" in err, "the warning itself is kept"
+    _assert_absent(body, out, err, caplog.text, *_exc_text(exc))
+    assert "for <withheld>," in err
+    assert not active()
+
+
 # ── controls: what the lookup says itself still shows ─────────────────────────
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_empty_listing_warning_keeps_a_verified_address(monkeypatch, tmp_path, capsys, command):
+    """Control."""
+    address = next(iter(OWNED_PROVIDERS))
+    exc = _run(monkeypatch, tmp_path, command, _empty_console(monkeypatch, address))
+    err = capsys.readouterr().err
+    assert isinstance(exc, SystemExit) and exc.code == 1, repr(exc)[:80]
+    assert f"for {address}, but the chain reports 3 ACTIVE" in err, err
+
+
+def test_empty_listing_warning_is_unchanged_on_a_public_run(monkeypatch, capsys):
+    """Control."""
+    answer = _empty_console(monkeypatch, "akash1test")
+    monkeypatch.setattr("just_akash.wallet_pool.configured_api_keys", lambda: ["test-key"])
+    monkeypatch.setattr(AkashConsoleAPI, "_open_request", lambda self, request: answer(request))
+    with pytest.raises(SystemExit):
+        _resolve_deployment_client(None)
+    assert "for akash1test, but the chain reports 3 ACTIVE" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", COMMANDS)
