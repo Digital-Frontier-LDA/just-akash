@@ -14,11 +14,14 @@ TMPDIR (an os.access on the directory would pass on a noexec mount).
 The scan (c) only refuses early: a tool that is the command word of a simple,
 fully literal command. It never says a job is clean. Without a finding it
 exits 0 and prints one line: nothing was proven, and the probe (b) decides.
+A workflow past a cap is not read, and ends the same way.
 The wiring will run the probe for every job, with the needs it must check.
 
 Exit codes:
   0  scan: nothing proven; probe: every required need is present
-  2  bad input
+  2  bad input, with a short reason: an unknown or malformed need for the probe;
+     for the scan an unusable workflow path, no readable text, invalid YAML, or
+     no jobs mapping
   3  refused: a finding, a declared need the pool cannot give, or a missing need
   5  probe: nothing checked, since no need was given with --require
 """
@@ -400,10 +403,9 @@ def probe_runner() -> ProbeResult:
 #: (c) A line of plain characters and of quoted text without an expansion. An operator,
 #: a redirection, an expansion, a pattern, an escape or an open quote does not match.
 _LITERAL_LINE = re.compile(r"""(?:[A-Za-z0-9_@%+=:,./\t -]|'[^']*'|"[^"$`\\]*")*""")
-#: One word of such a line, a quoted part of it, and a VAR=value word.
+#: One word of such a line, and a quoted part of it.
 _LITERAL_WORD = re.compile(r"""(?:[^\t '"]|'[^']*'|"[^"]*")+""")
 _QUOTED = re.compile(r"""(?:'[^']*'|"[^"]*")""")
-_ASSIGN_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 #: After these the next line may be no command of its own, or may never run.
 _STOP_WORDS = frozenset(
     {"if", "while", "until", "for", "case", "select", "function", "exit", "exec"}
@@ -414,10 +416,11 @@ _READ_SHELLS = ("bash", "sh")
 
 def tool_uses(text: str) -> tuple[str, ...]:
     """(c) The tools that are the command word of a simple, fully literal command
-    in one step's text: by name or absolute path, quotes removed, after literal
-    VAR=value words. Lines are read from the top. Reading stops at the first line
-    that is anything else, since what follows may be inside a quote, a
-    here-document or a group: a tool missed here is left to the probe."""
+    in one step's text: its first word, by name or absolute path, quotes removed.
+    A VAR=value word in front makes it another command. Lines are read from the
+    top. Reading stops at the first line that is not literal, since what follows
+    may be inside a quote, a here-document or a group: a tool missed here is left
+    to the probe."""
     tools: list[str] = []
     for line in text.split("\n"):
         if "${{" in line:
@@ -426,9 +429,10 @@ def tool_uses(text: str) -> tuple[str, ...]:
             continue
         if not _LITERAL_LINE.fullmatch(line):
             break
-        words = _LITERAL_WORD.findall(line)
-        command = next((word for word in words if not _ASSIGN_WORD.match(word)), "")
-        name = _QUOTED.sub(lambda quoted: quoted.group()[1:-1], command)
+        word = _LITERAL_WORD.search(line)
+        if word is None:
+            continue  # a blank line
+        name = _QUOTED.sub(lambda quoted: quoted.group()[1:-1], word.group())
         if name in _STOP_WORDS:
             break
         tool = name.rsplit("/", 1)[-1] if name.startswith("/") else name
@@ -450,9 +454,11 @@ class ToolUse:
 
 @dataclass(frozen=True)
 class WorkflowScan:
-    """The findings in one workflow file's text. None proves nothing."""
+    """The findings in one workflow file's text. None proves nothing. `bad_input`
+    says why the text is not a workflow file, if it is not."""
 
     findings: tuple[ToolUse, ...] = ()
+    bad_input: str = ""
 
     @property
     def refused(self) -> bool:
@@ -589,21 +595,25 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     executed. Job ids that are not strings (a YAML boolean, a giant int) are
     kept and printed as str() cut to 80 chars. Not read: a job on hosted
     labels or without a steps list, a step under a shell other than bash or
-    sh, a value that is not text, and whatever is past a cap."""
+    sh, a value that is not text, and whatever is past a cap. No text, invalid
+    YAML and a text without a jobs mapping are bad input."""
+    if text is None:
+        return WorkflowScan(bad_input="no readable workflow file text was given")
     if (
-        text is None
-        or len(text) > MAX_WORKFLOW_TEXT_CHARS
+        len(text) > MAX_WORKFLOW_TEXT_CHARS
         or _MERGE_KEY_RE.search(text)
         or _max_bracket_depth(text) > MAX_YAML_NESTING_DEPTH
     ):
         return WorkflowScan()
     try:
         doc = yaml.load(text, Loader=_NoMergeLoader)  # noqa: S506 - a SafeLoader subclass
-    except Exception:
+    except yaml.YAMLError:
+        return WorkflowScan(bad_input="the workflow file is not valid YAML")
+    except Exception:  # valid YAML that the loader refuses (a merge key) or cannot build
         return WorkflowScan()
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
     if not isinstance(jobs, dict):
-        return WorkflowScan()
+        return WorkflowScan(bad_input="no 'jobs' mapping in the workflow file")
     raw = text.splitlines()
     findings: list[ToolUse] = []
     cursor = steps_seen = chars_seen = 0
@@ -698,6 +708,11 @@ def _refused(message: str) -> int:
     return REFUSAL_EXIT
 
 
+def _bad_input(reason: str) -> int:
+    print(f"bad input: {reason}", file=sys.stderr)
+    return BAD_INPUT_EXIT
+
+
 def _workflow_text(text_file: str | None) -> str | None:
     """The workflow text from the env var, else from the file; None without one."""
     text = os.environ.get(WORKFLOW_TEXT_ENV)
@@ -720,11 +735,15 @@ def _main_scan(path: str | None, text_file: str | None) -> int:
     decision = check_declared(needs)
     if not decision.admitted:
         return _refused(f"REFUSED at admission: {decision.reason}")
-    if path and validate_workflow_path(path) is None:
-        scan = scan_workflow(_workflow_text(text_file), frozenset(needs))
-        if scan.refused:
-            message = refusal_message(path, scan.findings)
-            return _refused(f"::error title=Pool admission refused::{message}")
+    problem = validate_workflow_path(path)
+    if path is None or problem:
+        return _bad_input(f"workflow path: {problem}")
+    scan = scan_workflow(_workflow_text(text_file), frozenset(needs))
+    if scan.bad_input:
+        return _bad_input(scan.bad_input)
+    if scan.refused:
+        message = refusal_message(path, scan.findings)
+        return _refused(f"::error title=Pool admission refused::{message}")
     print(NOTHING_PROVEN)
     return 0
 

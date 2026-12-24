@@ -150,15 +150,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     `--workflow-text-file`): only refuses early. `docker`, `podman`, `buildah`,
     `docker-compose`, `podman-compose` or `unshare` refuses when it is the command word of a
     simple, fully literal command in a run step (just-akash-0pul). A command with an operator,
-    a redirection, a variable, a substitution, a pattern, a GitHub expression, an escape or a
-    launcher (`sudo`, `env`, `timeout`) is not refused, and a step is read only up to its first
-    line that is anything but a simple literal command or a comment.
+    a redirection, a variable, a substitution, a pattern, a GitHub expression, an escape, a
+    `VAR=value` word in front or a launcher (`sudo`, `env`, `timeout`) is not refused, and a step
+    is read only up to its first line that is anything but a simple literal command or a comment.
 
-  The scan never says that a job is clean. When it does not refuse, a file it could not read
-  included, it exits 0 with one line: nothing was proven, and the in-lease probe decides. It does
-  not read `uses:`, `container:`, `services:`, scripts, or steps under a shell other than
-  `bash` or `sh`. The probe verifies only the needs passed to it, so it cannot prove that the
-  declaration is complete; with no need in `--require` it ends as "nothing checked", exit 5,
+  The scan never says that a job is clean. When it does not refuse, it exits 0 with one line:
+  nothing was proven, and the in-lease probe decides. An unusable workflow path, no readable
+  text, invalid YAML and a text without a `jobs` mapping are bad input: exit 2 with a short
+  reason. It does not read `uses:`, `container:`, `services:`, scripts, or steps under a shell
+  other than `bash` or `sh`. The probe verifies only the needs passed to it, so it cannot prove
+  that the declaration is complete; with no need in `--require` it ends as "nothing checked", exit 5,
   never as a pass. The wiring will run it for every job. Exit codes: 0 nothing proven (scan) or
   every required need present (probe), 2 bad input, 3 refused, 5 nothing checked (probe). The
   file is parsed as data by a `yaml.SafeLoader` subclass that refuses merge keys; text over
