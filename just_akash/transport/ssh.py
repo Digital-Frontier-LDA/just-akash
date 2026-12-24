@@ -23,7 +23,7 @@ SSH_INJECT_REFUSED = (
 )
 SSH_INPUT_REFUSED = (
     "the ssh host key cannot be verified, so input is not sent over ssh. Use lease-shell "
-    "(for secrets: 'just-akash inject'). If lease-shell is unavailable, check "
+    "(for secrets, use 'just-akash inject'). If lease-shell is unavailable, check "
     "'just-akash status' and retry."
 )
 SSH_CONNECT_REFUSED = (
