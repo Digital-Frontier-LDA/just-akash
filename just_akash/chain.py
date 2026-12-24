@@ -280,9 +280,13 @@ def active_deployment_count(owner: str, timeout: int = 15) -> int | None:
     """
     if not isinstance(owner, str):
         return None  # no address, so nothing to ask the chain about
+    try:
+        quoted_owner = urllib.parse.quote(owner)
+    except UnicodeEncodeError:
+        return None  # not an address (a lone surrogate, say): the chain cannot be asked
     path = (
         f"{_DEPLOYMENT_API}/deployments/list"
-        f"?filters.owner={urllib.parse.quote(owner)}&filters.state=active&pagination.limit=1000"
+        f"?filters.owner={quoted_owner}&filters.state=active&pagination.limit=1000"
     )
     try:
         data = _lcd_get(path, timeout=timeout)

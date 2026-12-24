@@ -173,11 +173,12 @@ def _resolve_deployment_client(
             _warn_if_listing_degraded(client, rows)
         for row in rows or []:
             found = _extract_dseq(row) if isinstance(row, dict) else None
-            if found and not canonical_dseq(found):
-                # Remote text, not an identity: refuse before it is picked, printed or put in
-                # a request. Not skipped: that could leave one other row to be picked unasked.
+            if not found or not canonical_dseq(found):
+                # No DSEQ, or remote text that is not one: refuse before it is picked, printed
+                # or put in a request. Not skipped: that could leave one other row to be
+                # picked unasked.
                 raise RuntimeError(INVALID_LISTED_DSEQ)
-            if found and found not in owner_by_dseq:
+            if found not in owner_by_dseq:
                 owner_by_dseq[found] = client
                 deployments.append(row)
     if not deployments:

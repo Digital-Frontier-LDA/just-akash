@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -354,6 +355,11 @@ class WithheldError(RuntimeError):
     """
 
 
+class WithheldTransportError(WithheldError):
+    """Stands in for a response cut off mid-read, which the owner lookup must still read as
+    an outage (owner_lookup.is_transport_error), not as an answer."""
+
+
 # str() of these classes reads only args (and, for OSError, the slots cleared below).
 # Any other class builds its text from its own fields, so new args would not clean it.
 _ARGS_ONLY_STR = (BaseException.__str__, OSError.__str__, KeyError.__str__)
@@ -449,7 +455,11 @@ def sanitize_exception(error: Exception) -> Exception:
         ):
             if isinstance(error, base):
                 return base(text)
-        return WithheldError(text)
+        return (
+            WithheldTransportError(text)
+            if isinstance(error, IncompleteRead)
+            else WithheldError(text)
+        )
     return error
 
 

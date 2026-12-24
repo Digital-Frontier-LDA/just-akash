@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,7 @@ from ._confidential import (
     INVALID_LISTED_DSEQ,
     RECEIPT_CREATE_ALREADY_EXISTS,
     WithheldError,
+    WithheldTransportError,
     active,
     canonical_dseq,
     display,
@@ -573,12 +574,14 @@ class AkashConsoleAPI:
                 # Keep transport classification; no HTTP verdict was received.
                 raise_sanitized(e)
             raise
-        except HTTPException:
+        except HTTPException as e:
             # A malformed status line or a truncated body: the error holds that text. Inside
             # a command's withheld_scope it passes through and is replaced at that boundary.
             # A RuntimeError here would read as a finished create, whose outcome is unknown.
             if confidential and not active():
-                raise_sanitized(WithheldError("malformed Console response"))
+                # A cut-off response stays a transport error for the owner lookup.
+                kind = WithheldTransportError if isinstance(e, IncompleteRead) else WithheldError
+                raise_sanitized(kind("malformed Console response"))
             raise
         except Exception as e:
             # Anything else, such as an error raised while the request is being built, can
