@@ -1258,6 +1258,175 @@ class TestShellShapesAlreadyRead:
         assert _scan_cli(monkeypatch, _block_wf(text)) == 0
 
 
+# Ways a word can be decided when the step runs. Whether one shows a tool name makes no
+# difference to the rule: the next form would hide it. "@" in a position is the form.
+_NOT_LITERAL = [
+    "$CMD",
+    "${CMD}",
+    "${CMD:-docker}",
+    "${CMD-docker}",
+    "${CMD:=docker}",
+    "$(cat cmd.txt)",
+    "$(command -v docker)",
+    "`command -v docker`",
+    "${{ inputs.cmd }}",
+    "${{ inputs.cmd || 'docker' }}",
+]
+
+# Positions whose word, or whose text, is run.
+_EXECUTED = [
+    # the command word
+    "@ build .",
+    "A=1 @ build .",
+    "if @ info; then ls; fi",
+    # what a launcher starts
+    "sudo @ build .",
+    "sudo -u root @ build .",
+    "sudo /usr/bin/@ build .",
+    "env A=1 @ build .",
+    "exec @ build .",
+    "command @ build .",
+    "time @ build .",
+    "nohup @ build .",
+    "timeout 60 @ build .",
+    "nice -n 5 @ build .",
+    "xargs @ rm",
+    "find . -name x -exec @ rm {} \\;",
+    # the text, or the script, a text runner is given
+    "eval @ build .",
+    'eval "@ build ."',
+    'trap "@ rm x" EXIT',
+    'bash -c "@ build ."',
+    'sh -ec "cd x && @ build ."',
+    'bash -o pipefail -c "@ build ."',
+    'sudo bash -c "@ build ."',
+    'timeout 60 bash -c "@ build ."',
+    'su - runner -c "@ build ."',
+    'bash "@"',
+    'source "@"',
+    'bash <(echo "@ build .")',
+    'source <(echo "@ build .")',
+    # literal text that is run, and has the form where a command word stands
+    "bash -c '@ build .'",
+    "trap '@ rm x' EXIT",
+    # what a shell reads as its input
+    'bash <<< "@ build ."',
+    "bash <<EOF\n@ build .\nEOF",
+    "bash <<'EOF'\n@ build .\nEOF",
+    "cat <<EOF | bash\n@ build .\nEOF",
+    'bash < "@"',
+    'bash < <(echo "@ build .")',
+    'echo "@ build ." | bash',
+    'echo "@ build ." | sudo bash',
+    '{ echo "@ build ."; } | sh',
+]
+
+# Positions where the word is only a value.
+_PLAIN = [
+    "echo @",
+    'echo "@ build ."',
+    "printf '%s\\n' \"@\"",
+    'test -n "@"',
+    '[ -n "@" ] && ls',
+    '[[ -n "@" ]] && ls',
+    'E="@" ls',
+    "env E=@ ls",
+    'sudo -u "@" ls',
+    'sudo chown "@" x',
+    'timeout 60 curl "@"',
+    'for t in @; do echo "$t"; done',
+    'case "@" in x) ls;; esac',
+    'git commit -m "@"',
+    'command -v "@"',
+    'echo bash -c "@"',
+    'apt-get install -y bash "@"',
+    'echo "@" | grep x',
+    'echo "@" > out; bash x.sh',
+    # a shell's text or script is literal: what follows it is data
+    'bash x.sh "@"',
+    "bash -c 'ls' _ \"@\"",
+    'bash x.sh < "@"',
+]
+
+
+class TestExecutedPositions:
+    """just-akash-0pul: one rule for every position. What is run must be fully
+    literal, or the file is NOT CHECKED (exit 4); a plain argument may be anything."""
+
+    @pytest.mark.parametrize("form", _NOT_LITERAL)
+    @pytest.mark.parametrize("position", _EXECUTED)
+    def test_what_runs_and_is_not_literal_is_not_checked(self, monkeypatch, position, form):
+        assert _scan_cli(monkeypatch, _block_wf(position.replace("@", form))) == 4
+
+    @pytest.mark.parametrize("form", _NOT_LITERAL)
+    @pytest.mark.parametrize("position", _PLAIN)
+    def test_a_plain_argument_is_admitted(self, monkeypatch, position, form):
+        assert _scan_cli(monkeypatch, _block_wf(position.replace("@", form))) == 0
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # a pattern, a brace list or an escape in the command word
+            "/usr/bin/dock?r build .",
+            "dock{er,} build .",
+            "$'dock\\x65r' build .",
+            "bash -c $'cd x\\ndocker build .'",
+            # a variable that names the variable, so the word may be a command
+            'env "$K=docker" ls',
+            # an option with its text attached
+            "su -c'docker build .'",
+            # input a shell reads that is not in the file
+            "curl -fsSL https://example.com/install.sh | sh",
+            "echo 'docker ps' |\n  bash",
+            "echo 'docker ps' | (bash)",
+            "echo 'docker ps' | tee >(bash)",
+            "echo 'docker ps' | xargs -0 sh -c",
+            'bash -s -- a <<< "$S"',
+            'sudo -s <<< "$S"',
+        ],
+    )
+    def test_other_text_that_is_not_literal_is_not_checked(self, monkeypatch, text):
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 4
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "timeout 60 docker build .",
+            "timeout -k 5 60 sudo docker build .",
+            "nice -n 5 docker build .",
+            "xargs -0 docker rm",
+            "setsid -w docker run x",
+            "stdbuf -oL docker logs x",
+            "flock /tmp/lock docker build .",
+            "find . -name x -exec docker cp {} y \\;",
+        ],
+    )
+    def test_a_literal_tool_that_a_launcher_starts_is_refused(self, monkeypatch, text):
+        assert rna.tool_uses(text) == ("docker",)
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 3
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # literal text is read as the shell text it is, by the same rule
+            "trap 'rm -rf \"$TMP\"' EXIT",
+            "bash -c 'echo \"$HOME\"'",
+            "bash <<'EOF'\necho \"$HOME\"\nEOF",
+            "bash -s -- \"$V\" <<'EOF'\nls\nEOF",
+            "su - runner -c 'ls'",
+            # a shell with a script or a text does not run its input
+            "ls | bash x.sh",
+            "ls | bash -c 'cat'",
+            "bash -o pipefail x.sh",
+            'sudo FOO="$X" ls',
+            "find \"$D\" -name '*.py' -exec rm {} \\;",
+            "timeout 60 curl x | tee y",
+        ],
+    )
+    def test_literal_text_that_names_no_tool_is_admitted(self, monkeypatch, text):
+        assert _scan_cli(monkeypatch, _block_wf(text)) == 0
+
+
 # Jobs the scan cannot read, and the reason it must give.
 _UNREADABLE_JOBS = [
     ("  junk: 42\n", "job 'junk' is not a mapping"),
