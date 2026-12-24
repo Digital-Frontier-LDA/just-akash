@@ -415,8 +415,9 @@ _ASSIGN_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 _SKIP_WORDS = frozenset(
     {"{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done"}
 )
-#: Commands that run text given to them; a tool named in it cannot be judged.
-_TEXT_RUNNERS = frozenset({"sh", "bash", "dash", "ksh", "zsh", "eval", "trap", "coproc"})
+#: Commands that run text given to them; a tool named in it cannot be judged. One
+#: that is an argument counts too: another command may start it ('timeout 60 sh -c').
+_TEXT_RUNNERS = frozenset({"sh", "bash", "dash", "ksh", "zsh", "su", "eval", "trap", "coproc"})
 
 
 def _options(names: str) -> frozenset[str]:
@@ -461,6 +462,9 @@ _TOOL_MENTION = re.compile(
     + "|".join(re.escape(tool) for tool in sorted(TOOL_NEEDS, key=len, reverse=True))
     + r")(?![\w./-])"
 )
+#: What stands for a GitHub expression, and for one whose own text mentions a tool.
+_EXPRESSION = "${EXPRESSION}"
+_TOOL_EXPRESSION = "${EXPRESSION_NAMING_A_TOOL}"
 
 
 class _UnreadableShell(Exception):
@@ -509,7 +513,8 @@ def _mask_expressions(text: str) -> tuple[str, str]:
         end = _expression_end(text, start + 3)
         if end < 0:
             return "".join([*parts, text[pos:]]), "an expression that never closes"
-        parts += [text[pos:start], "${EXPRESSION}"]
+        names_tool = _TOOL_MENTION.search(text, start, end)
+        parts += [text[pos:start], _TOOL_EXPRESSION if names_tool else _EXPRESSION]
         pos = end
     return "".join([*parts, text[pos:]]), ""
 
@@ -846,11 +851,15 @@ class _ShellReader:
     def _command_word(self, command: _Command, closer: str) -> bool:
         """Read one word of a simple command. True when it is the 'esac' that
         ends the case body being read."""
+        start = self.pos
         word = self._word()
         text = word.text
+        base = text.rsplit("/", 1)[-1]
         if command.seen:
             if command.runs_text and _TOOL_MENTION.search(text):
                 self._note("a tool named in the arguments of a command that may run it")
+            elif base in _TEXT_RUNNERS and not command.is_for:
+                command.runs_text = True
             return False
         if command.value_next:
             command.value_next = False
@@ -871,11 +880,6 @@ class _ShellReader:
             return False
         if command.launcher in ("env", "sudo") and "=" in text:
             return False
-        if command.duplicated:
-            self._note("a command after a leading descriptor duplication")
-            command.seen = True
-            return False
-        base = text.rsplit("/", 1)[-1]
         if base in _LAUNCHER_OPTIONS:
             command.launcher = base
             command.options = True
@@ -883,12 +887,15 @@ class _ShellReader:
         command.seen = True
         command.is_for = text == "for"
         if base in TOOL_NEEDS:
-            if base not in self.tools:
+            if command.duplicated:
+                self._note("a tool after a leading descriptor duplication")
+            elif base not in self.tools:
                 self.tools.append(base)
             return False
-        variable = text.startswith(("$", "`"))
-        command.runs_text = variable or base in _TEXT_RUNNERS
-        if variable and _TOOL_MENTION.search(text):
+        command.runs_text = text.startswith(("$", "`")) or base in _TEXT_RUNNERS
+        # As written: the word's text no longer holds what a substitution names.
+        source = self.text[start : self.pos]
+        if _TOOL_EXPRESSION in source or _TOOL_MENTION.search(source):
             self._note("a command name that may be a tool")
         return False
 
