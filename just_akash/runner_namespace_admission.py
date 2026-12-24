@@ -12,9 +12,10 @@ carry a byte amount) and the in-lease probe verifies — free memory, free
 workspace disk, and a real exec test in TMPDIR (an os.access on the
 directory would pass on a noexec mount).
 
-The text rule (c) is a hint and can miss a need: a tool inside a script, a
-command held in a variable, a launcher it does not list. Shell text it cannot
-read is not checked, never passed. The in-lease probe (b) is the proof, and
+The text rule (c) is a hint and can miss a need: a tool inside a script, or
+behind a launcher it does not list. What a step runs must be literal: a command
+word, or text given to a shell or 'eval', that holds an expansion, and shell
+text it cannot read, is not checked, never passed. The probe (b) is the proof, and
 the wiring will run it for every job, whatever the scan said. Exits: 0 checked
 and nothing found (or every required need present), 2 bad input, 3 refused,
 4 not checked, which means 'probe required'.
@@ -33,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import yaml
 
@@ -415,9 +416,22 @@ _ASSIGN_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 _SKIP_WORDS = frozenset(
     {"{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done"}
 )
-#: Commands that run text given to them; a tool named in it cannot be judged. One
-#: that is an argument counts too: another command may start it ('timeout 60 sh -c').
-_TEXT_RUNNERS = frozenset({"sh", "bash", "dash", "ksh", "zsh", "su", "eval", "trap", "coproc"})
+#: Commands that run text given to them. The shells run the text after '-c', a script,
+#: or else their input; the others run their arguments. One that is an argument counts
+#: too: a command this scan does not know may start it ('ssh host bash -c ...').
+_SHELLS = frozenset({"sh", "bash", "dash", "ksh", "zsh", "su"})
+_TEXT_COMMANDS = frozenset({"eval", "trap", "coproc"})
+_TEXT_RUNNERS = _SHELLS | _TEXT_COMMANDS
+#: These run a script: their first argument decides which.
+_SOURCE_COMMANDS = frozenset({"source", "."})
+#: Shell options whose value is the next word.
+_SHELL_LONG_VALUES = frozenset(
+    {"--rcfile", "--init-file", "--group", "--supp-group", "--shell", "--whitelist-environment"}
+)
+#: Commands that only print, test or look up their arguments.
+_LOOKUPS = frozenset({"echo", "printf", "test", "[", "which", "type", "hash"})
+#: The 'find' arguments that a command follows.
+_FIND_COMMANDS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 
 
 def _options(names: str) -> frozenset[str]:
@@ -455,16 +469,55 @@ _LAUNCHER_OPTIONS: Mapping[str, tuple[frozenset[str], frozenset[str]]] = {
         _options("-f -o --format --output"),
     ),
     "nohup": (frozenset({"--help", "--version"}), frozenset()),
+    "builtin": (frozenset(), frozenset()),
+    "doas": (_options("-L -n -s"), _options("-C -a -u")),
+    "timeout": (
+        _options("-f -p -v --foreground --help --preserve-status --verbose --version"),
+        _options("-k -s --kill-after --signal"),
+    ),
+    "nice": (_options("--help --version"), _options("-n --adjustment")),
+    "ionice": (
+        _options("-V -h -t --help --ignore --version"),
+        _options("-P -c -n -p -u --class --classdata --pgid --pid --uid"),
+    ),
+    "setsid": (
+        _options("-V -c -f -h -w --ctty --fork --help --version --wait"),
+        frozenset(),
+    ),
+    "stdbuf": (_options("--help --version"), _options("-e -i -o --error --input --output")),
+    "flock": (
+        _options(
+            "-F -V -e -h -n -o -s -u -x --close --exclusive --help --nb --no-fork --nonblock "
+            "--shared --unlock --verbose --version"
+        ),
+        _options("-E -w --conflict-exit-code --timeout --wait"),
+    ),
+    "xargs": (
+        _options(
+            "-0 -o -p -r -t -x --exit --help --interactive --no-run-if-empty --null --open-tty "
+            "--replace --show-limits --verbose --version"
+        ),
+        _options(
+            "-E -I -L -P -a -d -n -s --arg-file --delimiter --max-args --max-chars --max-procs"
+        ),
+    ),
 }
+#: The words a launcher takes before the command it starts: a duration, a lock file.
+_LAUNCHER_OPERANDS: Mapping[str, int] = {"timeout": 1, "flock": 1}
 #: A tool word standing alone in text the reader does not run through itself.
 _TOOL_MENTION = re.compile(
     r"(?<![\w.])(?<!\w-)(?:"
     + "|".join(re.escape(tool) for tool in sorted(TOOL_NEEDS, key=len, reverse=True))
     + r")(?![\w./-])"
 )
-#: What stands for a GitHub expression, and for one whose own text mentions a tool.
+#: What stands for a GitHub expression, which is replaced even inside single quotes.
 _EXPRESSION = "${EXPRESSION}"
-_TOOL_EXPRESSION = "${EXPRESSION_NAMING_A_TOOL}"
+#: The start of an expansion or a substitution, or a '$'...'' string with an escape.
+_EXPANSION = re.compile(r"\$(?:[\w@*#?$!\[({-]|'[^'\\]*\\)")
+#: What makes text that a shell reads, or a variable's name, something it replaces.
+_REPLACED = re.compile(r"[$`]")
+#: An unquoted pattern or brace list, which the shell replaces with file names or words.
+_PATTERN = re.compile(r"[*?\[{]")
 
 
 class _UnreadableShell(Exception):
@@ -477,6 +530,8 @@ class _Word:
 
     text: str
     bare: int  # how many leading characters of text were neither quoted nor escaped
+    literal: bool  # it holds no expansion, substitution or GitHub expression
+    pattern: bool  # it holds an unquoted pattern or brace list
 
 
 @dataclass
@@ -485,11 +540,22 @@ class _Command:
 
     seen: bool = False  # its command word was read: the rest are arguments
     is_for: bool = False
-    runs_text: bool = False  # an argument naming a tool may be run
+    is_find: bool = False
+    lookup: bool = False  # its arguments are never run
     launcher: str = ""
-    options: bool = False  # the launcher's options may still follow
-    value_next: bool = False  # the next word is a launcher option's value
+    positional: int = 0  # the launcher's own words still to come
+    xargs: bool = False  # words from its input are added at its end
+    options: bool = False  # the launcher's or the shell's options may still follow
+    value_next: bool = False  # the next word is an option's value
     duplicated: bool = False  # a '2>&1' came before the command word
+    runner: str = ""  # the text runner whose arguments these are
+    promoted: bool = False  # that runner is itself an argument of another command
+    text_next: bool = False  # a shell's '-c' was read: its text is the next operand
+    operand: bool = False  # the shell has its text or script: what follows is data
+    stdin: bool = False  # a shell's '-s': it runs its input, whatever its operands
+    piped: bool = False  # its input is another command's output
+    fed: bool = False  # its input is redirected from something that is not literal
+    here_strings: list[str] = field(default_factory=list)  # the literal ones
 
 
 def _expression_end(text: str, pos: int) -> int:
@@ -513,8 +579,7 @@ def _mask_expressions(text: str) -> tuple[str, str]:
         end = _expression_end(text, start + 3)
         if end < 0:
             return "".join([*parts, text[pos:]]), "an expression that never closes"
-        names_tool = _TOOL_MENTION.search(text, start, end)
-        parts += [text[pos:start], _TOOL_EXPRESSION if names_tool else _EXPRESSION]
+        parts += [text[pos:start], _EXPRESSION]
         pos = end
     return "".join([*parts, text[pos:]]), ""
 
@@ -522,7 +587,9 @@ def _mask_expressions(text: str) -> tuple[str, str]:
 class _ShellReader:
     """Reads shell text once, left to right, and runs nothing. It collects the
     tools that stand as a command word, those inside a substitution included.
-    Quoted text, comments, arguments and here-documents are never commands.
+    Quoted text, comments, arguments and here-documents are never commands,
+    unless a shell is given them to run: that text is read by the same rule.
+    What runs must be literal, since only the shell knows what an expansion holds.
     unread says why something could not be read: such text is never a pass."""
 
     def __init__(self, text: str, tools: list[str], depth: int = 0) -> None:
@@ -531,7 +598,8 @@ class _ShellReader:
         self.depth = depth
         self.pos = 0
         self.unread = ""
-        self.here_documents: list[tuple[str, bool]] = []
+        self.expansions = 0  # how many were read so far
+        self.here_documents: list[tuple[str, bool, bool, _Command]] = []
 
     def read(self) -> None:
         try:
@@ -585,13 +653,14 @@ class _ShellReader:
     def _skip_here_documents(self) -> None:
         """Past the bodies that start on this line. A body is data, unless the
         command that reads it is a shell: one that names a tool is unread."""
-        for delimiter, tabs in self.here_documents:
-            start = self.pos
+        for delimiter, tabs, quoted, command in self.here_documents:
+            start = body_end = self.pos
             line = None
             while line != delimiter:
                 if not self._more():
                     self._note("a here-document that never ends")
                     break
+                body_end = self.pos
                 end = self.text.find("\n", self.pos)
                 end = len(self.text) if end < 0 else end
                 line = self.text[self.pos : end].rstrip("\r")
@@ -599,6 +668,12 @@ class _ShellReader:
                 self.pos = min(end + 1, len(self.text))
             if _TOOL_MENTION.search(self.text, start, self.pos):
                 self._note("a here-document that names a tool")
+            if self._runs_input(command):
+                body = self.text[start:body_end]
+                if _EXPRESSION in body or (not quoted and _REPLACED.search(body)):
+                    self._note("a here-document that a shell runs and that is not literal")
+                else:
+                    self._run_text(body)
         self.here_documents = []
 
     # -- words ------------------------------------------------------------
@@ -608,9 +683,13 @@ class _ShellReader:
         one, with pos unmoved, when an operator is at pos."""
         parts: list[str] = []
         bare = -1
+        start = self.pos
+        expansions = self.expansions
+        pattern = False
         while self._more():
             if run := _PLAIN_RUN.match(self.text, self.pos):
                 parts.append(run.group())
+                pattern = pattern or _PATTERN.search(run.group()) is not None
                 self.pos = run.end()
                 continue
             if self._at("\\\n"):
@@ -631,8 +710,10 @@ class _ShellReader:
             elif char == "`":
                 parts.append(self._backticks(quoted=False))
             elif self._at("<(") or self._at(">("):
+                writes = self._at(">(")
                 self.pos += 2
-                self._group(")")
+                self.expansions += 1
+                self._group(")", piped=writes)
                 parts.append("<()")
             elif char == "(" and _ASSIGN_WORD.fullmatch("".join(parts)):
                 self._array()
@@ -640,7 +721,10 @@ class _ShellReader:
             else:
                 break
         text = "".join(parts)
-        return _Word(text, len(text) if bare < 0 else bare)
+        literal = (
+            self.expansions == expansions and self.text.find(_EXPRESSION, start, self.pos) < 0
+        )
+        return _Word(text, len(text) if bare < 0 else bare, literal, pattern)
 
     def _single_quoted(self) -> str:
         end = self.text.find("'", self.pos + 1)
@@ -675,6 +759,8 @@ class _ShellReader:
 
     def _dollar(self, *, quoted: bool) -> str:
         """An expansion; commands inside a substitution are read as commands."""
+        if _EXPANSION.match(self.text, self.pos):
+            self.expansions += 1
         if self._at("$(("):
             self.pos += 3
             self._arithmetic()
@@ -729,6 +815,7 @@ class _ShellReader:
         if match is None:
             raise _UnreadableShell("a substitution that never closes")
         self.pos = match.end()
+        self.expansions += 1
         escaped = r'\\([`\\$"])' if quoted else r"\\([`\\$])"
         with self._nested():
             inner = _ShellReader(re.sub(escaped, r"\1", match.group(1)), self.tools, self.depth)
@@ -787,24 +874,29 @@ class _ShellReader:
 
     # -- commands ---------------------------------------------------------
 
-    def _group(self, closer: str) -> str:
+    def _group(self, closer: str, *, piped: bool = False) -> str:
         with self._nested():
-            return self._commands(closer)
+            return self._commands(closer, piped=piped)
 
-    def _commands(self, closer: str) -> str:
+    def _commands(self, closer: str, *, piped: bool = False) -> str:
         """Read commands up to closer: '' (the end of the text), ')', or 'case'
-        (the end of one case body). Returns what ended them."""
-        command = _Command()
+        (the end of one case body). Returns what ended them. piped: the first
+        command's input is another command's output."""
+        command = _Command(piped=piped)
         while True:
             self._skip_blanks()
             if not self._more():
                 if closer:
                     raise _UnreadableShell("a group, substitution or case that never closes")
+                self._finish(command)
                 return ""
             if self._at("\n"):
                 self.pos += 1
+                self._finish(command)
                 self._skip_here_documents()
-                command = _Command()
+                # A pipe's reader may stand on the next line.
+                waiting = not command.seen and not command.launcher
+                command = _Command(piped=command.piped and waiting)
             elif self._at("#"):
                 self._skip_comment()
             elif redirect := _REDIRECT.match(self.text, self.pos):
@@ -816,23 +908,33 @@ class _ShellReader:
                 if found == "(":
                     self._open_parenthesis(command)
                     continue
+                self._finish(command)
                 if found == closer:
                     return found
                 if found in (";;", ";&", ";;&") and closer == "case":
                     return found
                 if found in (")", ";;", ";&", ";;&"):
                     self._note(f"a '{found}' that closes nothing")
-                command = _Command()
+                command = _Command(piped=found in ("|", "|&"))
             elif self._command_word(command, closer):
                 return "esac"
 
     def _redirect(self, operator: str | None, command: _Command) -> None:
         self._skip_blanks()
-        target = self._required_word("a redirection with no target").text
+        start = self.pos
+        word = self._required_word("a redirection with no target")
         if operator in ("<<", "<<-"):
-            self.here_documents.append((target, operator == "<<-"))
-        elif operator == "<<<" and _TOOL_MENTION.search(target):
-            self._note("a here-string that names a tool")
+            quoted = any(char in "\\'\"" for char in self.text[start : self.pos])
+            self.here_documents.append((word.text, operator == "<<-", quoted, command))
+        elif operator == "<<<":
+            if _TOOL_MENTION.search(word.text):
+                self._note("a here-string that names a tool")
+            if word.literal:
+                command.here_strings.append(word.text)
+            else:
+                command.fed = True
+        elif operator == "<":
+            command.fed = command.fed or not word.literal
         elif operator in ("<&", ">&") and not command.seen:
             command.duplicated = True
 
@@ -846,20 +948,46 @@ class _ShellReader:
             self.pos += 1
             self._arithmetic()
         else:
-            self._group(")")
+            self._group(")", piped=command.piped)
+
+    def _runs_input(self, command: _Command) -> bool:
+        """True for a shell with no text and no script of its own."""
+        return command.runner in _SHELLS and not command.promoted and not command.operand
+
+    def _finish(self, command: _Command) -> None:
+        """Judge what a command runs beyond its words, once they are all read."""
+        if self._runs_input(command):
+            if command.piped or command.fed or command.xargs:
+                self._note("a shell whose input this scan cannot read")
+            for text in command.here_strings:
+                self._run_text(text)
+        elif command.xargs and command.launcher != "xargs" and not command.seen:
+            self._note("a command name that 'xargs' reads from its input")
+
+    def _run_text(self, text: str) -> None:
+        """Literal text that a shell will run, read as this text is. A tool in
+        it is not a finding: how the text is quoted once more can change it."""
+        with self._nested():
+            inner = _ShellReader(text, [], self.depth)
+            inner.read()
+        if inner.tools or _TOOL_MENTION.search(text):
+            self._note("a tool named in the arguments of a command that may run it")
+        self._note(inner.unread)
+
+    def _run_word(self, word: _Word) -> None:
+        if word.literal:
+            self._run_text(word.text)
+        else:
+            self._note("text to run that is not literal")
 
     def _command_word(self, command: _Command, closer: str) -> bool:
         """Read one word of a simple command. True when it is the 'esac' that
         ends the case body being read."""
-        start = self.pos
         word = self._word()
         text = word.text
         base = text.rsplit("/", 1)[-1]
         if command.seen:
-            if command.runs_text and _TOOL_MENTION.search(text):
-                self._note("a tool named in the arguments of a command that may run it")
-            elif base in _TEXT_RUNNERS and not command.is_for:
-                command.runs_text = True
+            self._argument(word, base, command)
             return False
         if command.value_next:
             command.value_next = False
@@ -878,26 +1006,118 @@ class _ShellReader:
         assignment = _ASSIGN_WORD.match(text)
         if assignment and assignment.end() <= word.bare:
             return False
-        if command.launcher in ("env", "sudo") and "=" in text:
+        # 'VAR=value', unless the '=' is inside an expansion or after one.
+        name, equals, _ = text.partition("=")
+        named = bool(equals) and (word.literal or not _REPLACED.search(name))
+        if named and command.launcher in ("env", "sudo"):
             return False
+        if command.positional:
+            command.positional -= 1
+            return False
+        replaced = not word.literal or (word.pattern and text != "[")
+        if replaced and base not in TOOL_NEEDS:
+            self._note("a command name that is not literal")
         if base in _LAUNCHER_OPTIONS:
             command.launcher = base
             command.options = True
+            command.positional = _LAUNCHER_OPERANDS.get(base, 0)
+            command.xargs = command.xargs or base == "xargs"
+            command.runner = ""
             return False
         command.seen = True
         command.is_for = text == "for"
+        command.is_find = command.is_find or base == "find"
+        command.lookup = command.is_for or base in _LOOKUPS
+        runs = base in _TEXT_RUNNERS or base in _SOURCE_COMMANDS
+        self._start_runner(command, base if runs else "", promoted=False)
         if base in TOOL_NEEDS:
             if command.duplicated:
                 self._note("a tool after a leading descriptor duplication")
             elif base not in self.tools:
                 self.tools.append(base)
             return False
-        command.runs_text = text.startswith(("$", "`")) or base in _TEXT_RUNNERS
-        # As written: the word's text no longer holds what a substitution names.
-        source = self.text[start : self.pos]
-        if _TOOL_EXPRESSION in source or _TOOL_MENTION.search(source):
+        if _TOOL_MENTION.search(text):
             self._note("a command name that may be a tool")
         return False
+
+    def _start_runner(self, command: _Command, runner: str, *, promoted: bool) -> None:
+        """What follows are the arguments of this text runner ('' for none)."""
+        command.runner = runner
+        command.promoted = promoted
+        command.options = bool(runner)
+        command.text_next = command.operand = command.stdin = False
+
+    def _argument(self, word: _Word, base: str, command: _Command) -> None:
+        """One argument: a plain value, unless a text runner may run it."""
+        if command.is_find and word.text in _FIND_COMMANDS:
+            self._start_runner(command, "", promoted=False)
+            command.seen = False
+            return
+        if not command.runner:
+            starts = base in _TEXT_RUNNERS and not command.lookup
+            self._start_runner(command, base if starts else "", promoted=starts)
+            return
+        if word.literal and _TOOL_MENTION.search(word.text):
+            self._note("a tool named in the arguments of a command that may run it")
+        if command.runner not in _TEXT_COMMANDS:
+            self._shell_argument(word, command)
+        elif not command.promoted:
+            self._run_word(word)
+
+    def _shell_argument(self, word: _Word, command: _Command) -> None:
+        """An argument of a shell or 'source': an option, the text after '-c',
+        the script, or data for them. A shell that another command may start
+        is judged only by its '-c' text: its name can be a plain value there."""
+        if command.value_next:
+            command.value_next = False
+        elif command.operand:
+            return
+        elif command.options and word.text in ("-", "--"):
+            command.options = command.runner == "su"  # 'su - user -c ...'
+        elif command.options and word.text.startswith(("-", "+")):
+            if not word.literal:
+                self._note("a shell option that is not literal")
+            self._shell_option(word.text, command)
+        elif command.text_next:
+            self._run_word(word)
+            command.text_next = False
+            command.operand = True
+        elif not command.stdin:
+            if not word.literal and not command.promoted:
+                self._note("a script name that is not literal")
+            # For 'su' it is a user: a '-c' can still follow.
+            command.operand = command.runner != "su"
+
+    def _shell_option(self, text: str, command: _Command) -> None:
+        is_su = command.runner == "su"
+        if text.startswith("--"):
+            name, equals, value = text.partition("=")
+            if is_su and name in ("--command", "--session-command"):
+                if equals:
+                    self._run_text(value)
+                command.operand = bool(equals)
+                command.text_next = not equals
+            elif name in _SHELL_LONG_VALUES:
+                command.value_next = not equals
+            return
+        for index in range(1, len(text)):
+            letter = text[index]
+            attached = index < len(text) - 1
+            if letter == "c" and not command.text_next:
+                if attached:
+                    self._run_text(text[index + 1 :])
+                # Only 'su' takes the text attached; for a shell these are options.
+                command.operand = is_su and attached
+                command.text_next = not command.operand
+                if is_su:
+                    return
+            elif is_su and letter in "sgGw":
+                command.value_next = not attached
+                return
+            elif letter in "oO":
+                command.value_next = not is_su
+            elif letter == "s":
+                command.stdin = True
 
     def _control_word(self, text: str, command: _Command) -> bool:
         """Take an unquoted word that is part of the shell's grammar, not a command."""
@@ -919,18 +1139,22 @@ class _ShellReader:
 
     def _launcher_option(self, text: str, command: _Command) -> None:
         flags, valued = _LAUNCHER_OPTIONS[command.launcher]
+        starts_shell = command.launcher in ("sudo", "doas")
         if text == "--":
             command.options = False
             return
         if text.startswith("--"):
             name, attached, _ = text.partition("=")
+            if starts_shell and name in ("--shell", "--login"):
+                command.runner = "sh"
             if name in valued:
                 command.value_next = not attached
             elif name not in flags:
                 self._note("a launcher option this scan does not know")
             return
         if command.launcher == "command" and ("v" in text or "V" in text):
-            command.seen = True  # 'command -v docker' looks a name up, and runs nothing
+            # 'command -v docker' looks a name up, and runs nothing.
+            command.seen = command.lookup = True
             return
         for index in range(1, len(text)):
             option = "-" + text[index]
@@ -940,6 +1164,8 @@ class _ShellReader:
             if option not in flags:
                 self._note("a launcher option this scan does not know")
                 return
+            if starts_shell and option in ("-s", "-i"):
+                command.runner = "sh"  # until a command follows, it runs its input
 
     def _case(self) -> None:
         """'case WORD in' and its arms, up to 'esac'; pos after 'case'."""
@@ -995,8 +1221,8 @@ def _read_shell(text: str) -> tuple[tuple[str, ...], str]:
 def tool_uses(text: str) -> tuple[str, ...]:
     """(c) The tool words that count in one run step's text. A tool word
     counts only as the COMMAND WORD of a simple command: after control words,
-    leading redirections and `VAR=value` words, and sudo/env/exec/command/
-    time/nohup with their options and option values. It counts by its basename,
+    leading redirections and `VAR=value` words, and the launchers (sudo, env,
+    timeout, xargs, ...) with their options and values. It counts by its basename,
     quotes removed, in a group, a function or case body and a substitution too.
     A tool word anywhere else (a path, a file name, an argument, a quoted
     string, a comment) never counts. What could not be read is not in this
@@ -1425,7 +1651,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Refuse pool work that needs what the runner pool cannot give. Without a "
         "command, scan one workflow file's text: a hint that can miss a need (a tool inside a "
-        "script, sh -c, eval, quoting). 'probe', run in the lease for every job, is the proof.",
+        "script). 'probe', run in the lease for every job, is the proof.",
         epilog="Exit codes: 0 nothing found, or every required need present; 2 bad input; "
         "3 refused; 4 not checked = probe required.",
     )

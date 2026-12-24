@@ -152,8 +152,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     A job that only calls a reusable workflow is skipped, and a finding refuses even when
     another job cannot be read.
 
-  The scan's text rule is a hint and can miss a need: a tool inside a script, `sh -c`, `eval`,
-  quoting. The in-lease probe verifies only the needs passed to it; it cannot prove that the
+  The scan's text rule is a hint and can miss a need: a tool inside a script, or behind a
+  launcher it does not list. The in-lease probe verifies only the needs passed to it; it cannot prove that the
   declaration is complete. The wiring will run it for every job. Exit codes:
   0 nothing found (or every required need present), 2 bad input, 3 refused, 4 not checked, which
   means the probe is required. The file is parsed as data by a `yaml.SafeLoader` subclass that
@@ -162,6 +162,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The admission scan reads run steps with a small shell reader, so quoting, launcher options,
   groups, substitutions, redirections, case arms and function bodies neither hide a tool nor
   refuse plain text; shell text it cannot read is not checked, exit 4 (just-akash-0pul).
+  What a step runs must be literal: a command word, or text that `eval`, `trap` or a shell is
+  given (`-c`, a script name, a here-string, a here-document, a pipe), is not checked when it
+  holds a variable, a substitution or a GitHub expression, whether or not it names a tool. A
+  variable that is a plain argument (`echo "$X"`) is admitted. `timeout`, `nice`, `ionice`,
+  `setsid`, `stdbuf`, `flock`, `xargs`, `doas`, `builtin` and `find -exec` are read as
+  launchers, so a tool they start is refused.
 
 ### Fixed
 

@@ -14,10 +14,11 @@ module holds three checks:
   has, each by a direct check with a short timeout.
 * (c) `scan_workflow` — one text rule over the caller's workflow file: a
   tool word counts only as the first word of a simple command, after
-  leading VAR=value words and sudo/env/exec/command/time/nohup. A tool word
-  anywhere else (a path, a file name, an argument, a quoted string) never
-  counts. The rule is a hint and can miss a need (a tool inside a script,
-  sh -c, eval, quoting); the in-lease probe is the proof.
+  leading VAR=value words and launchers such as sudo, env and timeout. A tool
+  word anywhere else (a path, a file name, an argument, a quoted string) never
+  counts. What a step runs must be literal: an expansion there is NOT CHECKED.
+  The rule is a hint and can miss a need (a tool inside a script); the
+  in-lease probe is the proof.
 """
 
 from __future__ import annotations
