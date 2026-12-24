@@ -7,9 +7,12 @@ handling are what is tested. No test reaches Keycloak, Flynn or the chain.
 from __future__ import annotations
 
 import json
+import math
 import urllib.parse
+from pathlib import Path
 
 import pytest
+import yaml
 
 from just_akash import lease_intent as LI
 
@@ -342,6 +345,158 @@ def test_a_failed_bind_abandons_the_intent_even_in_warn_mode(monkeypatch):
     assert urls[0].endswith("/bind") and urls[-1].endswith(f"/api/v1/lease-intents/{IID}/close")
     monkeypatch.setenv(LI.MODE_ENV, "enforce")
     assert LI.main(["bind", "--id", IID, "--dseq", "1789100636167"], transport=Fake(bind=409)) == 1
+
+
+# ── renew: a run that deploys nothing still renews the bound intent (just-akash-v1x) ─────
+
+# Synthetic dseqs: no real lease id may live in a test of this public repo.
+D1, D2, D3 = "900001", "900002", "900003"
+
+RENEW_REASON = (
+    "just-akash persistent provider canary: liveness + ingress telemetry "
+    "(provider-canary.yml); renewed on every run"
+)
+
+
+def _renew_argv(dseq: str, horizon_h: float | None = None) -> list[str]:
+    argv = [
+        "renew",
+        "--owner",
+        CONSOLE2,
+        "--dseq",
+        dseq,
+        "--reason",
+        RENEW_REASON,
+    ]
+    if horizon_h is not None:
+        argv += ["--horizon-hours", str(horizon_h)]
+    return argv
+
+
+def test_renew_limits_are_age_plus_horizon_with_the_backfill_spend_formula():
+    blocks_800h = int(800 * 3600 / LI.BLOCK_TIME_S)
+    plan = LI.renew_limits(
+        created_height=1_000,
+        latest_height=1_000 + blocks_800h,
+        price_uact_per_block=2.0,
+        horizon_h=720,
+    )
+    assert plan["status"] == "renew"
+    assert 1519 <= plan["max_hours"] <= 1521  # ~800 h old + 720 h, rounded up
+    assert plan["max_hours"] <= LI.FLYNN_MAX_HOURS  # never asks for more than the cap
+    per_day = LI.act_per_day(2.0)
+    assert plan["max_spend_act"] == pytest.approx(
+        per_day * plan["max_hours"] / 24.0 * LI.SPEND_HEADROOM, abs=0.01
+    )
+
+
+def test_renew_reports_needs_replacement_when_age_plus_horizon_reaches_the_cap():
+    # ~2150 h old: a 10 h horizon still fits under the wall, at the cap exactly ...
+    blocks = int(2150 * 3600 / LI.BLOCK_TIME_S)
+    plan = LI.renew_limits(
+        created_height=1, latest_height=1 + blocks, price_uact_per_block=2.0, horizon_h=10
+    )
+    assert plan["status"] == "renew" and plan["max_hours"] == LI.FLYNN_MAX_HOURS
+    # ... but an 11 h horizon would exceed it, and the wall is not a line to cross:
+    plan = LI.renew_limits(
+        created_height=1, latest_height=1 + blocks, price_uact_per_block=2.0, horizon_h=11
+    )
+    assert plan["status"] == "needs_replacement"
+    # and a lease already at the cap needs replacing regardless of the horizon:
+    blocks = int(2160 * 3600 / LI.BLOCK_TIME_S)
+    plan = LI.renew_limits(
+        created_height=1, latest_height=1 + blocks, price_uact_per_block=2.0, horizon_h=720
+    )
+    assert plan["status"] == "needs_replacement"
+
+
+def test_renew_replaces_the_bound_intent_even_when_the_run_deploys_nothing(monkeypatch):
+    """just-akash-v1x (a)+(c): the canary has run for months, this run deployed nothing
+    -- the fake chain still shows the SAME lease -- and its bound intent still gets
+    extended: the stale one is closed, a fresh one is registered at age + horizon and
+    bound to the same dseq."""
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    fake = Fake()
+    latest = 29_600_000
+    created = latest - int(800 * 3600 / LI.BLOCK_TIME_S)
+    _chain(fake, D1, created=created, latest=latest)
+    rc = LI.main(_renew_argv(D1), transport=fake)
+    assert rc == 0
+    close, create, bind = fake.flynn()
+    assert close["url"].endswith(f"/api/v1/lease-intents/by-dseq/{D1}/close")
+    assert create["url"].endswith("/api/v1/lease-intents")
+    doc = json.loads(create["body"])
+    age_h = (latest - created) * LI.BLOCK_TIME_S / 3600
+    assert doc["max_hours"] == math.ceil(age_h + 720)
+    assert doc["max_hours"] <= LI.FLYNN_MAX_HOURS
+    assert doc["charter"] == "CAPACITY" and doc["wallet"] == "console-2"
+    assert doc["group_name"].startswith("just-akash-canary")
+    assert doc["max_spend_act"] > 0
+    assert json.loads(bind["body"]) == {"dseq": D1}
+
+
+def test_renew_a_canary_at_the_cap_is_reported_needing_replacement_not_renewed(monkeypatch, capsys):
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    fake = Fake()
+    latest = 29_600_000
+    _chain(fake, D2, created=latest - int(2200 * 3600 / LI.BLOCK_TIME_S), latest=latest)
+    rc = LI.main(_renew_argv(D2), transport=fake)
+    assert rc == 0  # a report is not a ledger failure; the canary still runs
+    assert fake.flynn() == []  # nothing registered, nothing closed
+    err = capsys.readouterr().err
+    assert "needs replacement" in err and D2 in err
+
+
+def test_renew_refuses_a_lease_that_is_not_a_canary(monkeypatch):
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    monkeypatch.setenv(LI.MODE_ENV, "enforce")
+    fake = Fake()
+    _chain(fake, D3, created=28_575_154, latest=29_103_211, group="flynn-qwen3-coder")
+    rc = LI.main(_renew_argv(D3), transport=fake)
+    assert rc == 1 and fake.flynn() == []
+
+
+def test_renew_is_inert_and_silent_without_the_secret(monkeypatch, capsys):
+    fake = Fake()
+    assert LI.main(_renew_argv(D1), transport=fake) == 0
+    assert fake.calls == []
+    out = capsys.readouterr()
+    assert out.out == "" and out.err == ""
+
+
+def test_renew_whose_bind_fails_abandons_the_intent_it_created(monkeypatch):
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    fake = Fake(bind=409)
+    latest = 29_600_000
+    _chain(fake, D1, created=latest - int(800 * 3600 / LI.BLOCK_TIME_S), latest=latest)
+    rc = LI.main(_renew_argv(D1), transport=fake)
+    assert rc == 0  # warn mode: the canary goes on
+    urls = [c["url"] for c in fake.flynn()]
+    assert urls[0].endswith(f"/api/v1/lease-intents/by-dseq/{D1}/close")  # old intent
+    assert urls[-1].endswith(f"/api/v1/lease-intents/{IID}/close")  # abandoned
+
+
+def test_the_canary_workflow_renews_on_every_run_not_only_on_deploy():
+    """just-akash-v1x (a): the renew step has no `if:` gate, so a run that deploys nothing
+    still renews; it runs after the targets are (re-)resolved and before the collection,
+    and it reads the live canaries from targets.json."""
+    doc = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github/workflows/provider-canary.yml").read_text()
+    )
+    steps = doc["jobs"]["canary"]["steps"]
+    names = [s.get("name", "") for s in steps]
+    renew = [i for i, n in enumerate(names) if "renew" in n.lower()]
+    assert len(renew) == 1, names
+    step = steps[renew[0]]
+    assert "if" not in step  # no gate: a non-deploying run must renew too
+    run = step["run"]
+    assert "just_akash.lease_intent renew" in run
+    assert "targets.json" in run
+    assert (
+        names.index("Re-resolve targets after any deploy")
+        < renew[0]
+        < names.index("Collect from inside every deployment")
+    )
 
 
 def test_a_redirect_is_never_followed_with_the_bearer_token():
