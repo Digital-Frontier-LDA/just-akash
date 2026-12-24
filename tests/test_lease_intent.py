@@ -435,7 +435,9 @@ def test_renew_replaces_the_bound_intent_even_when_the_run_deploys_nothing(monke
     assert json.loads(bind["body"]) == {"dseq": D1}
 
 
-def test_renew_a_canary_at_the_cap_is_reported_needing_replacement_not_renewed(monkeypatch, capsys):
+def test_renew_a_canary_at_the_cap_is_reported_needing_replacement_not_renewed(
+    monkeypatch, capsys
+):
     monkeypatch.setenv(LI.SECRET_ENV, SECRET)
     fake = Fake()
     latest = 29_600_000
