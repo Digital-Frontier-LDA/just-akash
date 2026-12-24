@@ -1136,6 +1136,8 @@ class TestShellShapes:
             "env -u docker ls",
             "command -v docker",
             "command -v docker >/dev/null && echo yes",
+            # a leading descriptor duplication hides nothing
+            '>&2 echo "usage"',
         ],
     )
     def test_a_tool_that_is_only_text_is_admitted(self, monkeypatch, text):
@@ -1172,11 +1174,28 @@ class TestShellShapes:
             "$SUDO docker build .",
             "${{ inputs.sudo }} docker build .",
             "${TOOL:-docker} build .",
+            # a command name that a substitution or a GitHub expression decides
+            "$(command -v docker) build .",
+            '"$(which podman || which docker)" build .',
+            "`which docker` build .",
+            "${{ inputs.engine || 'docker' }} build .",
+            "\"${{ inputs.engine || 'docker' }}\" build .",
+            "sudo $(command -v docker) build .",
+            "/usr/bin/$(echo docker) build .",
+            # text given to a shell that another command starts
+            "timeout 60 bash -c 'cd x && docker build .'",
+            "xargs -I{} sh -c 'cd {} && docker build .'",
+            "su - runner -c 'cd x && docker build .'",
+            "nice -n 5 bash -c 'docker build .'",
+            "flock /tmp/lock /bin/sh -c 'docker build .'",
+            "find . -name x -exec sh -c 'docker build .' \\;",
             # shapes with two readings, or an option with an unknown value
             "((docker build .) && ls)",
             "X=$((docker ps) | wc -l)",
             "ls @(a|docker) x",
             "2>&1 docker build .",
+            ">&2 sudo docker ps",
+            ">&2 bash -c 'docker ps'",
             "sudo --frob x ls",
             'env -S "docker run x"',
             # nested past the bound
@@ -1226,6 +1245,8 @@ class TestShellShapesAlreadyRead:
             "docker() { ls; }",
             "f() { ls; }",
             "for t in docker podman; do echo $t; done",
+            "for t in bash docker; do echo $t; done",
+            "timeout 60 bash x.sh; echo docker",
             "echo $((1 + 2)); [[ -f x ]]",
             "exec >log 2>&1",
             "cat <<EOF\nplain; text (here)\nEOF",
