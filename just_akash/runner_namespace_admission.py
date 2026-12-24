@@ -326,11 +326,12 @@ def probe_runner() -> ProbeResult:
 #: differ in their first character, so matching takes linear time.
 _PIECE = r"""(?:[A-Za-z0-9_@%+=:,./-]|'[^'\n]*'|"(?:[^"$`\\\n]|\\\n)*")"""
 #: The first word of a line when it is literal. A blank, the end of the line or an
-#: operator ends it, but `<(` and `>(` are part of a word. A word before a parenthesis
-#: is the name of a function.
+#: operator ends it, but `<(` and `>(` are part of a word, and a line continuation
+#: between the bracket and the parenthesis is none, as everywhere else here. A word
+#: before a parenthesis is the name of a function.
 _COMMAND_WORD = re.compile(
     rf"(?:[\t ]|\\\n)*({_PIECE}(?:{_PIECE}|\\\n)*)"
-    r"(?=[\t \n;&|]|[<>](?!\()|\Z)(?!(?:[\t ]|\\\n)*\()"
+    r"(?=[\t \n;&|]|[<>](?!(?:\\\n)*\()|\Z)(?!(?:[\t ]|\\\n)*\()"
 )
 _QUOTED = re.compile(r"""(?:'[^']*'|"[^"]*")""")
 #: A line up to its end or to the first thing in it that is not literal: an operator, a
