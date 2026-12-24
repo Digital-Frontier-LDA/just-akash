@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import os
 import pty
+import select
 import signal
 import socket
 import subprocess
@@ -146,6 +148,11 @@ def _time_limit(seconds: float = 5) -> Iterator[None]:
         signal.signal(signal.SIGALRM, previous)
 
 
+def _always_readable(rlist, _wlist, _xlist, _timeout=None):
+    """A select that saw a byte, which another reader of the same pipe then took."""
+    return rlist, [], []
+
+
 def _exec(entry: str, kind: str, monkeypatch, capsys, tmp_path) -> tuple[object, str]:
     """Run `exec` through one entry point; return (exit code, everything on stderr)."""
     code: object = None
@@ -183,7 +190,19 @@ class TestExecInput:
         assert len(_warnings(err)) == 1, err
         assert "not sent" in _warnings(err)[0]
 
-    @pytest.mark.parametrize("kind", ["pipe-closed", "devnull", "terminal"])
+    @pytest.mark.parametrize("kind", ["pipe-idle", "socket-idle"])
+    def test_a_byte_taken_by_another_reader_does_not_block(
+        self, monkeypatch, capsys, tmp_path, spawned, entry, kind
+    ):
+        """The writer is still open, so a blocking read would wait for as long as it lives."""
+        monkeypatch.setattr(select, "select", _always_readable)
+        code, err = _exec(entry, kind, monkeypatch, capsys, tmp_path)
+        assert code == 0, err
+        assert [kwargs.get("stdin") for _, kwargs in spawned] == [subprocess.DEVNULL]
+        assert len(_warnings(err)) == 1, err
+        assert "not sent" in _warnings(err)[0]
+
+    @pytest.mark.parametrize("kind", ["pipe-closed", "devnull", "terminal", "missing"])
     def test_no_input_runs_silently(self, monkeypatch, capsys, tmp_path, spawned, entry, kind):
         code, err = _exec(entry, kind, monkeypatch, capsys, tmp_path)
         assert code == 0, err
@@ -206,6 +225,20 @@ def test_exec_still_runs_when_stdin_cannot_be_inspected(
     assert code == 0
     assert [kwargs.get("stdin") for _, kwargs in spawned] == [subprocess.DEVNULL]
     assert len(_warnings(capsys.readouterr().err)) == warnings
+
+
+@pytest.mark.parametrize("blocking", [True, False])
+@pytest.mark.parametrize("kind", ["pipe-data", "pipe-idle", "pipe-closed"])
+def test_exec_leaves_the_stdin_flags_as_they_were(monkeypatch, tmp_path, spawned, kind, blocking):
+    """The flags belong to the open pipe, which other processes may share."""
+    monkeypatch.setattr(select, "select", _always_readable)
+    with _stdin(kind, tmp_path), _time_limit():
+        os.set_blocking(0, blocking)
+        before = fcntl.fcntl(0, fcntl.F_GETFL)
+        with contextlib.suppress(RuntimeError):
+            _make_transport().exec("true")
+        after = fcntl.fcntl(0, fcntl.F_GETFL)
+    assert after == before
 
 
 # ── inject: always refused ────────────────────────────────────────────────────
