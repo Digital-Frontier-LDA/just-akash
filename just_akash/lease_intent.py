@@ -367,9 +367,7 @@ def backfill_limits(
     age_h = (latest_height - created_height) * BLOCK_TIME_S / 3600.0
     max_hours = math.ceil(age_h + horizon_h)
     if max_hours > FLYNN_MAX_HOURS:
-        raise IntentError(
-            f"age {age_h:.0f} h + horizon exceeds Flynn's {FLYNN_MAX_HOURS:g} h cap"
-        )
+        raise IntentError(f"age {age_h:.0f} h + horizon exceeds Flynn's {FLYNN_MAX_HOURS:g} h cap")
     spend = act_per_day(price_uact_per_block) * max_hours / 24.0 * SPEND_HEADROOM
     return float(max_hours), max(math.ceil(spend * 100) / 100.0, 0.01)
 

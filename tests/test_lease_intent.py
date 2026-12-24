@@ -552,9 +552,7 @@ def test_renew_a_lost_intent_id_stops_with_a_clear_line_and_no_calls(
     assert "no intent id recorded" in err and D1 in err
 
 
-def test_renew_in_off_mode_makes_no_call_at_all_even_with_the_secret(
-    monkeypatch, tmp_path
-):
+def test_renew_in_off_mode_makes_no_call_at_all_even_with_the_secret(monkeypatch, tmp_path):
     # Round 2 (A): off is the workflow's default; in off the command is inert before any
     # transport call, the secret present or not.
     monkeypatch.setenv(LI.SECRET_ENV, SECRET)
@@ -612,9 +610,7 @@ def test_renew_without_live_canaries_does_nothing(monkeypatch, tmp_path, capsys)
     latest = 29_600_000
     _chain(fake, D1, created=latest - int(800 * 3600 / LI.BLOCK_TIME_S), latest=latest)
     t = tmp_path / "targets.json"
-    t.write_text(
-        json.dumps({"provider": {"uri": "x.example.com", "dseq": D1, "live": False}})
-    )
+    t.write_text(json.dumps({"provider": {"uri": "x.example.com", "dseq": D1, "live": False}}))
     assert LI.main(_renew_argv(t), transport=fake) == 0
     assert fake.calls == []
     assert "nothing to renew" in capsys.readouterr().err
@@ -634,9 +630,7 @@ def test_renew_refuses_a_targets_dseq_that_is_not_plain_digits(monkeypatch, tmp_
     assert fake.calls == []
 
 
-def test_renew_a_missing_targets_file_is_a_refusal_not_an_empty_fleet(
-    monkeypatch, tmp_path
-):
+def test_renew_a_missing_targets_file_is_a_refusal_not_an_empty_fleet(monkeypatch, tmp_path):
     # ABSENT INPUT IS NOT EVIDENCE OF HEALTH: an absent file is a refusal, never
     # "nothing to renew".
     monkeypatch.setenv(LI.SECRET_ENV, SECRET)
@@ -729,7 +723,7 @@ def test_a_missing_targets_json_fails_the_renew_step_visibly():
     lines = step["run"].splitlines()
     i = next(k for k, line in enumerate(lines) if "if [ ! -f targets.json ]" in line)
     block = []
-    for line in lines[i + 1:]:
+    for line in lines[i + 1 :]:
         if line.strip() == "fi":
             break
         block.append(line)
@@ -766,7 +760,7 @@ def test_the_deploy_step_records_the_bound_intent_id_next_to_the_dseq():
     The three live leases have no recorded id yet: they predate this, and renew stops
     for them with a clear per-dseq line until the id is recovered from the run log."""
     deploy = _canary_step("Deploy canaries")
-    after_bind = deploy["run"][deploy["run"].index("lease_intent bind"):]
+    after_bind = deploy["run"][deploy["run"].index("lease_intent bind") :]
     assert "intent_id" in after_bind, "the bound id must be recorded after a successful bind"
     assert "intent_max_hours" in after_bind
     # and the file it is recorded in is the one renew reads and publish carries on:
