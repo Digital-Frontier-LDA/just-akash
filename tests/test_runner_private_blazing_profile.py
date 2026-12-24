@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import yaml
@@ -14,6 +15,13 @@ import yaml
 from just_akash import runner_image as subject
 from tests.test_runner_private_bb_profile import READ_FIXTURE
 from tests.test_runner_public_bb_profile import STEPS
+
+# df-akash-runner 2.339.0. A literal on purpose: the other tests derive the digest from the
+# code, so they stay green on whatever image it names.
+QUALIFIED_DIGEST = (
+    "sha256:"
+    "644223f52e67369d493b6871259dee2557c70c60d7014e1087401647c378ca7d"  # pragma: allowlist secret
+)
 
 
 def context(monkeypatch, role="fast"):
@@ -75,6 +83,24 @@ def template(tmp_path, monkeypatch, role):
     )
     assert result.returncode == 0
     return path
+
+
+@pytest.mark.parametrize("role", ["fast", "e2e"])
+def test_pool_probe_and_mirrors_all_pin_the_qualified_runner_digest(tmp_path, monkeypatch, role):
+    pool = yaml.safe_load(template(tmp_path, monkeypatch, role).read_text())
+    public = "ghcr.io/digital-frontier-lda/df-akash-runner@" + QUALIFIED_DIGEST
+    assert pool["services"]["runner"]["image"] == public
+    # The probe SDL is templated, so it is read as text.
+    probe = Path(__file__).resolve().parents[1] / "sdl/github-runner-probe.yaml"
+    images = [
+        line.split("image:", 1)[1].strip()
+        for line in probe.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("image:")
+    ]
+    assert images == [public]
+    mirror = "docker.io/digitalfrontierunipessoallda/"
+    assert subject.PRIVATE_BLAZING_AAF_IMAGE == mirror + "df-akash-runner@" + QUALIFIED_DIGEST
+    assert subject.NATIVE_READER_IMAGE == mirror + "akash-runner@" + QUALIFIED_DIGEST
 
 
 @pytest.mark.parametrize("role", ["fast", "e2e"])

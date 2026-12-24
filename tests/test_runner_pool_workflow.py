@@ -2154,7 +2154,7 @@ MUTATIONS = [
     (
         "pool image matches the probe",
         lambda s: s.replace(
-            "df-akash-runner@sha256:e71bf4be0e3a59a57ff791b0fc3bc3a31f216f66807b6ac41f1a23346321baa4",
+            "df-akash-runner@sha256:644223f52e67369d493b6871259dee2557c70c60d7014e1087401647c378ca7d",
             # ⚠ SAME repository, de-pinned. Replacing with "github-runner:latest" left the
             # `ghcr.io/digital-frontier-lda/` prefix intact and produced a DIFFERENT repo,
             # so the mutation tested "wrong image" rather than the "`:latest` can move
