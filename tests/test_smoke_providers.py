@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import os
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -515,15 +516,12 @@ class TestSshCheck:
         with patch.object(sp, "_run", return_value=_completed(stdout="", returncode=0)):
             assert sp._check_ssh("123456", "/k") is False
 
-    def test_ssh_passes_when_exec_and_inject_succeed(self):
-        # first call: ssh exec (SSH_OK); then inject + readback inside _inject_and_read
-        outs = [
-            _completed(stdout="SSH_OK\n"),  # exec
-            _completed(returncode=0),  # inject
-            _completed(stdout="SMOKE_SECRET=injected_ok\n"),  # readback
-        ]
-        with patch.object(sp, "_run", side_effect=outs):
+    def test_ssh_passes_on_exec_alone_and_never_injects(self):
+        """Secrets are refused over ssh (just-akash-xit); the `inject` check covers injection."""
+        with patch.object(sp, "_run", return_value=_completed(stdout="SSH_OK\n")) as run:
             assert sp._check_ssh("123456", "/k") is True
+        commands = [call.args[0] for call in run.call_args_list]
+        assert len(commands) == 1 and "exec" in commands[0], commands
 
 
 class TestInjectReadbackRetry:
@@ -614,6 +612,57 @@ class TestConnectCheck:
         )
         with patch.object(sp.subprocess, "run", return_value=done):
             assert sp._check_connect("123456", "/k") is False
+
+
+#: The real `just-akash connect`, with only the Console lookup replaced.
+_CONNECT_CLI = """
+from unittest.mock import patch
+from just_akash.cli import main
+
+ssh = ({"host": "h", "port": 22}, ["ssh", "-p", "22", "root@h"])
+with patch("just_akash.cli._resolve_deployment_client", return_value=(None, "123456")):
+    with patch("just_akash.cli._require_ssh", return_value=ssh):
+        main()
+"""
+
+
+class TestConnectCheckThroughATerminal:
+    """The smoke runs the real connect command against a fake ssh; nothing uses the network."""
+
+    @staticmethod
+    def _check(monkeypatch, tmp_path, *, ssh: str, terminal: bool = True) -> tuple[bool, bool]:
+        """Return (the check's verdict, whether ssh was started)."""
+        started = tmp_path / "ssh-started"
+        fake_ssh = tmp_path / "ssh"
+        fake_ssh.write_text(f"#!/bin/sh\n: > '{started}'\n{ssh}\n")
+        fake_ssh.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+        real_run = subprocess.run
+
+        def run(cmd, **kwargs):
+            assert cmd[:3] == ["uv", "run", "just-akash"]
+            if not terminal:
+                kwargs.pop("input", None)
+                kwargs["stdin"] = subprocess.DEVNULL
+            return real_run([sys.executable, "-c", _CONNECT_CLI, *cmd[3:]], **kwargs)
+
+        monkeypatch.setattr(sp.subprocess, "run", run)
+        return sp._check_connect("123456", "/k"), started.exists()
+
+    def test_passes_when_the_remote_shell_runs_the_marker(self, monkeypatch, tmp_path):
+        """The fake host gives a shell only to a terminal, and runs what is typed."""
+        verdict = self._check(monkeypatch, tmp_path, ssh="[ -t 0 ] || exit 3\nexec sh")
+        assert verdict == (True, True)
+
+    def test_fails_when_the_host_only_echoes_what_is_typed(self, monkeypatch, tmp_path):
+        """A terminal echoes its input, so the typed text alone must not count as a pass."""
+        verdict = self._check(monkeypatch, tmp_path, ssh="exec head -n 2")
+        assert verdict == (False, True)
+
+    def test_fails_when_connect_refuses(self, monkeypatch, tmp_path):
+        """Without the terminal, connect refuses: the check fails and ssh never starts."""
+        verdict = self._check(monkeypatch, tmp_path, ssh="exec sh", terminal=False)
+        assert verdict == (False, False)
 
 
 class TestIngressCheck:

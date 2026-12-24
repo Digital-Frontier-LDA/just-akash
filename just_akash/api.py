@@ -2247,7 +2247,11 @@ def api_main():
                 print("No SSH key found. Specify with --key")
                 sys.exit(1)
 
+            from just_akash.transport.ssh import require_ssh_terminal, warn_ssh_host_unverified
+
             ssh_cmd = _build_ssh_cmd(ssh, key_path)
+            require_ssh_terminal()
+            warn_ssh_host_unverified()
             print(f"Connecting to {ssh['host']}:{ssh['port']}...")
             os.execvp("ssh", ssh_cmd)
 

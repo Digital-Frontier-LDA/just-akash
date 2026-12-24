@@ -74,7 +74,7 @@ by pytest; they run as scripts.
 | Recipe | Module | Flow |
 |---|---|---|
 | `just test` | `test_lifecycle.py` | up → list → status → SSH connect → destroy |
-| `just test-secrets` | `test_secrets_e2e.py` | deploy SSH instance → inject via SSH → verify value + `chmod 600` |
+| `just test-secrets` | `test_secrets_e2e.py` | deploy SSH instance → check SSH inject is refused → inject via lease-shell → verify value + mode 600 via SSH |
 | `just test-shell` | `test_shell_e2e.py` | deploy → exec/inject via lease-shell → cross-verify via SSH |
 
 All three share `just_akash/_e2e.py`:

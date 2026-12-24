@@ -4,7 +4,7 @@ just_akash.transport — transport abstraction for shell commands.
 Public API:
     Transport           — abstract base class
     TransportConfig     — configuration dataclass
-    SSHTransport        — SSH subprocess transport (v1.4 behavior)
+    SSHTransport        — SSH subprocess transport (exec and connect; inject refuses)
     LeaseShellTransport — WebSocket transport (stub in Phase 6)
     make_transport()    — factory function
 """

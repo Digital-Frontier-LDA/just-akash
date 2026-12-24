@@ -407,6 +407,7 @@ class TestCliConnect:
             "deployment": {"state": "active"},
             "leases": [],
         }
+        monkeypatch.setattr(os, "isatty", lambda _fd: True)  # ssh connect needs a terminal
         with patch("os.execvp") as mock_exec:
             _run_cli(
                 monkeypatch,
@@ -490,7 +491,7 @@ class TestCliInjectNoSsh:
             )
         assert exc_info.value.code == 1
         captured = capsys.readouterr()
-        assert "SSH-enabled SDL" in captured.err
+        assert "SSH-enabled SDL" not in captured.err, "an sshd would not make inject work"
         assert "lease-shell" in captured.err
 
 

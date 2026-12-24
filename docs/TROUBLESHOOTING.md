@@ -42,25 +42,33 @@ causes apart. Cross-references `exec-reliability-investigation.md` for the deep 
   If you still see a base64 payload in a logged URL, you're on an old version — upgrade.
 - **`inject` fails with "the stdin channel never became ready"** — the write command
   never printed its ready marker, so no secret byte was sent (the target file may
-  already have been emptied). Retry. The `--transport ssh` path is private-before-write
-  now (just-akash-lll): `umask 077; : > path && chmod 600 path` runs before any secret
-  byte, the write is byte-count-checked, and any failure of those steps is an error,
-  so a new or loose-mode file is no longer left readable. Two limits remain, so it is
-  still the fallback of last resort for secrets (the lease-shell transport needs no sshd
-  in the container):
-  - `chmod 600` does not revoke a descriptor that another process opened on the target
-    before the inject; that process can still read what is written (just-akash-nr0).
-  - The ssh command does not verify the host key (`StrictHostKeyChecking=no`), so a
-    redirected or intercepted connection receives the secret (just-akash-xit). Use it only on a
-    network path you trust.
+  already have been emptied). Retry. `chmod 600` does not revoke a descriptor that
+  another process opened on the target before the inject; that process can still read
+  what is written (just-akash-nr0).
+- **`inject` fails with "the ssh host key cannot be verified"** — inject never sends a
+  secret over ssh (just-akash-xit), because the lease carries no trusted host key.
+  `--transport ssh` is always refused. If you didn't pass it, lease-shell is unavailable
+  for this deployment (no active lease, or no provider hostUri), and inject does not work
+  until it is back: a refused secret is better than a leaked one. Check
+  `just-akash status` and retry.
+- **`exec` over ssh fails with "input is not sent over ssh"** — stdin is a file or a pipe
+  with data in it. `exec` over ssh never sends input. To send secrets, use `inject` over
+  lease-shell. An open pipe with nothing in it only gets a warning, and data written to it
+  later is not sent.
+- **`connect` over ssh fails with "needs a terminal on stdin"** — stdin is a pipe, a file,
+  `/dev/null` or closed. `connect` over ssh runs only from a terminal. For automation, use
+  `exec` or `inject` over lease-shell.
+- **What ssh is still good for** — `exec` never sends input; `connect` sends what you type in
+  a terminal, to a host whose key can't be verified. That host also sees the `exec` command
+  text, and its output can't be trusted. Keep secrets out of both.
 - **`inject` fails with "the write was never confirmed"** — the payload was sent but
   the command's completion marker never came back. The file's state is unknown;
   retry (inject overwrites the whole file).
 
 ## `just connect` does nothing
 
-- **Not a TTY** — `connect` needs an interactive terminal (raw-mode full-duplex). It
-  can't be driven from a subprocess; use `exec`/`inject` for automation.
+- **Not a TTY** — `connect` needs an interactive terminal, over lease-shell (raw-mode
+  full-duplex) and over ssh. Use `exec`/`inject` for automation.
 - **Session dies after ~1h** — the interactive JWT is captured once and not refreshed
   (known; the streaming path does refresh). Reconnect.
 - **Windows** — lease-shell `connect` is POSIX-only; use `--transport ssh` or WSL2.
