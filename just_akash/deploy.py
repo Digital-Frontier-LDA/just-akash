@@ -52,11 +52,14 @@ from .api import (
     _extract_bid_price,
     _extract_dseq,
     _extract_gseq,
+    _extract_owner,
     _extract_provider,
 )
 from .charter import Charter
 from .deployment_receipt import (
     CREATE_CONFLICT_MARKER,
+    DeploymentReceipt,
+    artifact_identity,
     create_refused_line,
     credential_binding_for,
     mark_create_response_received,
@@ -65,6 +68,7 @@ from .deployment_receipt import (
     outcome_complete_line,
     prepare_receipt,
 )
+from .orphan_detect import MIN_CONFIRMATIONS
 from .owned_providers import OWNED_PROVIDERS, is_owned_provider
 from .provenance import (
     CHARTER_ID_RE,
@@ -89,6 +93,15 @@ logger = logging.getLogger("akash.deploy")
 # re-create (the issue-#19 re-deploy round), and both are the same run's residue. Hex so
 # it survives `_KEY_RE`'s charset and reads back through provenance.run_id_of.
 _RUN_ID = uuid.uuid4().hex[:12]
+
+# After an upstream timeout on create (#266): the least and the most we wait before reading
+# back whether it landed. A shorter retry_after does not shorten the wait: it says when to
+# retry, not that the create has settled, and one still in flight is in no listing yet.
+READ_BACK_DEFAULT_WAIT_S = 120
+READ_BACK_MAX_WAIT_S = 180
+# A DSEQ comes from the Console's clock, not ours. A deployment dated this much before the
+# request is still looked at, so a slow Console clock cannot hide a create that landed.
+READ_BACK_CLOCK_SKEW_S = 300
 
 
 def emit(code, level, message, **context):
@@ -587,6 +600,121 @@ def _report_suspected_orphans(client, since_epoch_s: float, run_id: str = "") ->
         )
         reported.append(dseq)
     return reported
+
+
+def _read_back_timed_out_create(
+    client,
+    error: AkashAPIError,
+    *,
+    since_epoch_s: float,
+    sdl_content: str,
+    receipt: DeploymentReceipt | None,
+) -> str | None:
+    """What a create that ended in an upstream timeout left behind (#266).
+
+    Returns the DSEQ of the one deployment proven to be this create's, or None when the
+    account provably holds nothing that could be. RAISES for everything in between, so a
+    caller cannot mistake "could not tell" for "nothing there" and pay twice. Closes nothing.
+
+    The chain's sources and the Console are all read, and a deployment any of them lists is
+    looked at. It is not this create's only when its group names, fixed at create, are
+    readable and differ from the submitted SDL's. It is this create's only when those names
+    match, carry THIS process's run id, it is no older than the request, and it holds no
+    lease; with a receipt, two chain sources must also agree on its groups.
+
+    Seeing nothing is weaker than seeing something: a chain source can lag, and the Console
+    can answer an empty page or another account's listing. So None also needs MIN_CONFIRMATIONS
+    chain sources whose latest block is newer than the end of the timed-out request, and a
+    Console that lists exactly the deployments they list. With AKASH_REST_URL pinned there is
+    one source, so absence cannot be proven.
+    """
+    timed_out_at = time.time()
+    expected = sorted(str(group["name"]) for group in artifact_identity(sdl_content)[0])
+    wait = min(max(error.retry_after or 0, READ_BACK_DEFAULT_WAIT_S), READ_BACK_MAX_WAIT_S)
+    _log(
+        logging.WARNING,
+        f"The create got an upstream timeout ({error_text(error)}). It may have landed: "
+        f"reading back in {wait}s, before anything else is sent.",
+    )
+    time.sleep(wait)
+
+    owner = receipt["expected_owner"] if receipt is not None else client.account_address()
+    if not is_canonical_akash_address(owner):
+        raise RuntimeError("the creating account could not be read")
+    leased: set[str] = set()
+
+    def dseqs_of(rows: list[dict]) -> set[str]:
+        dseqs: set[str] = set()
+        for row in rows:
+            if _extract_owner(row) not in (None, owner):
+                continue
+            dseq = str(_extract_dseq(row))
+            if not canonical_dseq(dseq):
+                raise RuntimeError("a listed deployment has no readable identity")
+            dseqs.add(dseq)
+            if row.get("leases") or row.get("lease"):
+                leased.add(dseq)
+        return dseqs
+
+    on_chain = [
+        (dseqs_of(rows), block_time)
+        for rows, block_time in chain.active_deployments_by_source(owner)
+    ]
+    if not on_chain:
+        raise RuntimeError("the chain listing could not be read")
+    console_rows = client.list_deployments(active_only=True)
+    on_console = dseqs_of(console_rows)
+    since_ms = int(since_epoch_s * 1000)
+    recent = {
+        dseq
+        for dseq in on_console.union(*(dseqs for dseqs, _ in on_chain))
+        if int(dseq) >= since_ms - READ_BACK_CLOCK_SKEW_S * 1000
+    }
+
+    matches: list[str] = []
+    unattributed = 0
+    for dseq in sorted(recent):
+        names = chain.deployment_group_names(owner, dseq)
+        if not names:
+            unattributed += 1
+        elif sorted(names) == expected:
+            matches.append(dseq)
+    if not matches and not unattributed:
+        current = [
+            dseqs
+            for dseqs, block_time in on_chain
+            if block_time is not None and block_time.timestamp() > timed_out_at
+        ]
+        if len(current) < MIN_CONFIRMATIONS:
+            raise RuntimeError(
+                f"nothing of ours is listed, but only {len(current)} of the "
+                f"{MIN_CONFIRMATIONS} chain sources needed to prove that are up to date"
+            )
+        if console_rows and not on_console:
+            raise RuntimeError("the Console listed only another account's deployments")
+        if any(dseqs != on_console for dseqs in current):
+            raise RuntimeError("the Console and the chain do not list the same deployments")
+        return None
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"{len(matches)} recent deployments match this SDL and {unattributed} could not "
+            "be attributed"
+        )
+    (match,) = matches
+    if (
+        not any(run_id_of(name) == _RUN_ID for name in expected)
+        or int(match) < since_ms
+        or match in leased
+        or (
+            receipt is not None
+            and chain.corroborated_deployment_group_population(
+                owner, match, receipt["group_population"]
+            )
+            != receipt["group_population"]
+        )
+    ):
+        raise RuntimeError("one recent deployment matches this SDL but is not proven to be ours")
+    return match
 
 
 def _fmt_price(bid) -> str:
@@ -1687,8 +1815,47 @@ def deploy(
     _create_started = time.time()
     if prepared_receipt is not None:
         prepared_receipt = mark_submitting(*prepared_receipt)
+    create_retried = False
     try:
-        deployment_response = client.create_deployment(sdl_content, deposit=create_deposit)
+        try:
+            deployment_response = client.create_deployment(sdl_content, deposit=create_deposit)
+        except AkashAPIError as timeout:
+            # ⛔ ONLY AN UPSTREAM TIMEOUT, AND ONLY BEHIND A READ-BACK (#266). A create is not
+            # idempotent: it is sent again once, and only when the read-back proved that the
+            # first one created nothing. Every other outcome fails below, as it always did.
+            if not timeout.is_upstream_timeout():
+                raise
+            try:
+                landed = _read_back_timed_out_create(
+                    client,
+                    timeout,
+                    since_epoch_s=_create_started,
+                    sdl_content=sdl_content,
+                    receipt=prepared_receipt[1] if prepared_receipt is not None else None,
+                )
+            except Exception as unproven:  # noqa: BLE001 — unknown is never a licence to re-send
+                _log(
+                    logging.WARNING,
+                    f"Read-back INCONCLUSIVE, so nothing is re-sent: {error_text(unproven)}",
+                )
+                raise timeout from None
+            if landed is not None:
+                _log(
+                    logging.WARNING,
+                    f"Read-back: the create LANDED as {display(landed, 'dseq')}. Continuing "
+                    "with it; nothing is re-sent.",
+                )
+                # No create response exists, so no manifest: the Console uses its own record.
+                deployment_response = {"dseq": landed}
+            else:
+                _log(
+                    logging.WARNING,
+                    "Read-back: the create did NOT land. Sending it once more, for the last time.",
+                )
+                create_retried = True
+                # The stale recovery would POST a third time.
+                recover_stale_on_conflict = False
+                deployment_response = client.create_deployment(sdl_content, deposit=create_deposit)
     except RuntimeError as e:
         if "already exists" in error_text(e).lower():
             # ⛔ #545: "already exists" proves neither that this create committed nor
@@ -1795,8 +1962,9 @@ def deploy(
                 # the measured counter-case: a PROXY TIMEOUT can land after the
                 # transaction committed (HTTP 500 at 103s). A blind retry on a
                 # non-idempotent create double-spends escrow on exactly the failure
-                # that is hardest to see. The orphan report below is the read-back
-                # that would have to come first.
+                # that is hardest to see. The one retry there is sits above, behind
+                # _read_back_timed_out_create; reaching here means it was not allowed,
+                # or was spent.
                 # ⛔ `is not None`, NOT TRUTHINESS. `retry_after: 0` is a legitimate
                 # value meaning "retry immediately", and truthiness makes it
                 # indistinguishable from the upstream having said nothing at all —
@@ -1806,13 +1974,15 @@ def deploy(
                 if e.retry_after is not None:
                     _log(
                         logging.ERROR,
-                        f"  upstream advertised retry_after={e.retry_after}s — NOT acted on "
-                        "automatically; a create is not idempotent and may already have "
-                        "landed. See the orphan report below before re-running.",
+                        f"  upstream advertised retry_after={e.retry_after}s — no further create "
+                        "is sent; a create is not idempotent and may already have landed. "
+                        "See the orphan report below before re-running.",
                     )
             else:
                 _log(logging.ERROR, f"Create deployment FAILED: {error_text(e)}")
-                report_create_refused(receipt_operation_id, e)
+                if not create_retried:
+                    # A refused retry says nothing about the first create, which timed out.
+                    report_create_refused(receipt_operation_id, e)
                 emit(
                     Code.DEPLOY_CREATE_FAILED,
                     "error",
@@ -2821,7 +2991,8 @@ def deploy(
     # retry runs out of open bids: close the order, re-create it, and lease
     # the first open allowlisted bid IMMEDIATELY (no phased patience — that
     # patience is what aged the first round past expiry).
-    redeployed = False
+    # A create already sent twice (#266) is not sent a third time from here.
+    redeployed = create_retried
     attempt = 0
     while True:
         attempt += 1

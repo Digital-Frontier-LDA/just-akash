@@ -28,6 +28,7 @@ from ._e2e import (
     resolve_tiers,
 )
 from .paid_create import (
+    PAID_CREATE_TIMEOUT_S,
     receipt_environment,
     receipt_identity,
     reconcile_receipt,
@@ -603,7 +604,9 @@ def main():
     deploy_started_at = time.time()
     try:
         r, timed_out = run_process_group(
-            ["just", "up", up_tag, up_backup], env={**os.environ, **receipt_env}, timeout=300
+            ["just", "up", up_tag, up_backup],
+            env={**os.environ, **receipt_env},
+            timeout=PAID_CREATE_TIMEOUT_S,
         )
         deploy_out, deploy_err, returncode = r.stdout, r.stderr, r.returncode
     except BaseException:
