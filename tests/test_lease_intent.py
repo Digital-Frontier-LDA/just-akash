@@ -905,7 +905,10 @@ RENEW_FAULTS_AND_OUTCOMES = [
         expect=(0, "NOTHING_TO_EXTEND", 1, "nothing to extend"),
     ),
     dict(
-        row="409 'must extend' at the cap with stale recorded hours: DUE_FOR_REPLACEMENT, not green",
+        row=(
+            "409 'must extend' at the cap with stale recorded hours: "
+            "DUE_FOR_REPLACEMENT, not green"
+        ),
         mode="enforce",
         age_h=2100,
         declared=2100.0,
