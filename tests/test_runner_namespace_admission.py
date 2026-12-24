@@ -709,7 +709,7 @@ _BUILD_SMOKE_STEP = (
 )
 _BUILD_AND_DEPLOY_STEP = 'docker build -t "$IMAGE" .\ndocker push "$IMAGE"'
 
-# The one line that every scan which does not refuse ends with.
+# The one line that a scan ends with, unless it refuses or its input is bad.
 _NOTHING_PROVEN = (
     "nothing proven: this scan only refuses early and the in-lease probe decides (not read: "
     "uses:, container:, services:, scripts, commands that are not simple and literal)"
@@ -773,12 +773,9 @@ _SIMPLE_LITERAL = [
     ("docker-compose -f prod.yaml up", "docker-compose"),
     ("podman-compose up", "podman-compose"),
     ("unshare -m true", "unshare"),
-    # by an absolute path, in quotes, after literal VAR=value words
+    # by an absolute path, in quotes
     ("/usr/bin/docker build .", "docker"),
     ('"docker" build .', "docker"),
-    ("FOO=1 podman build .", "podman"),
-    ("BUILD_ARGS='a b' podman build .", "podman"),
-    ("A='x y'z B=\"p q\"r docker build .", "docker"),
     # quoted text is literal, whatever it holds
     ("docker run 'a; b' \"c | d\"", "docker"),
 ]
@@ -840,6 +837,11 @@ _ADDITIONS = [
     "@ ${{ inputs.x }}",
     "@ '${{ inputs.x }}'",
     "${{ inputs.sudo }} @",
+    # an assignment in front
+    "A=1 @",
+    "PATH=/x @",
+    'BUILD_ARGS="a b" @',
+    "A='x y'z B=\"p q\"r @",
     # a launcher
     "sudo @",
     "sudo -u root @",
@@ -944,6 +946,10 @@ class TestTheOneRule:
 # Every input of the read rounds, and of the tables written for them, that is not a
 # simple literal tool command.
 _READ_INPUTS = [
+    # literal assignments before the command
+    "FOO=1 podman build .",
+    "BUILD_ARGS='a b' podman build .",
+    "A='x y'z B=\"p q\"r docker build .",
     # quoted and partly quoted assignments before the command
     'IMAGE="$REPO":latest docker build .',
     'PATH="$HOME/bin":$PATH docker build .',
@@ -1385,9 +1391,7 @@ class TestShellKey:
 
 
 class TestScanWorkflow:
-    @pytest.mark.parametrize(
-        "cmd", ["docker build .", "FOO=1 podman build .", "buildah bud -t app ."]
-    )
+    @pytest.mark.parametrize("cmd", ["docker build .", "podman build .", "buildah bud -t app ."])
     def test_a_first_word_tool_refuses_without_a_declaration_and_admits_with_it(self, cmd):
         text = _wf(cmd)
         scan = rna.scan_workflow(text)
@@ -1704,30 +1708,49 @@ _DOCKER_JOB = _wf("docker build .")
 
 
 class TestUnusableText:
-    """A text past a bound, or not a workflow, is not read: the docker job in it,
-    refused on its own, is not found."""
+    """A text that is not a workflow is bad input, exit 2. A workflow past a bound
+    is not read: the docker job in it, refused on its own, is not found."""
 
     def test_the_docker_job_alone_is_refused(self):
         assert rna.scan_workflow(_DOCKER_JOB).refused
 
     @pytest.mark.parametrize(
-        "text",
+        ("text", "reason"),
         [
-            "",
-            "   \n",
-            "just a string",
-            "- a\n- b\n",
-            "on: {}\n",
-            "jobs: [unclosed",
-            "jobs:\n  work: 42\n",
-            "x: 2026-13-45\n",
+            ("", "no 'jobs' mapping"),
+            ("   \n", "no 'jobs' mapping"),
+            ("just a string", "no 'jobs' mapping"),
+            ("- a\n- b\n", "no 'jobs' mapping"),
+            ("on: {}\n", "no 'jobs' mapping"),
+            ("jobs: [unclosed", "not valid YAML"),
         ],
     )
-    def test_unusable_text_proves_nothing(self, monkeypatch, capsys, text):
-        _assert_nothing_proven(monkeypatch, capsys, text)
+    def test_a_text_that_is_no_workflow_is_bad_input(self, monkeypatch, capsys, text, reason):
+        assert _scan_cli(monkeypatch, text) == 2
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert err.startswith("bad input: ")
+        assert reason in err
+        assert len(err.splitlines()) == 1
 
-    def test_no_text_has_no_finding(self):
-        assert rna.scan_workflow(None).findings == ()
+    def test_no_text_is_bad_input(self):
+        scan = rna.scan_workflow(None)
+        assert not scan.refused
+        assert scan.bad_input == "no readable workflow file text was given"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "jobs:\n  work: 42\n",
+            # valid YAML that the loader cannot build, or that is past a bound
+            "x: 2026-13-45\n" + _DOCKER_JOB,
+            "a: &x {b: 1}\nm: {<<: [*x, *x]}\n" + _DOCKER_JOB,
+            "a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n" + _DOCKER_JOB,
+            _DOCKER_JOB + "x: " + "[" * 150 + "]" * 150 + "\n",
+        ],
+    )
+    def test_a_valid_text_that_is_not_read_proves_nothing(self, monkeypatch, capsys, text):
+        _assert_nothing_proven(monkeypatch, capsys, text)
 
     def test_merge_keys_are_refused_before_any_expansion(self):
         text = "a: &x {b: 1, c: 2}\nm: {<<: [*x, *x]}\n"
@@ -1923,19 +1946,33 @@ class TestCli:
         monkeypatch.setenv(rna.WORKFLOW_TEXT_ENV, _wf("docker build ."))
         assert rna.main(["--workflow-path", ".github/workflows/ci.yaml"]) == rna.REFUSAL_EXIT
 
-    def test_workflow_mode_without_a_readable_text_proves_nothing(
-        self, tmp_path, capsys, monkeypatch
+    @pytest.mark.parametrize(
+        ("path", "text_file", "reason"),
+        [
+            (None, "good.yml", "workflow path: no path given"),
+            (".github/workflows/../../etc/passwd", "good.yml", "workflow path: the path contains"),
+            (".github/workflows/ci.yml", None, "no readable workflow file text was given"),
+            (".github/workflows/ci.yml", "missing.yml", "no readable workflow file text"),
+            (".github/workflows/ci.yml", "latin1.yml", "no readable workflow file text"),
+        ],
+    )
+    def test_workflow_mode_with_an_unusable_path_or_file_is_bad_input(
+        self, tmp_path, capsys, monkeypatch, path, text_file, reason
     ):
         monkeypatch.delenv(rna.DECLARES_NEEDS_ENV, raising=False)
         monkeypatch.delenv(rna.WORKFLOW_TEXT_ENV, raising=False)
-        good = ["--workflow-path", ".github/workflows/ci.yml"]
-        assert rna.main([]) == 0
-        assert rna.main(["--workflow-path", ".github/workflows/../../etc/passwd"]) == 0
-        assert rna.main(good) == 0
-        assert rna.main([*good, "--workflow-text-file", str(tmp_path / "no-such-file")]) == 0
-        monkeypatch.setenv(rna.WORKFLOW_TEXT_ENV, "jobs: [unclosed")
-        assert rna.main(good) == 0
-        assert capsys.readouterr().out.splitlines() == [_NOTHING_PROVEN] * 5
+        (tmp_path / "good.yml").write_text(_wf("docker build ."), encoding="utf-8")
+        (tmp_path / "latin1.yml").write_bytes(b"# caf\xe9\n" + _wf("docker build .").encode())
+        args = ["--workflow-path", path] if path else []
+        if text_file:
+            args += ["--workflow-text-file", str(tmp_path / text_file)]
+        assert rna.main(args) == 2
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert err.startswith(f"bad input: {reason}")
+        assert len(err.splitlines()) == 1
+        # The reason names the shape, never the path itself.
+        assert "passwd" not in err
 
     def test_the_exit_codes_are_distinct(self):
         codes = [0, rna.BAD_INPUT_EXIT, rna.REFUSAL_EXIT, rna.NOTHING_CHECKED_EXIT]
