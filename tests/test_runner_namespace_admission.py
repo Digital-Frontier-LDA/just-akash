@@ -30,8 +30,10 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from just_akash import runner_namespace_admission as rna
+from just_akash import runner_needs
 
 
 def _wf(*run_lines: str) -> str:
@@ -159,13 +161,13 @@ class TestCheckDeclared:
         decision = rna.check_declared(["widgets"])
         assert not decision.admitted
         assert "unknown need 'widgets'" in decision.reason
-        for name in rna.KNOWN_NEEDS:
+        for name in runner_needs.KNOWN_NEEDS:
             assert name in decision.reason
 
     def test_every_need_the_pool_cannot_give_refuses_today(self):
         # The pool can give none of the namespace and device needs today.
-        for name in rna.KNOWN_NEEDS:
-            if name in rna.POOL_CAN_GIVE:
+        for name in runner_needs.KNOWN_NEEDS:
+            if name in runner_needs.POOL_CAN_GIVE:
                 continue
             decision = rna.check_declared([name])
             assert not decision.admitted, name
@@ -201,7 +203,7 @@ class TestCheckDeclared:
         assert bad in decision.reason
 
     def test_a_need_the_pool_can_give_admits(self, monkeypatch):
-        monkeypatch.setattr(rna, "POOL_CAN_GIVE", frozenset({"kvm"}))
+        monkeypatch.setattr(runner_needs, "POOL_CAN_GIVE", frozenset({"kvm"}))
         assert rna.check_declared(["kvm"]).admitted
         decision = rna.check_declared(["kvm", "fuse"])
         assert not decision.admitted
@@ -215,8 +217,12 @@ class TestParseAmount:
         assert rna.parse_amount("256M") == 256 * 1024**2
         assert rna.parse_amount("1M") == 1024**2
 
+    def test_gi_and_mi_are_the_same_amounts(self):
+        assert rna.parse_amount("8Gi") == rna.parse_amount("8G")
+        assert rna.parse_amount("256Mi") == rna.parse_amount("256M")
+
     @pytest.mark.parametrize(
-        "bad", ["", "lots", "0G", "0M", "8", "8K", "8k", "-8G", "1.5G", "G", "GB", "8 G"]
+        "bad", ["", "lots", "0G", "0M", "8", "8K", "8k", "-8G", "1.5G", "G", "GB", "8 G", "8GiB"]
     )
     def test_everything_else_is_none(self, bad):
         assert rna.parse_amount(bad) is None
@@ -571,7 +577,7 @@ class TestProbeCli:
         assert code == rna.BAD_INPUT_EXIT
         err = capsys.readouterr().err
         assert "unknown need 'widgets'" in err
-        for name in rna.KNOWN_NEEDS:
+        for name in runner_needs.KNOWN_NEEDS:
             assert name in err
 
     def test_a_need_without_a_direct_check_is_missing(self, probe_env, capsys):
@@ -633,6 +639,13 @@ class TestLeaseStorage:
         code = rna.main(["probe", "--require", "disk:200G"])
         assert code == rna.REFUSAL_EXIT
         assert "missing: disk:200G" in capsys.readouterr().err
+
+    def test_the_pools_own_way_to_write_the_size_is_read(self, probe_env, capsys):
+        # The pool's storage input is written 30Gi.
+        probe_env.state["disk"] = 500 * 1024**3
+        code = rna.main(["probe", "--require", "disk:20Gi", "--lease-storage", "30Gi"])
+        assert code == 0
+        assert "have disk:20Gi" in capsys.readouterr().out
 
     def test_disk_is_missing_without_a_lease_storage(self, probe_env, capsys, monkeypatch):
         monkeypatch.delenv(rna.LEASE_STORAGE_ENV, raising=False)
@@ -771,10 +784,10 @@ class TestTheTwoCallerJobsFromTheIncident:
 
     def test_docker_build_with_a_variable_image_name_is_refused(self, monkeypatch, capsys):
         # The original incident, GA D-20261224-143: 'docker build -t "$IMAGE" .'. The
-        # refusal names the tool, the line and the way to declare it.
+        # refusal names the tool, the line and the remedy.
         assert _scan_cli(monkeypatch, self._deploy()) == 3
         err = capsys.readouterr().err
-        for named in ("'work' step 1 line 5: 'docker'", "declare it (RUNNER_POOL_DECLARES_NEEDS)"):
+        for named in ("'work' step 1 line 5: 'docker'", "run it on ubuntu-latest"):
             assert named in err
 
     def test_the_needs_the_pool_cannot_give_refuse_at_check_declared_and_the_scan(self):
@@ -1740,7 +1753,10 @@ class TestScanWorkflow:
         assert "'work'" in message
         assert "step 1" in message
         assert "line 4" in message
-        assert "declare it (RUNNER_POOL_DECLARES_NEEDS) or run it on ubuntu-latest" in message
+        assert "run it on ubuntu-latest" in message
+        # Declaring the need is refused as well, so it is never offered as a remedy.
+        assert "declaring the need does not change that" in message
+        assert "declare it" not in message
 
     def test_printed_job_ids_escape_control_chars(self):
         text = 'jobs:\n  "work\\n2":\n    steps:\n      - run: docker build -t app .\n'
@@ -1984,11 +2000,18 @@ class TestScanBounds:
 
 
 _DOCKER_JOB = _wf("docker build .")
+# Every way to write a merge key.
+_MERGE_KEYS = (
+    "a: &x {b: 1}\nm: {<<: [*x, *x]}\n",
+    "a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n",
+    "a: &x {b: 1}\nm:\n  ? << # key\n  : [*x, *x]\n",
+)
 
 
 class TestUnusableText:
-    """A text that is not a workflow is bad input, exit 2. A workflow past a bound
-    is not read: the docker job in it, refused on its own, is not found."""
+    """A text that is not a workflow, or that the loader cannot build, is bad input,
+    exit 2. A workflow past a bound is not read: the docker job in it, refused on its
+    own, is not found."""
 
     def test_the_docker_job_alone_is_refused(self):
         assert rna.scan_workflow(_DOCKER_JOB).refused
@@ -2002,6 +2025,14 @@ class TestUnusableText:
             ("- a\n- b\n", "no 'jobs' mapping"),
             ("on: {}\n", "no 'jobs' mapping"),
             ("jobs: [unclosed", "not valid YAML"),
+            # valid YAML that the loader refuses or cannot build
+            ("x: 2026-13-45\n" + _DOCKER_JOB, "could not be loaded (ValueError)"),
+            *((merge + _DOCKER_JOB, "has a YAML merge key") for merge in _MERGE_KEYS),
+            (
+                "x: &base\n  timeout-minutes: 5\n"
+                + _DOCKER_JOB.replace("  work:\n", "  work:\n    <<: *base\n"),
+                "has a YAML merge key",
+            ),
         ],
     )
     def test_a_text_that_is_no_workflow_is_bad_input(self, monkeypatch, capsys, text, reason):
@@ -2021,33 +2052,34 @@ class TestUnusableText:
         "text",
         [
             "jobs:\n  work: 42\n",
-            # valid YAML that the loader cannot build, or that is past a bound
-            "x: 2026-13-45\n" + _DOCKER_JOB,
-            "a: &x {b: 1}\nm: {<<: [*x, *x]}\n" + _DOCKER_JOB,
-            "a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n" + _DOCKER_JOB,
+            # past a bound
             _DOCKER_JOB + "x: " + "[" * 150 + "]" * 150 + "\n",
         ],
     )
     def test_a_valid_text_that_is_not_read_proves_nothing(self, monkeypatch, capsys, text):
         _assert_nothing_proven(monkeypatch, capsys, text)
 
-    def test_merge_keys_are_refused_before_any_expansion(self):
-        text = "a: &x {b: 1, c: 2}\nm: {<<: [*x, *x]}\n"
-        assert rna.scan_workflow(text + _DOCKER_JOB).findings == ()
+    @pytest.mark.parametrize("merge", _MERGE_KEYS)
+    def test_a_merge_key_is_refused_before_any_expansion(self, monkeypatch, merge):
+        # SafeLoader's own flatten_mapping does the expansion: no merge key may reach it.
+        reached: list[str] = []
+        expand = yaml.SafeLoader.flatten_mapping
 
-    def test_an_explicit_merge_tag_is_refused_before_any_expansion(self):
-        # '!!merge' (and '? <<') carry no '<<' the text could spell out for a
-        # regex; the loader itself must refuse the merge key node.
-        text = "a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n"
-        assert rna._MERGE_KEY_RE.search(text) is None
-        assert rna.scan_workflow(text + _DOCKER_JOB).findings == ()
+        def spy(loader, node):
+            reached.extend(key.tag for key, _value in node.value)
+            return expand(loader, node)
 
-    def test_an_explicit_key_merge_key_is_refused(self):
-        # The comment keeps the ':' away from the '<<', so the text regex does
-        # not see a merge key and only the loader can refuse it.
-        text = "a: &x {b: 1}\nm:\n  ? << # key\n  : [*x, *x]\n"
-        assert rna._MERGE_KEY_RE.search(text) is None
-        assert rna.scan_workflow(text + _DOCKER_JOB).findings == ()
+        monkeypatch.setattr(yaml.SafeLoader, "flatten_mapping", spy)
+        assert rna.scan_workflow(merge + _DOCKER_JOB).findings == ()
+        assert reached
+        assert "tag:yaml.org,2002:merge" not in reached
+
+    @pytest.mark.parametrize(
+        "text",
+        ["# <<: in a comment\n" + _DOCKER_JOB, _block_wf("docker build .\necho '<<: x'")],
+    )
+    def test_a_text_that_only_looks_like_a_merge_key_is_read(self, monkeypatch, text):
+        assert _scan_cli(monkeypatch, text) == 3
 
     def test_a_non_string_job_id_is_kept_and_other_findings_survive(self):
         # 4000 hex digits parse as a giant int; the id prints as str() cut to
@@ -2156,7 +2188,8 @@ class TestCli:
         err = capsys.readouterr().err
         assert "REFUSED at admission" in err
         assert "'work'" in err
-        assert "declare it (RUNNER_POOL_DECLARES_NEEDS) or run it on ubuntu-latest" in err
+        assert "run it on ubuntu-latest" in err
+        assert "declare it" not in err
         assert out.read_text() == "failure_reason=" + "JOB_REQUIRES_NAMESPACES\n"
 
     def test_workflow_mode_an_impossible_declaration_refuses(self, tmp_path, capsys, monkeypatch):

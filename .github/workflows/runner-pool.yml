@@ -241,6 +241,17 @@ on:
         required: false
         type: string
         default: '30Gi'
+      job-needs:
+        description: >-
+          OPTIONAL. What each job on this pool needs from its runner: a JSON map from job id
+          to needs, such as {"build": "memory:4Gi,disk:20Gi,exec-tmp"}. Checked before any
+          lease. A malformed map, a need the pool can't give, or more memory or disk than each
+          runner has fails the pool job with nothing deployed (JOB_NEEDS_REFUSED). Empty
+          refuses nothing: the log says that nothing was declared and nothing was checked.
+          The check reads the map only; it tests nothing on a runner.
+        required: false
+        type: string
+        default: ''
       ephemeral:
         description: >-
           true de-registers each replica after one job. false keeps a shared pool alive
@@ -422,7 +433,7 @@ on:
           DEPLOY_CREATE_ORPHAN_SUSPECTED, NO_DSEQ_RETURNED, LEASE_CREATE_FAILED,
           REDEPLOY_FAILED, SDL_ERROR, CONFIG_ERROR, CHARTER_MISSING,
           CHARTER_POST_FAILED, CHARTER_DEPOSIT_FAILED, CHARTER_BIND_FAILED,
-          LEASE_DOWN, EXEC_EXIT_CODE_UNKNOWN — or
+          LEASE_DOWN, EXEC_EXIT_CODE_UNKNOWN, JOB_NEEDS_REFUSED — or
           empty on success.
           Each implies a different remedy, which is why they are not collapsed into "infra".
 
@@ -511,11 +522,11 @@ jobs:
     timeout-minutes: 120
     outputs:
       dseq: ${{ steps.provision.outputs.dseq }}
-      deployment_outcome: ${{ steps.provision.outputs.deployment_outcome || steps.public_profile.outputs.deployment_outcome || steps.private_profile.outputs.deployment_outcome || (steps.pat.outputs.native_pre_create_refused == 'true' && 'no-deployment' || '') }}
+      deployment_outcome: ${{ steps.provision.outputs.deployment_outcome || steps.public_profile.outputs.deployment_outcome || steps.private_profile.outputs.deployment_outcome || steps.job_needs.outputs.deployment_outcome || (steps.pat.outputs.native_pre_create_refused == 'true' && 'no-deployment' || '') }}
       create_ambiguous: ${{ steps.provision.outputs.create_ambiguous }}
       provision_healthy: ${{ steps.provision.outputs.provision_healthy }}
       runners_online: ${{ steps.provision.outputs.runners_online }}
-      failure_reason: ${{ steps.pat.outputs.failure_reason || steps.provision.outputs.failure_reason || steps.public_profile.outputs.failure_reason || steps.private_profile.outputs.failure_reason || steps.candidates.outputs.failure_reason }}
+      failure_reason: ${{ steps.pat.outputs.failure_reason || steps.provision.outputs.failure_reason || steps.public_profile.outputs.failure_reason || steps.private_profile.outputs.failure_reason || steps.job_needs.outputs.failure_reason || steps.candidates.outputs.failure_reason }}
       wallet_free_usd: ${{ steps.provision.outputs.wallet_free_usd }}
       runner_hosts_proven: ${{ steps.candidates.outputs.proven_hosts }}
       wallet_index: 'deprecated'
@@ -879,6 +890,21 @@ jobs:
             exit 1
           fi
           echo "runner PAT valid for ${ORG}"
+
+      # After the PAT preflight, which must precede every outcome writer, and before anything
+      # that leads to a lease. A check that can't run is a refusal too.
+      - name: Check the declared job needs before any lease
+        id: job_needs
+        env:
+          JOB_NEEDS: ${{ inputs.job-needs }}
+          POOL_MEMORY: ${{ inputs.memory }}
+          POOL_STORAGE: ${{ inputs.storage }}
+        run: |
+          if ! python3 -m just_akash.runner_needs; then
+            echo "deployment_outcome=no-deployment" >> "$GITHUB_OUTPUT"
+            echo "failure_reason=JOB_NEEDS_REFUSED" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
 
       - name: Validate the fixed public BB runner profile before any private preparation
         id: public_profile
