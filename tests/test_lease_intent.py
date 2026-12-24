@@ -1030,7 +1030,7 @@ RENEW_ONE_CROSS = [
 ]
 
 
-def _renew_one_lease(fake: "Fake", age_h: float) -> None:
+def _renew_one_lease(fake: Fake, age_h: float) -> None:
     """One canary lease at the given age, for the RENEW_ONE_CROSS table.
 
     BLOCK_TIME_S (5.883 s) does not divide the hour, so the truncated block delta
