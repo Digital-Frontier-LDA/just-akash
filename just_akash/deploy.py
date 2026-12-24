@@ -1212,6 +1212,7 @@ def _prepare_sdl_content(
     image: str | None = None,
     env_vars: list[str] | None = None,
     run_id: str | None = _RUN_ID,
+    read_into: list[str] | None = None,
 ) -> str:
     """Read, validate, and apply image/SSH-key/env overrides to an SDL file.
 
@@ -1222,6 +1223,9 @@ def _prepare_sdl_content(
     update() passes None: the run that matters is the one already on chain, which
     ``_restamp_run_for_update`` reads back. Stamping THIS process's fresh id there named a
     group the chain never had (openmix-me5w).
+
+    ``read_into``, if given, is filled with the text as read from the file, before any
+    transform, so the caller can check it against the text that gets submitted.
     """
     _log(logging.INFO, f"Reading SDL from {sdl_path}")
     sdl_path_obj = Path(sdl_path)
@@ -1230,6 +1234,8 @@ def _prepare_sdl_content(
 
     with open(sdl_path_obj) as f:
         sdl_content = f.read()
+    if read_into is not None:
+        read_into.append(sdl_content)
     protect_content(sdl_content)
     _log(logging.DEBUG, f"SDL content length: {len(sdl_content)} bytes")
 
@@ -3340,6 +3346,8 @@ def _sealed_references(sdl_content: str) -> tuple[set[str], set[str]]:
 
 
 _B64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+#: Algorithms that do not wrap a key: the encrypted key part of their compact JWE is empty.
+_DIRECT_KEY_ALGOS = frozenset({"dir", "ECDH-ES"})
 
 
 def _check_seal(seal: object, sdl_content: str) -> str:
@@ -3347,9 +3355,9 @@ def _check_seal(seal: object, sdl_content: str) -> str:
 
     The structure is checked, not the encryption: five parts, each base64url, with a
     header that decodes to a JSON object naming an ``alg`` and an ``enc``. The encrypted
-    key part may be empty where the algorithm does not wrap one (``dir``). The header's
-    ``sdlHash`` is optional, as it is for the Console: the base64url SHA-256 of the exact
-    SDL text submitted."""
+    key part may be empty where the algorithm does not wrap one (``dir``, or direct key
+    agreement such as ``ECDH-ES``). The header's ``sdlHash`` is optional, as it is for
+    the Console: the base64url SHA-256 of the exact SDL text submitted."""
     if not isinstance(seal, str):
         raise RuntimeError(SEALED_NOT_A_JWE)
     parts = seal.split(".")
@@ -3361,7 +3369,10 @@ def _check_seal(seal: object, sdl_content: str) -> str:
         header = None
     if not isinstance(header, dict) or "alg" not in header or "enc" not in header:
         raise RuntimeError(SEALED_NOT_A_JWE)
-    if any(i != 1 or header["alg"] != "dir" for i, part in enumerate(parts) if not part):
+    if any(
+        i != 1 or header["alg"] not in _DIRECT_KEY_ALGOS for i, part in enumerate(parts)
+        if not part
+    ):
         raise RuntimeError(SEALED_NOT_A_JWE)
     digest = base64.urlsafe_b64encode(hashlib.sha256(sdl_content.encode()).digest())
     if header.get("sdlHash") not in (None, digest.rstrip(b"=").decode()):
@@ -3417,14 +3428,19 @@ def update(
 
     # Step 1: Read + validate + transform SDL (identical to deploy).
     _log(logging.INFO, "STEP 1: Preparing SDL")
-    sdl_content = _prepare_sdl_content(sdl_path, image=image, env_vars=env_vars, run_id=None)
+    read: list[str] = []
+    sdl_content = _prepare_sdl_content(
+        sdl_path, image=image, env_vars=env_vars, run_id=None, read_into=read
+    )
     names = set(sealed_names or ())
     if sealed_secrets is not None:
-        # The same text that gets submitted: an --env value has already replaced the
-        # reference in it, and a second read of the file could disagree with it.
-        references, variables = _sealed_references(sdl_content)
+        # The conflict check sees the text as read, before any --env value replaced a
+        # reference in it, so a value that takes a sealed reference's place is refused.
+        # The coverage check sees the prepared text, the text that gets submitted.
+        _, variables = _sealed_references(read[0])
         if {var.partition("=")[0] for var in env_vars or ()} & (names | variables):
             raise RuntimeError(SEALED_ENV_CONFLICT)
+        references, _ = _sealed_references(sdl_content)
         if not references <= names:
             raise RuntimeError(SEALED_NAME_UNLISTED)
     sdl_content = _restamp_charter_for_update(client, str(dseq), sdl_content, charter_id)
