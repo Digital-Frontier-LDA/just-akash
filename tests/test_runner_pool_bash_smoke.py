@@ -178,16 +178,17 @@ def assignment_probe(run: str, fail_open: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def test_the_pool_job_exposes_eleven_run_blocks() -> None:
+def test_the_pool_job_exposes_twelve_run_blocks() -> None:
     """The smoke layers only matter against the full set. A walk that found a
     fragment of clean blocks would pass and pin nothing."""
     labels = [label for label, _ in run_blocks()]
-    assert len(labels) == 11, f"expected 11 run: blocks, saw {len(labels)}: {labels}"
+    assert len(labels) == 12, f"expected 12 run: blocks, saw {len(labels)}: {labels}"
+    assert "pool/job_needs" in labels, f"the job-needs check left the walk: {labels}"
     assert len(set(labels)) == len(labels), f"step labels must be unique: {labels}"
 
 
 def test_every_rendered_run_block_passes_bash_n(tmp_path: Path) -> None:
-    """Layer 1: all eleven blocks must parse under bash after the YAML
+    """Layer 1: all twelve blocks must parse under bash after the YAML
     dedent. This is the live-workflow check for the defect 1 class —
     re-embedding a helper as a body-column heredoc swallows the block to
     EOF and lands here, not in the 12-scenario harness where the symptom
@@ -196,6 +197,35 @@ def test_every_rendered_run_block_passes_bash_n(tmp_path: Path) -> None:
     for i, (label, script) in enumerate(run_blocks(), start=1):
         proc = bash_n(bash, script, tmp_path, f"block-{i:02d}.sh")
         assert not layer1_rejects(proc), f"step {label!r} does not parse: {proc.stderr}"
+
+
+def test_the_job_needs_block_reports_a_failed_check_under_set_e(tmp_path: Path) -> None:
+    """The block's own check fails here (`python3` is a stub that exits 1). Under
+    `bash -e` the block must still write both outcome lines before it stops, or the
+    rollback teardown sees no outcome and holds."""
+    bash = modern_bash()
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    stub = stubs / "python3"
+    stub.write_text(UV_STUB, encoding="utf-8")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    output = tmp_path / "output"
+    proc = subprocess.run(
+        [bash, "-e", "-c", dict(run_blocks())["pool/job_needs"]],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        timeout=30,
+        env={
+            "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(output),
+        },
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert output.read_text(encoding="utf-8").splitlines() == [
+        "deployment_outcome=no-deployment",
+        "failure_reason=JOB_NEEDS_REFUSED",
+    ]
 
 
 def test_an_indented_top_level_heredoc_terminator_fails_layer_1(tmp_path: Path) -> None:

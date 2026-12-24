@@ -2002,8 +2002,9 @@ _DOCKER_JOB = _wf("docker build .")
 
 
 class TestUnusableText:
-    """A text that is not a workflow is bad input, exit 2. A workflow past a bound
-    is not read: the docker job in it, refused on its own, is not found."""
+    """A text that is not a workflow, or that the loader cannot build, is bad input,
+    exit 2. A workflow past a bound is not read: the docker job in it, refused on its
+    own, is not found."""
 
     def test_the_docker_job_alone_is_refused(self):
         assert rna.scan_workflow(_DOCKER_JOB).refused
@@ -2017,6 +2018,16 @@ class TestUnusableText:
             ("- a\n- b\n", "no 'jobs' mapping"),
             ("on: {}\n", "no 'jobs' mapping"),
             ("jobs: [unclosed", "not valid YAML"),
+            # valid YAML that the loader refuses or cannot build
+            ("x: 2026-13-45\n" + _DOCKER_JOB, "could not be loaded (ValueError)"),
+            (
+                "a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n" + _DOCKER_JOB,
+                "could not be loaded (ValueError)",
+            ),
+            (
+                "a: &x {b: 1}\nm:\n  ? << # key\n  : [*x, *x]\n" + _DOCKER_JOB,
+                "could not be loaded (ValueError)",
+            ),
         ],
     )
     def test_a_text_that_is_no_workflow_is_bad_input(self, monkeypatch, capsys, text, reason):
@@ -2036,10 +2047,8 @@ class TestUnusableText:
         "text",
         [
             "jobs:\n  work: 42\n",
-            # valid YAML that the loader cannot build, or that is past a bound
-            "x: 2026-13-45\n" + _DOCKER_JOB,
+            # past a bound; '<<:' is matched in the text, where it may be part of a script
             "a: &x {b: 1}\nm: {<<: [*x, *x]}\n" + _DOCKER_JOB,
-            "a: &x {b: 1}\nm: {!!merge _: [*x, *x]}\n" + _DOCKER_JOB,
             _DOCKER_JOB + "x: " + "[" * 150 + "]" * 150 + "\n",
         ],
     )
