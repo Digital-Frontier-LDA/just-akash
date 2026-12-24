@@ -54,9 +54,8 @@ MAX_YAML_NESTING_DEPTH = 100
 #: huge one: steps visited (run or not) and characters of run text scanned.
 MAX_SCAN_STEPS = 10_000
 MAX_SCAN_CHARS = 2_000_000
-#: A runs-on with more labels, or a longer label, is not "hosted": it is scanned.
+#: A runs-on with more labels is not "hosted": it is scanned.
 MAX_HOSTED_LABELS = 20
-MAX_HOSTED_LABEL_CHARS = 100
 #: Total raw lines the line lookup may read in one scan; past it a finding's line is 0.
 MAX_LINE_LOOKUP_LINES = 2_000_000
 #: The env var carrying the lease's storage size to the probe, alongside
@@ -111,8 +110,8 @@ KVM_DEVICE = "/dev/kvm"
 FUSE_DEVICE = "/dev/fuse"
 DOCKER_SOCKET = "/var/run/docker.sock"
 PROBE_TIMEOUT_S = 5.0
-#: The fixed name of the tiny script the exec-tmp check writes into TMPDIR,
-#: runs with a short timeout, and deletes again.
+#: The name prefix of the tiny script the exec-tmp check writes into TMPDIR,
+#: runs with a short timeout, and deletes again; each probe adds its own suffix.
 EXEC_TMP_SCRIPT = "rna-probe-exec-tmp"
 
 
@@ -331,14 +330,14 @@ def _tmpdir_executable(tmpdir: str) -> bool:
     a noexec mount): a tiny executable shell script is written into TMPDIR,
     run with a short timeout, and deleted. Any error — a noexec mount, a
     missing interpreter, a non-zero exit, a timeout — reads as absent."""
-    script = os.path.join(tmpdir, EXEC_TMP_SCRIPT)
-    created = False
+    script = None
     try:
-        # O_EXCL + O_NOFOLLOW: never write through a file or symlink that is
-        # already there (a shared TMPDIR); it reads as absent instead.
-        fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
-        created = True
+        # mkstemp: a new name per probe, so a leftover script blocks no later
+        # one, created exclusively, so a file or symlink that is already there
+        # (a shared TMPDIR) is never written through.
+        fd, script = tempfile.mkstemp(prefix=f"{EXEC_TMP_SCRIPT}-", dir=tmpdir)
         with os.fdopen(fd, "w", encoding="ascii") as fh:
+            os.fchmod(fh.fileno(), 0o700)
             fh.write("#!/bin/sh\nexit 0\n")
         proc = subprocess.run(  # noqa: S603 - a fixed script, no shell
             [script],  # noqa: S607 - the runner's own TMPDIR
@@ -350,7 +349,7 @@ def _tmpdir_executable(tmpdir: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     finally:
-        if created:
+        if script is not None:
             with contextlib.suppress(OSError):
                 os.unlink(script)
     return proc.returncode == 0
@@ -558,6 +557,38 @@ def _step_texts(step: object) -> tuple[str, ...]:
     return ()
 
 
+def _step_items(step: object) -> int:
+    """What one step adds to the step cap: the entries of a `run` or
+    `command` list and of `with`, and at least 1."""
+    if not isinstance(step, dict):
+        return 1
+    values = (step.get("run"), step.get("command"), step.get("with"))
+    return max(1, sum(len(value) for value in values if isinstance(value, (list, dict))))
+
+
+def _step_unreadable(step: object) -> bool:
+    """True when a step holds something this scan cannot read as text: a step
+    that is neither a string nor a mapping, a `run` or `command` that is not
+    a string or a list of strings, or a `with` that is not a mapping of plain
+    scalars (GitHub passes a number or a boolean input as a string)."""
+    if isinstance(step, str):
+        return False
+    if not isinstance(step, dict):
+        return True
+    for key in ("run", "command"):
+        if key in step:
+            value = step[key]
+            items = value if isinstance(value, list) else [value]
+            if not all(isinstance(item, str) for item in items):
+                return True
+    if "with" not in step:
+        return False
+    inputs = step["with"]
+    return not isinstance(inputs, dict) or not all(
+        value is None or isinstance(value, (str, int, float)) for value in inputs.values()
+    )
+
+
 def _line_of(raw_lines: list[str], text: str, after: int, budget: list[int]) -> int:
     """The 1-based line where this run text starts (0 when not found, or when
     the scan's total lookup budget, budget[0] lines, is spent)."""
@@ -586,23 +617,39 @@ def _job_label(job_id: object) -> str:
     return text[:80]
 
 
-#: GitHub-hosted label families: a job only on these never runs on the pool.
-_HOSTED_LABEL = re.compile(r"(ubuntu|windows|macos)-[A-Za-z0-9._-]+")
+#: GitHub's exact hosted label names: a job only on these never runs on the
+#: pool. Any other label is scanned, since the pool registers whatever label
+#: its caller gives ('ubuntu-foo' included); so is a hosted name not listed yet.
+GITHUB_HOSTED_LABELS: frozenset[str] = frozenset(
+    {
+        "ubuntu-latest",
+        "ubuntu-24.04",
+        "ubuntu-22.04",
+        "ubuntu-24.04-arm",
+        "ubuntu-22.04-arm",
+        "windows-latest",
+        "windows-2025",
+        "windows-2022",
+        "macos-latest",
+        "macos-latest-large",
+        "macos-latest-xlarge",
+        "macos-15",
+        "macos-15-large",
+        "macos-15-xlarge",
+        "macos-14",
+        "macos-13",
+    }
+)
 
 
 def _runs_on_hosted(runs_on: object) -> bool:
-    """True only for a literal label, or list of labels, that are all
-    GitHub-hosted. An expression, self-hosted, a missing runs-on or any
-    other shape is scanned (it may be the pool)."""
+    """True only for a literal label, or list of labels, that are all in
+    GITHUB_HOSTED_LABELS. An expression, self-hosted, a custom label, a
+    missing runs-on or any other shape is scanned (it may be the pool)."""
     labels = [runs_on] if isinstance(runs_on, str) else runs_on
     if not isinstance(labels, list) or not labels or len(labels) > MAX_HOSTED_LABELS:
         return False
-    return all(
-        isinstance(label, str)
-        and len(label) <= MAX_HOSTED_LABEL_CHARS
-        and _HOSTED_LABEL.fullmatch(label)
-        for label in labels
-    )
+    return all(isinstance(label, str) and label in GITHUB_HOSTED_LABELS for label in labels)
 
 
 def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> WorkflowScan:
@@ -613,8 +660,9 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
     refuses merge keys; nothing is executed. Job ids that are not strings
     (a YAML boolean, a giant int) are kept and printed as str() cut to 80
     chars. A job with `uses` and no `steps` calls a reusable workflow and is
-    skipped. A job that cannot be read (not a mapping, no steps list) or a
-    scan past its caps is NOT CHECKED, unless a finding refuses the file."""
+    skipped. A job that cannot be read (not a mapping, no steps list), a step
+    with a value that is not text, or a scan past its caps is NOT CHECKED,
+    unless a finding refuses the file."""
     if text is None or not text.strip():
         return _not_checked("no workflow file text was given")
     if len(text) > MAX_WORKFLOW_TEXT_CHARS:
@@ -658,11 +706,12 @@ def scan_workflow(text: str | None, declared: frozenset[str] = frozenset()) -> W
             unread = unread or f"job '{_escape_log_text(label)}' has no steps list"
             continue
         for index, step in enumerate(steps, start=1):
-            # Every step counts, run or not; a run list counts once per item.
-            run = step.get("run") if isinstance(step, dict) else None
-            steps_seen += max(1, len(run)) if isinstance(run, list) else 1
+            # Every step counts, run or not; a list or `with` counts per item.
+            steps_seen += _step_items(step)
             if steps_seen > MAX_SCAN_STEPS:
                 return _scan_result(findings, "the workflow file is too large to scan")
+            if not unread and _step_unreadable(step):
+                unread = f"job '{_escape_log_text(label)}' step {index} cannot be read as text"
             for text_ in _step_texts(step):
                 chars_seen += len(text_)
                 if chars_seen > MAX_SCAN_CHARS:
