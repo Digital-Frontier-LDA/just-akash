@@ -107,8 +107,10 @@ VALID_SEAL = _seal_parts(HDR, MARK, MARK, MARK, MARK)
 
 #: A JWE whose first part is raw, deeply nested JSON text: the base64url decode succeeds and
 #: json.loads fails with RecursionError, so the row drives the except clause, not the
-#: not-an-object check.
-NESTED_HEADER = _b64u(b"[" * 3000 + b"]" * 3000)
+#: not-an-object check. Since CPython 3.12 the C scanner's nesting counts against a fixed
+#: C-recursion budget (10000 at most, per platform), so 100000 levels overrun it everywhere
+#: (3000 no longer raises on 3.13); the pure scanner hits its limit at far less depth.
+NESTED_HEADER = _b64u(b"[" * 100000 + b"]" * 100000)
 RECURSION_SEAL = ".".join([NESTED_HEADER, MARK, MARK, MARK, MARK])
 
 
@@ -393,7 +395,13 @@ def test_check_seal_checks_the_sdl_hash(client, tmp_path, seal, expected):
         (["NEW=ac-secret://FAKE_ONE"], ["FAKE_ONE"], None, None, None),
         (["APP_VALUE=ac-secret://FAKE_ONE #plain-text"], ["FAKE_ONE"], None, _ENV, None),
         (["APP_VALUE=ac-secret://FAKE_ONE\n      - OTHER=z"], ["FAKE_ONE"], None, _ENV, None),
-        (["APP_VALUE=ac-secret://FAKE_ONE\n      - APP_VALUE=plain"], ["FAKE_ONE"], None, _ENV, None),
+        (
+            ["APP_VALUE=ac-secret://FAKE_ONE\n      - APP_VALUE=plain"],
+            ["FAKE_ONE"],
+            None,
+            _ENV,
+            None,
+        ),
         (["APP_VALUE=x"], ["FAKE_ONE"], SDL_AFTER_SWAP_REMOVED, _ENV, None),
         (["EXTRA=x"], ["FAKE_ONE"], SDL_AFTER_SWAP_ADDED, None, "EXTRA=ac-secret://"),
     ],
