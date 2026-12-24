@@ -22,14 +22,21 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from typing import Any
 
 from ._confidential import (
     CREATE_ALREADY_EXISTS_UNRESOLVED,
+    INVALID_LISTED_DSEQ,
     RECEIPT_CREATE_ALREADY_EXISTS,
+    WithheldError,
+    WithheldTransportError,
+    active,
+    canonical_dseq,
     display,
     raise_sanitized,
+    raise_unchained,
     request_is_confidential,
     sanitize_exception,  # noqa: F401 - kept for callers that import it from here
     withheld_upstream_error,
@@ -448,7 +455,15 @@ class AkashConsoleAPI:
                 )
                 return result
         except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8", errors="replace" if confidential else "strict")
+            try:
+                raw_body = e.read()
+            except (HTTPException, OSError):
+                # The status is known, only the error's body is not. As below, a command's
+                # own boundary handles this one, so a create's outcome stays unknown there.
+                if not confidential or active():
+                    raise
+                raw_body = b""
+            error_body = raw_body.decode("utf-8", errors="replace" if confidential else "strict")
             elapsed_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
             logger.error(
                 f"[{_ts()}] API {method} {log_endpoint} -> HTTP {e.code} ({elapsed_ms}ms)"
@@ -515,14 +530,17 @@ class AkashConsoleAPI:
                 error_name = (
                     "origin_response_timeout" if error_name == "origin_response_timeout" else ""
                 )
-            raise AkashAPIError(
+            api_error = AkashAPIError(
                 f"API Error ({e.code}): {error_msg}",
                 status=e.code,
                 body=error_body,
                 retryable=retryable,
                 retry_after=retry_after,
                 error_name=error_name,
-            ) from (None if confidential else e)
+            )
+            if confidential:
+                raise_unchained(api_error)
+            raise api_error from e
         except TimeoutError as e:
             # ⛔ TRANSPORT, UNKNOWN OUTCOME (#368). The endpoint connected and then
             # went silent past CONSOLE_HTTP_TIMEOUT: whether the request was applied
@@ -538,20 +556,37 @@ class AkashConsoleAPI:
             elapsed_ms = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
             logger.error(f"[{_ts()}] API {method} {log_endpoint} -> TIMEOUT after {elapsed_ms}ms")
             if self._protect_runtime_payloads:
-                raise TimeoutError("Console request timed out; reconcile create outcome") from None
+                raise_unchained(
+                    TimeoutError("Console request timed out; reconcile create outcome")
+                )
             if confidential:
                 raise_sanitized(e)
             raise
         except urllib.error.URLError as e:
             logger.error(f"[{_ts()}] API {method} {log_endpoint} -> URLError")
             if self._protect_runtime_payloads:
-                raise RuntimeError("Connection error: Console request failed") from None
+                raise_unchained(RuntimeError("Connection error: Console request failed"))
             if confidential:
-                raise RuntimeError("Connection error: details withheld") from None
+                raise_unchained(RuntimeError("Connection error: details withheld"))
             raise RuntimeError(f"Connection error: {e}") from e
         except OSError as e:
             if confidential:
                 # Keep transport classification; no HTTP verdict was received.
+                raise_sanitized(e)
+            raise
+        except HTTPException as e:
+            # A malformed status line or a truncated body: the error holds that text. Inside
+            # a command's withheld_scope it passes through and is replaced at that boundary.
+            # A RuntimeError here would read as a finished create, whose outcome is unknown.
+            if confidential and not active():
+                # A cut-off response stays a transport error for the owner lookup.
+                kind = WithheldTransportError if isinstance(e, IncompleteRead) else WithheldError
+                raise_sanitized(kind("malformed Console response"))
+            raise
+        except Exception as e:
+            # Anything else, such as an error raised while the request is being built, can
+            # hold the request's own values.
+            if confidential and not active():
                 raise_sanitized(e)
             raise
 
@@ -1040,21 +1075,21 @@ class AkashConsoleAPI:
     def create_lease(
         self, dseq: str, provider: str, manifest: str, gseq: int = 1, oseq: int = 1
     ) -> dict[str, Any]:
-        response = self._request(
-            "POST",
-            "/v1/leases",
-            {
-                "manifest": manifest,
-                "leases": [
-                    {
-                        "dseq": str(dseq),
-                        "gseq": gseq,
-                        "oseq": oseq,
-                        "provider": provider,
-                    }
-                ],
-            },
-        )
+        body: dict[str, Any] = {
+            "leases": [
+                {
+                    "dseq": str(dseq),
+                    "gseq": gseq,
+                    "oseq": oseq,
+                    "provider": provider,
+                }
+            ],
+        }
+        if manifest:
+            # Unknown for a deployment adopted after a timed-out create (#266): the Console
+            # then sends the definition it recorded, so an empty one is left out.
+            body["manifest"] = manifest
+        response = self._request("POST", "/v1/leases", body)
         if not isinstance(response, dict):
             return {}
         return response
@@ -1640,6 +1675,16 @@ def format_deployments_json(deployments: list[dict[str, Any]]) -> str:
     return _json_output(rows)
 
 
+def _menu_text(value: object, kind: str, limit: int) -> str:
+    """One Console field as plain text for the picker: withheld like any diagnostic when
+    withholding is on, and always one printable line of at most ``limit`` characters."""
+    from .wallet_pool import _one_line  # wallet_pool imports this module
+
+    text = _one_line(display(value, kind), limit)
+    # _one_line removes ANSI and control characters; this covers the rest (bidi overrides).
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
 def _interactive_pick(deployments: list[dict[str, Any]], client: "AkashConsoleAPI") -> str:
     import termios
     import tty
@@ -1653,6 +1698,8 @@ def _interactive_pick(deployments: list[dict[str, Any]], client: "AkashConsoleAP
         dseq = _extract_dseq(deployments[0])
         if not dseq:
             raise RuntimeError("Could not extract dseq from deployment")
+        if not canonical_dseq(dseq):
+            raise RuntimeError(INVALID_LISTED_DSEQ)
         return dseq
 
     tags = _load_tags()
@@ -1661,10 +1708,17 @@ def _interactive_pick(deployments: list[dict[str, Any]], client: "AkashConsoleAP
         if not isinstance(d, dict):
             continue
         dseq = _extract_dseq(d) or "?"
+        if dseq != "?" and not canonical_dseq(dseq):
+            raise RuntimeError(INVALID_LISTED_DSEQ)
         tag = tags.get(dseq, "")
-        provider = (_extract_lease_provider(d) or "no lease")[:24]
+        lease_provider = _extract_lease_provider(d)
+        provider = _menu_text(lease_provider, "address", 64)[:24] if lease_provider else "no lease"
         ssh = _extract_ssh_info(d)
-        ssh_str = f"{ssh['host']}:{ssh['port']}" if ssh else "no SSH"
+        ssh_str = (
+            f"{_menu_text(ssh['host'], 'host', 48)}:{_menu_text(ssh['port'], 'number', 8)}"
+            if ssh
+            else "no SSH"
+        )
         label = f"{dseq}  {tag}" if tag else dseq
         items.append((dseq, label, provider, ssh_str))
 
@@ -1716,6 +1770,8 @@ def _interactive_pick(deployments: list[dict[str, Any]], client: "AkashConsoleAP
 
     sys.stdout.write("\r\n")
     dseq = items[selected][0]
+    if not canonical_dseq(dseq):
+        raise RuntimeError(INVALID_LISTED_DSEQ)
     print(f"Selected: {dseq}")
     return dseq
 

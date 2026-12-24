@@ -42,7 +42,7 @@ import akash_lease_core as _core
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.sync.client import connect
 
-from just_akash._confidential import active
+from just_akash._confidential import active, withheld_scope
 from just_akash._diagnostics import Code, emit
 from just_akash.api import AkashConsoleAPI
 
@@ -887,7 +887,20 @@ class LeaseShellTransport(Transport):
         retried. The three shell steps resolve ``remote_path`` each time, following
         a symlink the same way each time; the path is in our own container.
         ``_inject_and_read`` in the smoke reads the file back as a second check.
+
+        The content is secret by definition, so remote text is always withheld here,
+        whoever the caller is: the directory command's output is not printed, and an
+        error keeps the HTTP status and our own message only.
         """
+        with withheld_scope(True):
+            failure = self._inject_withheld(remote_path, content)
+        if failure is not None:
+            # Our own text (the path and the exit code), so it is raised outside the scope.
+            raise RuntimeError(failure)
+
+    def _inject_withheld(self, remote_path: str, content: str) -> str | None:
+        """inject()'s steps, run inside its withholding scope: None once the write is
+        confirmed, else our own message for a step that exited non-zero."""
         if self._service is None:
             self.prepare()
 
@@ -895,7 +908,7 @@ class LeaseShellTransport(Transport):
         if parent:
             rc = self._exec_shell_command(f"mkdir -p {shlex.quote(parent)}")
             if rc != 0:
-                raise RuntimeError(f"Failed to create directory for {remote_path}: exit {rc}")
+                return f"Failed to create directory for {remote_path}: exit {rc}"
 
         # Private before any secret byte exists: `umask 077` makes a NEW file 0600, and
         # `: >` empties a PRE-EXISTING one (whose mode `>` would keep) so the chmod
@@ -909,18 +922,19 @@ class LeaseShellTransport(Transport):
             # ready/completion markers: an exit code alone is never success (#85 shim).
             rc = self._exec_with_stdin_command(private, b"")
             if rc != 0:
-                raise RuntimeError(f"Failed to write {remote_path}: exit {rc}")
-            return
+                return f"Failed to write {remote_path}: exit {rc}"
+            return None
         shell_cmd = (
             f"{private} && head -c {len(data)} > {path} && "
             f'[ "$(wc -c < {path} | tr -d " ")" = "{len(data)}" ]'
         )
         rc = self._exec_with_stdin_command(shell_cmd, data)
         if rc != 0:
-            raise RuntimeError(
+            return (
                 f"Failed to write {remote_path} over the stdin channel: exit {rc} "
                 "(the write, chmod or byte-count check failed)"
             )
+        return None
 
     def _exec_with_stdin(self, command: str, stdin_data: bytes) -> int:
         attempts = 0

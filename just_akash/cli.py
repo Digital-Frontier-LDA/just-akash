@@ -93,10 +93,11 @@ def _warn_if_listing_degraded(client, listings):
         # primary source is its own class (chain.corroborate_listing handles it).
         address = ""
     from . import chain as _chain
+    from ._confidential import display
 
     chain_active = _chain.active_deployment_count(address) if address else None
     for reason in _chain.corroborate_listing(
-        listing_is_empty=True, chain_active=chain_active, address=address
+        listing_is_empty=True, chain_active=chain_active, address=display(address, "address")
     ):
         print(f"⚠ DEGRADED: {reason}", file=sys.stderr)
 
@@ -128,6 +129,7 @@ def _resolve_deployment_client(
 ) -> tuple[Any, str]:
     """Resolve legacy Console ownership or collect owner-bound containment evidence."""
 
+    from ._confidential import INVALID_LISTED_DSEQ, canonical_dseq
     from .api import AkashConsoleAPI, _extract_dseq, _interactive_pick, _resolve_dseq
     from .wallet_pool import (
         configured_api_keys,
@@ -170,7 +172,12 @@ def _resolve_deployment_client(
             _warn_if_listing_degraded(client, rows)
         for row in rows or []:
             found = _extract_dseq(row) if isinstance(row, dict) else None
-            if found and found not in owner_by_dseq:
+            if not found or not canonical_dseq(found):
+                # No DSEQ, or remote text that is not one: refuse before it is picked, printed
+                # or put in a request. Not skipped: that could leave one other row to be
+                # picked unasked.
+                raise RuntimeError(INVALID_LISTED_DSEQ)
+            if found not in owner_by_dseq:
                 owner_by_dseq[found] = client
                 deployments.append(row)
     if not deployments:
@@ -1043,11 +1050,15 @@ def main():
 
     # ── update ─────────────────────────────────────────
     elif args.command == "update":
+        from ._confidential import withheld_scope
         from .deploy import update
         from .sdl_validate import SDLValidationError
 
         try:
-            client, dseq = _resolve_deployment_client(args.dseq)
+            # Always on here: the Console can echo an earlier submission, whatever this
+            # run passes. Our own lookup messages (the DSEQ, the verdict) still show.
+            with withheld_scope(True):
+                client, dseq = _resolve_deployment_client(args.dseq)
             update(
                 dseq=dseq,
                 sdl_path=args.sdl,
@@ -1226,7 +1237,9 @@ def main():
         from ._confidential import withheld_scope
 
         try:
-            client, dseq = _resolve_deployment_client(args.dseq)
+            # Always on for the wallet lookup, as in update.
+            with withheld_scope(True):
+                client, dseq = _resolve_deployment_client(args.dseq)
             # Same boundary as deploy and update. It opens before any --env / --env-file
             # value is touched and closes after the last transport call.
             with withheld_scope(bool(args.env_vars or args.env_file)):

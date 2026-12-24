@@ -13,6 +13,8 @@ pinned here — the reader's None-not-zero property AND the decision that consum
 
 from __future__ import annotations
 
+from urllib.parse import parse_qs, urlsplit
+
 import pytest
 
 from just_akash import chain
@@ -75,6 +77,29 @@ class TestTheReader:
         'safe' and the distinction above would be untestable."""
         monkeypatch.setattr(chain, "_lcd_get", lambda p, timeout=15: {"deployments": []})
         assert chain.active_deployment_count("akash1x") == 0
+
+    def test_the_owner_is_sent_as_one_query_value(self, monkeypatch):
+        paths: list[str] = []
+
+        def _fake(path, timeout=15):
+            paths.append(path)
+            return {"deployments": []}
+
+        monkeypatch.setattr(chain, "_lcd_get", _fake)
+        owner = "akash1x?&#%"
+        chain.active_deployment_count(owner)
+        query = parse_qs(urlsplit(paths[0]).query)
+        assert query["filters.owner"] == [owner]
+        assert query["filters.state"] == ["active"]
+
+    def test_an_owner_that_cannot_be_encoded_is_none(self, monkeypatch):
+        """A lone surrogate cannot go in a URL: nothing was asked, so the count is unknown."""
+
+        def _fake(path, timeout=15):
+            raise AssertionError("no request may be sent")
+
+        monkeypatch.setattr(chain, "_lcd_get", _fake)
+        assert chain.active_deployment_count("akash1\ud800") is None
 
     def test_the_market_module_version_is_not_reused_for_deployments(self):
         """v1beta4 for deployments, v1beta5 for market — swapping them 501s."""

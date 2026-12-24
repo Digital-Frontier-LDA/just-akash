@@ -14,8 +14,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
+from http.client import IncompleteRead
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn
 
 import yaml
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
@@ -166,12 +167,30 @@ CREATE_ALREADY_EXISTS_UNRESOLVED = (
 )
 _FIXED_REFUSALS = frozenset({RECEIPT_CREATE_ALREADY_EXISTS, CREATE_ALREADY_EXISTS_UNRESOLVED})
 
+INVALID_LISTED_DSEQ = "the Console listed a deployment without a valid DSEQ; pass --dseq"
+
 # Our own fixed local refusals: they carry no upstream text at all, so they cross
 # the boundary unchanged. Exact strings first; the parameterized ones (a position,
 # a line/column, a path) by shape. Anything that is not one of these is treated as
 # upstream prose and reduced to its fixed classification.
 _FIXED_LOCAL_MESSAGES = frozenset(
     {
+        # The lease-shell transport's own errors (transport/lease_shell.py).
+        "the stdin channel never became ready (no ready marker from the remote command "
+        "within its deadline); nothing was sent",
+        "the stdin channel never became ready (no ready marker from the remote command); "
+        "nothing was sent",
+        "provider-proxy closed the session before the stdin channel was ready",
+        "the remote command exited before its stdin channel was ready",
+        "the provider reported a failure before stdin was ready",
+        "the session ended after the payload was sent, before the write was confirmed; "
+        "its outcome is unknown, so retry the inject",
+        "the provider reported a failure while writing stdin",
+        "the write was never confirmed (no completion marker or result)",
+        "provider-proxy closed the connection without sending a result (exit-code) frame; "
+        "the command's exit code is unknown. Re-run; if this persists the provider may be "
+        "closing the session early.",
+        "Cannot resolve provider hostUri: no provider address found in lease data.",
         "receipt SDL is not valid YAML",
         "receipt SDL must be a YAML mapping",
         "receipt placement group names must be scalar strings",
@@ -190,15 +209,67 @@ _FIXED_LOCAL_MESSAGES = frozenset(
         "receipt parent must have exact private mode 0700",
         "create returned a non-canonical DSEQ; submitting receipt retained",
         "create returned a DSEQ outside uint64; submitting receipt retained",
+        "AKASH_API_KEY or AKASH_API_KEYS must be set",
+        "No deployment selected",
+        INVALID_LISTED_DSEQ,
+        # The one-shot create client's refusals (authorized_console.py), raised in _request.
+        "Console request differs from the registered HTTPS origin",
+        "Only the bound status-only owner probe is supported",
+        "Only the exact deployment create mutation is supported",
+        "Console create POST already consumed",
+        "Console create requires exact prepared bytes",
+        "No bound Console create authority",
+        "Console create authority differs from the exact current request",
     }
 )
 _FIXED_LOCAL_PATTERNS = (
+    # The lease-shell transport's own errors that carry a count, a time or the DSEQ.
+    re.compile(
+        r"Failed to re-authenticate after [0-9]+ attempts\."
+        r"( Check that AKASH_API_KEY is valid and the deployment is active\.)?"
+    ),
+    re.compile(
+        r"provider-proxy sent nothing for [0-9.e+-]+s\. The command may still be running on the "
+        r"container, or the provider may have stopped responding\. Raise recv_timeout in "
+        r"TransportConfig if the command is expected to stay silent for longer\."
+    ),
+    re.compile(
+        r"No leases found for deployment [0-9]{1,20}\. "
+        r"The deployment may not have an active lease yet\."
+    ),
+    re.compile(
+        r"Deployment [0-9]{1,20} has not reported any service in its lease status yet, so the "
+        r"target container cannot be inferred\. This usually means the deployment is still "
+        r"starting -- but note the Console API populates lease\.status\.services LAZILY, so it "
+        r"can stay empty even after a container is demonstrably running\. If you know which "
+        r"container you want, pass --service <name> \(CLI\) or service_name \(TransportConfig\) "
+        r"to skip inference entirely\."
+    ),
+    re.compile(
+        r"provider_proxy_url must use a TLS scheme \(https/wss\); got '(http|ws)?'\. "
+        r"A plaintext proxy endpoint is not supported\."
+    ),
     re.compile(r"SDL is not valid YAML: line \d+, column \d+"),
     re.compile(r"SDL is not valid YAML \(unknown location\)"),
     re.compile(r"Invalid --env #\d+: expected KEY=VALUE"),
     re.compile(r"receipt SDL must contain exactly one mapping at .+"),
     re.compile(r"receipt parent does not exist: .+"),
     re.compile(r"receipt path already exists; refusing to overwrite: .+"),
+    # The wallet lookup's own refusals: a DSEQ, counts and our verdict, nothing remote.
+    re.compile(
+        r"deployment [0-9]{1,20} was not readable under any of [0-9]+ configured Console wallets"
+    ),
+    re.compile(
+        r"OWNER_LOOKUP_UNREACHABLE: deployment [0-9]{1,20} could not be read: the owner-lookup "
+        r"wall-clock deadline \([0-9]+s\) expired with [0-9]+ of [0-9]+ configured wallet\(s\) "
+        r"tried \(attempts per wallet position: \[[0-9, ]*\]\); "
+        r"ownership is unproven, not disproven"
+    ),
+    re.compile(
+        r"OWNER_LOOKUP_UNREACHABLE: deployment [0-9]{1,20} could not be read: at least one "
+        r"configured Console wallet did not answer within its retry budget \(attempts per wallet "
+        r"position: \[[0-9, ]*\]\), so ownership is unproven, not disproven"
+    ),
 )
 _API_ERROR_PREFIX = re.compile(r"API Error \([0-9]{3}\): ")
 # Our own fixed operational wrappers. Their tail always carries the output of
@@ -284,58 +355,128 @@ class WithheldError(RuntimeError):
     """
 
 
+class WithheldTransportError(WithheldError):
+    """Stands in for a response cut off mid-read, which the owner lookup must still read as
+    an outage (owner_lookup.is_transport_error), not as an answer."""
+
+
 # str() of these classes reads only args (and, for OSError, the slots cleared below).
 # Any other class builds its text from its own fields, so new args would not clean it.
 _ARGS_ONLY_STR = (BaseException.__str__, OSError.__str__, KeyError.__str__)
+# Text a field may keep: our own fixed codes, which callers decide on.
+_FIELD_CODES = frozenset(
+    {
+        "origin_response_timeout",
+        "OWNER_LOOKUP_UNREACHABLE",
+        "NO_CREDENTIAL_MATCHES_OWNER",
+        "OWNER_LOOKUP_UNREADABLE",
+    }
+)
+
+
+def _clear_fields(error: Exception) -> bool:
+    """Empty every field of ``error`` that may hold text; True if there was one.
+
+    Numbers, booleans and _FIELD_CODES stay: callers read the HTTP status, the retry
+    metadata and the lookup verdict.
+    """
+    fields = vars(error)
+    found = False
+    for name, value in list(fields.items()):
+        if value is None or isinstance(value, (bool, int, float)):
+            continue
+        if isinstance(value, str) and (not value or value in _FIELD_CODES):
+            continue
+        fields[name] = type(value)() if type(value) in (str, bytes, list, dict) else None
+        found = True
+    return found
+
+
+# Fields that built-in classes keep outside __dict__. `obj` is the object that was read.
+_BUILTIN_FIELDS: tuple[tuple[type[Exception], tuple[str, ...]], ...] = (
+    (AttributeError, ("name", "obj")),
+    (NameError, ("name",)),
+    (StopIteration, ("value",)),
+    (ImportError, ("name", "path", "name_from")),
+    (SyntaxError, ("filename", "text", "print_file_and_line")),
+    (OSError, ("filename", "filename2")),
+    (UnicodeError, ("object", "reason", "encoding")),
+)
+
+
+def _clear_builtin_fields(error: Exception, text: str) -> None:
+    """Empty the fields above; ``text`` is the fixed text that takes a message's place."""
+    for base, names in _BUILTIN_FIELDS:
+        if not isinstance(error, base):
+            continue
+        for name in names:
+            value = getattr(error, name, None)
+            if value is not None:
+                # str() of a UnicodeError needs these fields to keep their type.
+                setattr(error, name, type(value)() if base is UnicodeError else None)
+    if isinstance(error, (ImportError, SyntaxError)):
+        error.msg = text  # their str() reads it before args
 
 
 def sanitize_exception(error: Exception) -> Exception:
     """Return an exception that is safe to print, log or raise in place of ``error``.
 
-    Usually the same object, with its echo-bearing fields removed. UnicodeError keeps its
-    whole input, and some classes (YAML, websocket close, subprocess) build their text
-    from other fields: those are replaced by their built-in base class with fixed text,
-    or by WithheldError when they have none the callers know. The original's args and
-    chain are cleaned too.
+    Our own and most built-in classes stay the same object, with every field that may hold
+    text emptied. UnicodeError keeps its whole input, and some classes (YAML, websocket
+    close, subprocess) build their text from other fields: those are replaced by their
+    built-in base class with fixed text, or by WithheldError when they have none the
+    callers know. So is any library class that kept text in a field (a malformed status
+    line, a JSON error's document). The original's args, chain and built-in fields are
+    cleaned too, for a caller that ignores the return value.
     To raise the result, use raise_sanitized.
     """
     text = withheld_error(error)
     error.args = (text,)
     error.__cause__ = None
     error.__context__ = None
-    if isinstance(error, UnicodeError) or type(error).__str__ not in _ARGS_ONLY_STR:
-        for base in (UnicodeError, yaml.YAMLError, OSError, ValueError, RuntimeError):
+    _clear_builtin_fields(error, text)
+    if isinstance(error, OSError):
+        # OSError.__str__ may use this slot instead of args. Keep errno, but not an
+        # untrusted strerror echo (including a socket exception's reason).
+        error.strerror = "details withheld" if error.errno is not None else None
+    package = type(error).__module__.partition(".")[0]
+    replace = isinstance(error, UnicodeError) or type(error).__str__ not in _ARGS_ONLY_STR
+    # A library class with its own str() keeps its __dict__: it may be classified again.
+    if (not replace or package == "builtins") and _clear_fields(error):
+        replace = replace or package not in ("builtins", "just_akash")
+    if replace:
+        for base in (
+            UnicodeError,
+            yaml.YAMLError,
+            ConnectionError,
+            OSError,
+            ValueError,
+            RuntimeError,
+        ):
             if isinstance(error, base):
                 return base(text)
-        return WithheldError(text)
-    if isinstance(error, OSError):
-        # OSError.__str__ may use these slots instead of args. Keep errno, but not
-        # untrusted strerror/filename echoes (including a socket exception's reason).
-        error.strerror = "details withheld" if error.errno is not None else None
-        error.filename = None
-        error.filename2 = None
-    # These optional fields belong to concrete exception subclasses. Keep this
-    # helper independent of api.py (which imports it), and guard every access.
-    mutable = cast(Any, error)
-    if hasattr(error, "body"):
-        mutable.body = ""
-    if hasattr(error, "error_name") and mutable.error_name != "origin_response_timeout":
-        mutable.error_name = ""
-    if hasattr(error, "__notes__"):
-        mutable.__notes__ = []
+        return (
+            WithheldTransportError(text)
+            if isinstance(error, IncompleteRead)
+            else WithheldError(text)
+        )
     return error
+
+
+def raise_unchained(error: Exception) -> NoReturn:
+    """Raise ``error`` with no chain, also while another exception is being handled."""
+    try:
+        raise error from None
+    except Exception:
+        # `from None` only hides the context: the error would still hold the exception
+        # being handled there. A bare raise does not set it again.
+        error.__context__ = None
+        raise
 
 
 def raise_sanitized(error: Exception) -> NoReturn:
     """Raise the sanitized form of the exception being handled, with no chain."""
-    clean = sanitize_exception(error)
-    try:
-        raise clean from None
-    except Exception:
-        # `from None` only hides the context: a replacement would still hold the
-        # original there. A bare raise does not set it again.
-        clean.__context__ = None
-        raise
+    raise_unchained(sanitize_exception(error))
 
 
 @contextmanager

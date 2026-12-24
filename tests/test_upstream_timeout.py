@@ -196,11 +196,12 @@ def test_no_automatic_retry_of_a_create_exists():
     A create is not idempotent, and a proxy timeout can land after the origin
     committed. Anything that re-POSTs on a 524 without a positive read-back
     double-spends escrow on exactly the failure that is hardest to observe.
-    If a retry is added later it must be preceded by the orphan check, and this
-    test should fail loudly rather than let it in quietly.
+    The one retry that exists is preceded by a read-back; its behaviour is pinned in
+    test_upstream_timeout_readback.py, and this test fails loudly if another appears.
     """
 
     import inspect
+    import re
 
     from just_akash import deploy
 
@@ -210,10 +211,17 @@ def test_no_automatic_retry_of_a_create_exists():
 
     assert "is_upstream_timeout" in hot, "the create path must classify an upstream timeout"
     # No loop in the create path: a `while`/`for` around the POST is what a blind
-    # retry looks like. The ONE existing retry is the "already exists" recovery,
-    # which is a single re-POST after clearing a known leftover, not a loop.
+    # retry looks like. The two existing retries are single re-POSTs: one after a
+    # read-back proved a timed-out create absent, one after the "already exists"
+    # recovery cleared a known leftover.
     assert "while " not in hot, "a loop appeared in the create path — is this a blind retry?"
-    assert hot.count("client.create_deployment(") <= 2, (
-        "more than the initial POST and the one already-exists retry — a create is "
-        "not idempotent and a proxy timeout can land after the origin committed"
+    posts = [m.start() for m in re.finditer(r"client\.create_deployment\(", hot)]
+    assert len(posts) <= 3, (
+        "more than the initial POST, the one read-back retry and the one already-exists "
+        "retry — a create is not idempotent and a proxy timeout can land after the origin "
+        "committed"
+    )
+    read_back = hot.find("_read_back_timed_out_create(")
+    assert posts[0] < read_back < posts[1], (
+        "the POST that follows an upstream timeout must come after the read-back"
     )

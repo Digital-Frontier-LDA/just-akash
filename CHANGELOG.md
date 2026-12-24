@@ -14,12 +14,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **The e2e harness keeps only owned backups (GA D-20261223-126).** A non-owned `AKASH_PROVIDERS_BACKUP` entry is dropped with a loud line (an empty backup tier is allowed, and the run refuses before deploy when no owned primary is left).
 - **The owned-only refusal no longer lists the refused addresses.** The message and the `CONFIG_ERROR` diagnostic give the count, the position of the first refused provider in the input list, and a shortened form (first 10 and last 4 characters) instead of the full addresses.
 
+### Fixed (create after an upstream timeout)
+
+- **A create that ends in an upstream timeout is read back before anything else is sent (#266).** `deploy` waits `retry_after` (at least 120s, at most 180s), then reads every chain endpoint and the Console listing. One deployment proven to be this run's is adopted, with no second create. The create is sent once more, and that answer is final, only when nothing listed could be ours, at least two chain endpoints have a block newer than the timeout, and the Console lists the same deployments as they do. Anything else fails as before, including every such timeout with nothing to adopt when `AKASH_REST_URL` pins a single endpoint. `retryable: true` alone still never causes a second create, and other errors are unchanged.
+- A lease request leaves out `manifest` when it is not known (an adopted deployment); the Console uses the definition it recorded.
+- The e2e and smoke callers let a paid create run for 660s (was 300s and 420s), so they do not kill it during the read-back.
+
 ### Security (inject)
 
 - `deploy`, `update` and `inject`: on runs that pass `--env` or `--env-file`, error, log and traceback text that could carry input is withheld (the HTTP status, our code and the DSEQ are still shown). YAML errors give line and column only. `inject`'s errors name the position or the option, and it no longer prints the output of its remote directory command. Receipts store only transaction ids of exactly 64 hex characters.
+- A direct Console call with a private payload now raises a `WithheldError` with fixed text when the response is malformed or truncated, instead of the `http.client` error; the owner lookup still retries a truncated one as an outage. An HTTP error whose body cannot be read still gives its status, and any other error such a call raises has fixed text too (just-akash-pgo6).
 - Runs that pass `--env` or `--env-file` therefore show less detail in error text.
+- `update` and `inject` withhold Console error text in the wallet lookup, on every run (the HTTP status, our code and the DSEQ are still shown).
+- In `update` and `inject`, the warning about an empty Console listing shows only a verified account address (just-akash-kesk).
+- Without `--dseq`, a command that looks up its deployment in the Console listing refuses a listing with an invalid or missing DSEQ, before using or printing it.
+- The interactive deployment picker shows Console fields as plain text: control and ANSI sequences are removed, long values are cut, and an invalid DSEQ is refused. In `update` and `inject` it shows only a verified provider address and port; the ssh host is withheld.
 - **`inject` no longer puts the secret in the provider-proxy-logged URL (#67).** It ran `echo <base64> | base64 -d > path`, so the trivially reversible payload rode `cmd2=` in every logged URL. Now the command only names the path and byte count, and the bytes travel in 104 stdin frames. Stdin is sent only after the command prints a per-call ready marker: stdin sent before the provider has attached the exec stream was silently dropped, which is why the earlier stdin attempt (#39) wrote empty files. The target is made private before any secret byte exists (`umask 077` for a new file; `: >` then `chmod 600` for a pre-existing one, whose mode `>` would keep), and success requires the command's own completion marker after a byte-count check, never an exit code alone (the #85 shim reads a null one as 0), so a lost or short stdin raises instead of leaving an empty file. Empty content needs no stdin (`head -c 0` is not portable) but the same markers. The stdin connection logs only warnings, because websockets logs every outgoing frame at DEBUG (`AKASH_DEBUG=1`). From the first payload byte on, every failure is final: nothing reconnects and resends the secret, even when a proxy error reads like an auth expiry, and the wait for completion has one total deadline. So does the wait for the ready marker, before any byte is sent; an empty write skips that gate and reads its completion directly, so both markers in one frame, or its result ahead of its stdout, still count as the good write they are. The local fake provider now refuses an inject write that is not made private and size-checked.
 - **BREAKING — ssh transport: refuse secret injection and piped or redirected stdin; host key cannot be verified (just-akash-xit).** The lease carries no trusted ssh host key. `inject --transport ssh` and `SSHTransport.inject` now always refuse, and the default `inject` no longer falls back to ssh. While lease-shell is unavailable, `inject` does not work: a refused secret is better than a leaked one. Check `just-akash status` and retry. `exec` over ssh, fallback included, refuses a redirected file or a pipe with data in it before ssh starts, and warns once about an open but empty pipe. `exec` never sends input; `connect` sends what you type in a terminal, to a host whose key can't be verified, after one warning. `connect` over ssh without a terminal on stdin (a pipe, a file, `/dev/null`, a closed stdin) now refuses before ssh starts. The `exec` command text also goes to that unverified host, and its output can't be trusted. `inject --key` is accepted but ignored. This removes the private-before-write ssh inject of just-akash-lll (#565). The secrets E2E now injects over lease-shell and fails if the file mode is not 600; the provider smoke's `ssh` check runs `exec` only, and its `connect` check runs through a pseudo-terminal.
+- **Withheld exceptions keep no remote text in unprinted fields (just-akash-ze8l).** While error text is withheld, the exception's own attributes are emptied too, and a direct Console call with a private payload no longer keeps the original error as hidden context. The HTTP status, the retry metadata and our own codes are kept. A malformed HTTP status line is now reported as a `WithheldError` instead of `http.client.BadStatusLine`.
+- **`LeaseShellTransport.inject` withholds remote text for every caller (just-akash-j8qm).** Only the `inject` command did. A Python caller no longer gets the directory command's output or remote error text; the HTTP status, the path, the exit code and our own messages are still shown. A websocket close during `inject` now raises a `RuntimeError` with fixed text instead of websockets' own exception.
 
 ### Security (e2e provider check)
 
@@ -121,6 +134,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   common finalized state height and complete agreeing deployment/group/lease populations.
   Registered observations refuse redirects and missing height echoes. Financial
   settlement remains separate; runner migration and durable broker wiring remain gated.
+- `just_akash.runner_namespace_admission`: refuse a pool job that needs what the runner pool
+  cannot give (#398, GA D-20261223-171 and D-20261223-287). Nothing calls the module yet; the
+  workflow wiring is a separate change. Three checks:
+  - `check_declared`, before any lease: the needs in `RUNNER_POOL_DECLARES_NEEDS`. The pool
+    cannot give `container-build`, `container-run`, `compose`, `user-namespace`,
+    `mount-namespace`, `kvm`, `fuse` or `docker-socket`, so those refuse, as does an unknown
+    name. `memory:8G`, `disk:20G` (an amount in G or M) and `exec-tmp` admit, for the probe to
+    verify.
+  - `probe --require a,b`, in the lease: tests each need directly and exits 3 naming every
+    missing one; a check that could not be made is missing. Memory is bounded by the cgroup
+    limit, and is 0 when no limit file is visible. Disk is bounded by `--lease-storage` (or
+    `RUNNER_POOL_LEASE_STORAGE`), and is missing without it.
+  - the workflow scan (`--workflow-path`, with the text in `ADMISSION_WORKFLOW_TEXT` or
+    `--workflow-text-file`): `docker`, `podman`, `buildah`, `docker-compose`,
+    `podman-compose` or `unshare` as the first word of a simple command in a run step refuses.
+    A job that only calls a reusable workflow is skipped, and a finding refuses even when
+    another job cannot be read.
+
+  The scan's text rule is a hint and can miss a need: a tool inside a script, `sh -c`, `eval`,
+  quoting. The in-lease probe verifies only the needs passed to it; it cannot prove that the
+  declaration is complete. The wiring will run it for every job. Exit codes:
+  0 nothing found (or every required need present), 2 bad input, 3 refused, 4 not checked, which
+  means the probe is required. The file is parsed as data by a `yaml.SafeLoader` subclass that
+  refuses merge keys; text over 1,000,000 characters, brackets nested over 100 deep, and a scan
+  over 10,000 steps or 2,000,000 characters of run text are not checked.
 
 ### Fixed
 
