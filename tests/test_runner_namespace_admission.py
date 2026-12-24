@@ -1030,7 +1030,7 @@ _TOUCHING = [
     "echo a \\\r\n  b\r\n@ build .\r\n",
     # a comment at the end of a literal line
     "set -e # strict\n@ build .",
-    "cd app\t# it's the \"app\"; $X\n@ build .",
+    'cd app\t# it\'s the "app"; $X\n@ build .',
     "set -e # strict\r\n@ build .\r\n",
     "echo ok \\\n  # note\n@ build .",
     "echo ok \\\n# note\n@ build .",
