@@ -679,6 +679,404 @@ def test_a_must_extend_409_records_the_asked_hours_and_turns_red_at_the_cap(
     assert json.loads(t.read_text())["provider"]["intent_max_hours"] == LI.FLYNN_MAX_HOURS
 
 
+# The one renew decision, crossed: age x recorded hours x ledger answer (round 6).
+# Every expected cell is written by hand from the rule: a lease at or past the cap is
+# not renewable; a recorded declaration that still covers the measured age past the
+# 72 h margin is left alone (no call); otherwise the ledger is asked for the measured
+# age plus the 720 h horizon, clipped at the 2160 h cap -- a raise is RENEWED and
+# recorded, and the 409 'must extend' (the ledger already allows at least the ask) is
+# NOTHING_TO_EXTEND with the ask recorded, EXCEPT at the cap when the MEASURED age has
+# used up the margin: that canary is DUE_FOR_REPLACEMENT, because no renewal can extend
+# an intent declared to the wall. The cells from 1440 h to 2087 h with a must-extend
+# 409 are the old code's mistake: it read a cap-sized ask as the margin being used up.
+RENEW_ONE_CROSS = [
+    dict(
+        row="age 100 h, nothing recorded, ledger raises",
+        age_h=100,
+        declared=0.0,
+        answer="raised",
+        expect=("RENEWED", 1, 820.0),
+    ),
+    dict(
+        row="age 100 h, nothing recorded, 409 must extend",
+        age_h=100,
+        declared=0.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 820.0),
+    ),
+    dict(
+        row="age 100 h, stale 160 h recorded, ledger raises",
+        age_h=100,
+        declared=160.0,
+        answer="raised",
+        expect=("RENEWED", 1, 820.0),
+    ),
+    dict(
+        row="age 100 h, stale 160 h recorded, 409 must extend",
+        age_h=100,
+        declared=160.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 820.0),
+    ),
+    dict(
+        row="age 100 h, declared to the cap, ledger raises",
+        age_h=100,
+        declared=2160.0,
+        answer="raised",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 100 h, declared to the cap, 409 must extend",
+        age_h=100,
+        declared=2160.0,
+        answer="must-extend",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 1439 h, ask 2159 h below the cap, nothing recorded, ledger raises",
+        age_h=1439,
+        declared=0.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2159.0),
+    ),
+    dict(
+        row="age 1439 h, ask 2159 h below the cap, nothing recorded, 409 must extend",
+        age_h=1439,
+        declared=0.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 2159.0),
+    ),
+    dict(
+        row="age 1439 h, stale 1400 h recorded, ledger raises",
+        age_h=1439,
+        declared=1400.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2159.0),
+    ),
+    dict(
+        row="age 1439 h, stale 1400 h recorded, 409 must extend",
+        age_h=1439,
+        declared=1400.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 2159.0),
+    ),
+    dict(
+        row="age 1439 h, declared to the cap, ledger raises",
+        age_h=1439,
+        declared=2160.0,
+        answer="raised",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 1439 h, declared to the cap, 409 must extend",
+        age_h=1439,
+        declared=2160.0,
+        answer="must-extend",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 1440 h, ask at the cap with 720 h left, nothing recorded, ledger raises",
+        age_h=1440,
+        declared=0.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 1440 h, ask at the cap with 720 h left, nothing recorded, 409 must extend",
+        age_h=1440,
+        declared=0.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 2160.0),
+    ),
+    dict(
+        row="age 1440 h, stale 1400 h recorded, ledger raises",
+        age_h=1440,
+        declared=1400.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 1440 h, stale 1400 h recorded, 409 must extend",
+        age_h=1440,
+        declared=1400.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 2160.0),
+    ),
+    dict(
+        row="age 1440 h, declared to the cap, ledger raises",
+        age_h=1440,
+        declared=2160.0,
+        answer="raised",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 1440 h, declared to the cap, 409 must extend",
+        age_h=1440,
+        declared=2160.0,
+        answer="must-extend",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 1500 h, 660 h left at the cap, nothing recorded, ledger raises",
+        age_h=1500,
+        declared=0.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 1500 h, 660 h left at the cap, nothing recorded, 409 must extend",
+        age_h=1500,
+        declared=0.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 2160.0),
+    ),
+    dict(
+        row="age 1500 h, stale 1400 h recorded, ledger raises",
+        age_h=1500,
+        declared=1400.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 1500 h, stale 1400 h recorded, 409 must extend",
+        age_h=1500,
+        declared=1400.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 2160.0),
+    ),
+    dict(
+        row="age 1500 h, declared to the cap, ledger raises",
+        age_h=1500,
+        declared=2160.0,
+        answer="raised",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 1500 h, declared to the cap, 409 must extend",
+        age_h=1500,
+        declared=2160.0,
+        answer="must-extend",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 2087 h, 73 h left, outside the margin, nothing recorded, ledger raises",
+        age_h=2087,
+        declared=0.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 2087 h, 73 h left, outside the margin, nothing recorded, 409 must extend",
+        age_h=2087,
+        declared=0.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 2160.0),
+    ),
+    dict(
+        row="age 2087 h, stale 2000 h recorded, ledger raises",
+        age_h=2087,
+        declared=2000.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 2087 h, stale 2000 h recorded, 409 must extend",
+        age_h=2087,
+        declared=2000.0,
+        answer="must-extend",
+        expect=("NOTHING_TO_EXTEND", 1, 2160.0),
+    ),
+    dict(
+        row="age 2087 h, declared to the cap, ledger raises",
+        age_h=2087,
+        declared=2160.0,
+        answer="raised",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 2087 h, declared to the cap, 409 must extend",
+        age_h=2087,
+        declared=2160.0,
+        answer="must-extend",
+        expect=("ALREADY_BOUND_SAME", 0, None),
+    ),
+    dict(
+        row="age 2088 h, 72 h left, at the margin, nothing recorded, ledger raises",
+        age_h=2088,
+        declared=0.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 2088 h, 72 h left, at the margin, nothing recorded, 409 must extend",
+        age_h=2088,
+        declared=0.0,
+        answer="must-extend",
+        expect=("DUE_FOR_REPLACEMENT", 1, 2160.0),
+    ),
+    dict(
+        row="age 2088 h, stale 2000 h recorded, ledger raises",
+        age_h=2088,
+        declared=2000.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 2088 h, stale 2000 h recorded, 409 must extend",
+        age_h=2088,
+        declared=2000.0,
+        answer="must-extend",
+        expect=("DUE_FOR_REPLACEMENT", 1, 2160.0),
+    ),
+    dict(
+        row="age 2088 h, declared to the cap, ledger raises",
+        age_h=2088,
+        declared=2160.0,
+        answer="raised",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+    dict(
+        row="age 2088 h, declared to the cap, 409 must extend",
+        age_h=2088,
+        declared=2160.0,
+        answer="must-extend",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+    dict(
+        row="age 2100 h, 60 h left, inside the margin, nothing recorded, ledger raises",
+        age_h=2100,
+        declared=0.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 2100 h, 60 h left, inside the margin, nothing recorded, 409 must extend",
+        age_h=2100,
+        declared=0.0,
+        answer="must-extend",
+        expect=("DUE_FOR_REPLACEMENT", 1, 2160.0),
+    ),
+    dict(
+        row="age 2100 h, stale 2100 h recorded, ledger raises",
+        age_h=2100,
+        declared=2100.0,
+        answer="raised",
+        expect=("RENEWED", 1, 2160.0),
+    ),
+    dict(
+        row="age 2100 h, stale 2100 h recorded, 409 must extend",
+        age_h=2100,
+        declared=2100.0,
+        answer="must-extend",
+        expect=("DUE_FOR_REPLACEMENT", 1, 2160.0),
+    ),
+    dict(
+        row="age 2100 h, declared to the cap, ledger raises",
+        age_h=2100,
+        declared=2160.0,
+        answer="raised",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+    dict(
+        row="age 2100 h, declared to the cap, 409 must extend",
+        age_h=2100,
+        declared=2160.0,
+        answer="must-extend",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+    dict(
+        row="age 2160 h, at the cap, nothing recorded, ledger raises",
+        age_h=2160,
+        declared=0.0,
+        answer="raised",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+    dict(
+        row="age 2160 h, at the cap, nothing recorded, 409 must extend",
+        age_h=2160,
+        declared=0.0,
+        answer="must-extend",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+    dict(
+        row="age 2160 h, stale 2100 h recorded, ledger raises",
+        age_h=2160,
+        declared=2100.0,
+        answer="raised",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+    dict(
+        row="age 2160 h, stale 2100 h recorded, 409 must extend",
+        age_h=2160,
+        declared=2100.0,
+        answer="must-extend",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+    dict(
+        row="age 2160 h, declared to the cap, ledger raises",
+        age_h=2160,
+        declared=2160.0,
+        answer="raised",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+    dict(
+        row="age 2160 h, declared to the cap, 409 must extend",
+        age_h=2160,
+        declared=2160.0,
+        answer="must-extend",
+        expect=("DUE_FOR_REPLACEMENT", 0, None),
+    ),
+]
+
+
+def _renew_one_lease(fake: "Fake", age_h: float) -> None:
+    """One canary lease at the given age, for the RENEW_ONE_CROSS table.
+
+    BLOCK_TIME_S (5.883 s) does not divide the hour, so the truncated block delta
+    measures a hair BELOW the nominal age: at 2088 h that hair sits just OUTSIDE the
+    72 h margin at the cap, and at 2160 h it keeps the lease renewable. Those two rows
+    need the measured age AT the nominal (2088: at the margin; 2160: at the cap, the
+    needs-replacement branch), so they take the next block.
+    """
+    blocks = int(age_h * 3600 / LI.BLOCK_TIME_S)
+    if age_h in (2088, 2160):
+        blocks += 1
+    _chain(fake, D1, created=29_600_000 - blocks, latest=29_600_000)
+
+
+@pytest.mark.parametrize("row", RENEW_ONE_CROSS, ids=[r["row"] for r in RENEW_ONE_CROSS])
+def test_renew_one_maps_age_recorded_hours_and_answer_to_one_outcome(row):
+    """Round 6: every cell of the cross table is written by hand from the rule above.
+    The old code (which read a cap-sized ask as the margin being used up) fails
+    exactly the 409 'must extend' cells from 1440 h to 2087 h, where the measured age
+    still has more than the 72 h margin left at the cap."""
+    fake = Fake()
+    _renew_one_lease(fake, row["age_h"])
+    if row["answer"] == "must-extend":
+        fake.codes["renew"] = 409
+        fake.bodies["renew"] = json.dumps(
+            {
+                "detail": f"intent {I1} must extend: the ask is not above "
+                "the current declaration"
+            }
+        ).encode()
+    outcome, detail, hours = LI.renew_one(
+        ledger=LI.Ledger(SECRET, transport=fake),
+        owner=CONSOLE2,
+        dseq=D1,
+        intent_id=I1,
+        declared_hours=row["declared"],
+        transport=fake,
+        group_prefix="just-akash-canary",
+        horizon_h=720.0,
+        margin_h=72.0,
+    )
+    want_outcome, want_calls, want_hours = row["expect"]
+    assert outcome == want_outcome, f"{row['row']}: {outcome} - {detail}"
+    assert len(fake.flynn()) == want_calls, f"{row['row']}: {fake.flynn()}"
+    assert hours == want_hours, f"{row['row']}: recorded {hours!r}, want {want_hours!r}"
+
+
 def test_renew_refuses_a_lease_that_is_not_a_canary(monkeypatch, tmp_path):
     monkeypatch.setenv(LI.SECRET_ENV, SECRET)
     monkeypatch.setenv(LI.MODE_ENV, "enforce")
@@ -924,6 +1322,45 @@ RENEW_FAULTS_AND_OUTCOMES = [
         expect=(1, "DUE_FOR_REPLACEMENT", 1, "cap"),
     ),
     dict(
+        row=(
+            "409 'must extend' at the cap with 660 h left (age 1500, no recorded hours): "
+            "NOTHING_TO_EXTEND, the ask is recorded"
+        ),
+        mode="enforce",
+        age_h=1500,
+        renew=(
+            409,
+            json.dumps(
+                {
+                    "detail": f"intent {I1} must extend: the ask is not above "
+                    "the current declaration"
+                }
+            ).encode(),
+        ),
+        expect=(0, "NOTHING_TO_EXTEND", 1, "nothing to extend"),
+        recorded=2160.0,
+    ),
+    dict(
+        row=(
+            "409 'must extend' at the cap with 660 h left (age 1500, stale recorded hours): "
+            "NOTHING_TO_EXTEND, the ask is recorded"
+        ),
+        mode="enforce",
+        age_h=1500,
+        declared=1400.0,
+        renew=(
+            409,
+            json.dumps(
+                {
+                    "detail": f"intent {I1} must extend: the ask is not above "
+                    "the current declaration"
+                }
+            ).encode(),
+        ),
+        expect=(0, "NOTHING_TO_EXTEND", 1, "nothing to extend"),
+        recorded=2160.0,
+    ),
+    dict(
         row="409 'must extend' naming another intent: ERROR",
         mode="enforce",
         age_h=800,
@@ -1075,6 +1512,13 @@ def test_the_renew_fault_and_outcome_table(row, monkeypatch, tmp_path, capsys):
     assert len(fake.flynn()) == calls, (
         f"{row['row']}: {len(fake.flynn())} ledger calls, want {calls}"
     )
+    if row.get("recorded") is not None:
+        saved = json.loads(t.read_text())
+        assert saved["provider"]["intent_max_hours"] == row["recorded"], (
+            f"{row['row']}: intent_max_hours "
+            f"{saved['provider'].get('intent_max_hours')!r} recorded, "
+            f"want {row['recorded']!r}\n{err}"
+        )
     if row.get("silent"):
         assert err == "", f"{row['row']}: expected silence\n{err}"
 
