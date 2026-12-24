@@ -18,7 +18,8 @@ probe (b) decides, and the line of the file where reading a run text stopped, if
 it did. A workflow past a cap is not read, and ends the same way.
 Known limit: a backslash in the tool word (`\\docker`, `d\\ocker`) is not decoded.
 Such a command, like every other spelling that is not literal, goes to the probe.
-The wiring will run the probe for every job, with the needs it must check.
+runner-pool.yml runs (a) only, on its `job-needs` input, through the standard-library file
+`runner_needs.py`. Nothing runs (b) or (c) yet.
 
 Exit codes:
   0  scan: nothing proven; probe: every required need is present
@@ -46,9 +47,17 @@ from dataclasses import dataclass
 
 import yaml
 
+from just_akash.runner_needs import (
+    REFUSAL_EXIT,
+    _declared_problem,
+    _escape_log_text,
+    _split_declared,
+    check_declared,
+    parse_amount,
+)
+
 #: CLI exit codes (see the module docstring), the failure_reason the workflow
 #: writes on a refusal, and the env var that declares a job's needs.
-REFUSAL_EXIT = 3
 BAD_INPUT_EXIT = 2
 NOTHING_CHECKED_EXIT = 5
 FAILURE_REASON = "JOB_REQUIRES_NAMESPACES"
@@ -81,32 +90,6 @@ CGROUP_V2_MEMORY_MAX = "/sys/fs/cgroup/memory.max"
 CGROUP_V2_MEMORY_CURRENT = "/sys/fs/cgroup/memory.current"
 CGROUP_V1_MEMORY_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
 CGROUP_V1_MEMORY_USAGE = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
-#: Printed values escape these: C0/DEL (a raw newline could open a `::`
-#: workflow-command line), the C1 block, U+2028/U+2029, lone surrogates.
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\x80-\x9f\u2028\u2029\ud800-\udfff]")
-
-#: (a) The fixed need names. The namespace and device needs are what the
-#: pool cannot give; memory, disk and exec-tmp admit before the lease —
-#: the job's SDL profile decides, and the in-lease probe verifies.
-KNOWN_NEEDS: tuple[str, ...] = (
-    "container-build",
-    "container-run",
-    "compose",
-    "user-namespace",
-    "mount-namespace",
-    "kvm",
-    "fuse",
-    "docker-socket",
-    "memory",
-    "disk",
-    "exec-tmp",
-)
-POOL_CAN_GIVE: frozenset[str] = frozenset({"memory", "disk", "exec-tmp"})
-#: The needs that carry a byte amount: a non-zero integer plus G or M
-#: ('memory:8G', 'disk:20G').
-AMOUNTED_NEEDS: frozenset[str] = frozenset({"memory", "disk"})
-_AMOUNT_RE = re.compile(r"([1-9][0-9]*)([GM])\Z")
-_AMOUNT_MULTIPLIERS = {"G": 1024**3, "M": 1024**2}
 #: (c) The tools and the needs each stands for; the rule reads no subcommand,
 #: so a tool is declared with every need of its set.
 TOOL_NEEDS: Mapping[str, tuple[str, ...]] = {
@@ -130,73 +113,6 @@ PROBE_TIMEOUT_S = 5.0
 #: The name prefix of the tiny script the exec-tmp check writes into TMPDIR,
 #: runs with a short timeout, and deletes again; each probe adds its own suffix.
 EXEC_TMP_SCRIPT = "rna-probe-exec-tmp"
-
-
-@dataclass(frozen=True)
-class Decision:
-    """The outcome of checking one declared need list."""
-
-    admitted: bool
-    reason: str = ""
-
-
-def parse_amount(raw: str) -> int | None:
-    """The byte count a need amount names: a non-zero integer plus G or M
-    ('8G', '256M'). None for anything else — '0G' included, which asks for
-    nothing and gets nothing, and amounts over twelve digits, which no
-    lease size can be (an int() past the digit limit would crash)."""
-    match = _AMOUNT_RE.fullmatch(raw.strip())
-    if match is None or len(match.group(1)) > 12:
-        return None
-    try:
-        return int(match.group(1)) * _AMOUNT_MULTIPLIERS[match.group(2)]
-    except (ValueError, OverflowError):
-        return None
-
-
-def _split_declared(part: str) -> tuple[str, str | None]:
-    """'memory:8G' -> ('memory', '8G'); a bare name -> (name, None)."""
-    if ":" in part:
-        name, amount = part.split(":", 1)
-        return name.strip(), amount.strip()
-    return part.strip(), None
-
-
-def _declared_problem(part: str) -> str | None:
-    """None when one declared need string is well formed, else the problem
-    (an unknown name or a malformed amount — a typo must not read as a
-    declaration)."""
-    name, amount = _split_declared(part)
-    if name not in KNOWN_NEEDS:
-        return f"unknown need '{_escape_log_text(part)}'; known: {', '.join(KNOWN_NEEDS)}"
-    if name in AMOUNTED_NEEDS:
-        if amount is None or parse_amount(amount) is None:
-            return (
-                f"malformed need '{_escape_log_text(part)}': {name} takes a non-zero "
-                "integer amount in G or M (for example 'memory:8G' or 'disk:20G')"
-            )
-    elif amount is not None:
-        return f"malformed need '{_escape_log_text(part)}': {name} takes no amount"
-    return None
-
-
-def check_declared(names: Iterable[str]) -> Decision:
-    """(a) BEFORE any lease: pure, no network. Empty admits; an unknown name
-    or a malformed amount refuses; a need the pool cannot give refuses with
-    the remedy. memory (with a byte amount), disk and exec-tmp admit here:
-    the job's SDL profile decides, and the in-lease probe verifies."""
-    for part in names:
-        problem = _declared_problem(part)
-        if problem is not None:
-            return Decision(False, problem)
-        name, _ = _split_declared(part)
-        if name not in POOL_CAN_GIVE:
-            return Decision(
-                False,
-                f"the runner pool can't give '{name}' (no CAP_SYS_ADMIN, no device access); "
-                "run this job on ubuntu-latest",
-            )
-    return Decision(True)
 
 
 @dataclass(frozen=True)
@@ -498,11 +414,6 @@ class WorkflowScan:
         return bool(self.findings)
 
 
-def _escape_log_text(value: str) -> str:
-    """Escape control chars so a printed value cannot open a `::` command line."""
-    return _CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", value)
-
-
 class _YamlText(str):
     """A text from the file that knows the line of the file where it starts."""
 
@@ -717,9 +628,9 @@ def refusal_message(file: str, findings: Iterable[ToolUse]) -> str:
         for use in findings
     )
     return (
-        f"REFUSED at admission: {named} — declare it (RUNNER_POOL_DECLARES_NEEDS) or run it "
-        "on ubuntu-latest: the runner pool has no CAP_SYS_ADMIN and no device access, and no "
-        "SDL stanza grants either"
+        f"REFUSED at admission: {named} — run it on ubuntu-latest: the runner pool has "
+        "no CAP_SYS_ADMIN and no device access, no SDL stanza grants either, and declaring the "
+        "need does not change that"
     )
 
 

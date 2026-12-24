@@ -32,6 +32,7 @@ from types import SimpleNamespace
 import pytest
 
 from just_akash import runner_namespace_admission as rna
+from just_akash import runner_needs
 
 
 def _wf(*run_lines: str) -> str:
@@ -159,13 +160,13 @@ class TestCheckDeclared:
         decision = rna.check_declared(["widgets"])
         assert not decision.admitted
         assert "unknown need 'widgets'" in decision.reason
-        for name in rna.KNOWN_NEEDS:
+        for name in runner_needs.KNOWN_NEEDS:
             assert name in decision.reason
 
     def test_every_need_the_pool_cannot_give_refuses_today(self):
         # The pool can give none of the namespace and device needs today.
-        for name in rna.KNOWN_NEEDS:
-            if name in rna.POOL_CAN_GIVE:
+        for name in runner_needs.KNOWN_NEEDS:
+            if name in runner_needs.POOL_CAN_GIVE:
                 continue
             decision = rna.check_declared([name])
             assert not decision.admitted, name
@@ -201,7 +202,7 @@ class TestCheckDeclared:
         assert bad in decision.reason
 
     def test_a_need_the_pool_can_give_admits(self, monkeypatch):
-        monkeypatch.setattr(rna, "POOL_CAN_GIVE", frozenset({"kvm"}))
+        monkeypatch.setattr(runner_needs, "POOL_CAN_GIVE", frozenset({"kvm"}))
         assert rna.check_declared(["kvm"]).admitted
         decision = rna.check_declared(["kvm", "fuse"])
         assert not decision.admitted
@@ -575,7 +576,7 @@ class TestProbeCli:
         assert code == rna.BAD_INPUT_EXIT
         err = capsys.readouterr().err
         assert "unknown need 'widgets'" in err
-        for name in rna.KNOWN_NEEDS:
+        for name in runner_needs.KNOWN_NEEDS:
             assert name in err
 
     def test_a_need_without_a_direct_check_is_missing(self, probe_env, capsys):

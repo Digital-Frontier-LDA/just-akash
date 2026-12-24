@@ -107,7 +107,35 @@ Every failure here names which world it came from, via the `failure_reason` outp
 | `RUNNER_NEVER_REGISTERED` | A provider won the lease, the runner never came online | Qualify that provider; it is a `runner_deny` candidate |
 | `GITHUB_API_UNAVAILABLE` | The runner listing was never readable, so the pool was never observable | **Your GitHub API budget** — see below. Never a verdict about a provider. |
 | `WALLET_TX_CONTENTION` | Concurrent provisioners on one Cosmos account rejected each other | See below. **Detection is inferred, not yet observed** — if a deploy fails unclassified, its raw output is printed so the matcher can be fixed from a real string. |
+| `JOB_NEEDS_REFUSED` | The `job-needs` map can't be read, or asks for something this pool doesn't have. Nothing was deployed | The error line names the job and the fix. See below |
 | `INDETERMINATE` | The tooling itself failed | Never a verdict about Akash |
+
+### Declaring what a job needs
+
+`job-needs` is optional. It maps a job id to what that job needs from the runner itself, and
+the pool job checks it before anything is deployed:
+
+```yaml
+      memory:    '16Gi'
+      storage:   '30Gi'
+      job-needs: '{"build": "memory:4Gi,disk:20Gi,exec-tmp", "lint": "memory:2Gi"}'
+```
+
+- `memory` and `disk` take a whole number of `Gi` or `Mi` (`G` and `M` mean the same here),
+  up to the pool's own `memory` and `storage`. `exec-tmp` is a temp directory that can run
+  programs.
+- The pool can't give `container-build`, `container-run`, `compose`, `user-namespace`,
+  `mount-namespace`, `kvm`, `fuse` or `docker-socket`. Declaring one is refused: run that job on
+  `ubuntu-latest`. A job that brings its own, such as a build inside an emulated machine, does
+  not need it from the runner and should not declare it.
+- A refusal fails the pool job. Jobs that need it are skipped, unless they run after a failure,
+  as with `always()`; those get the `ubuntu-latest` fallback.
+- Without a map nothing is refused, and the log says that nothing was declared and nothing was
+  checked. A job that is not in the map is unknown to the check.
+- A pass means that the pool's settings allow what was declared. It tests nothing on a runner,
+  and it doesn't show that the declaration is complete.
+- The check runs from the revision in `just-akash-ref`. Move that input and the `uses:` SHA
+  together: a revision without the check fails this step, with or without a map.
 
 ---
 
