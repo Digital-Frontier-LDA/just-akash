@@ -82,8 +82,7 @@ DECLARED_VARS: dict[str, str] = {
         "canary from a closed list, and the run is green only when every outcome is a pass "
         "(a renewal made, a proven bind, or the ledger's 'must extend' answer naming the "
         "intent). A missing secret, a wrong-shape targets file, a 409 that is not that "
-        "answer, a lost intent id, or a canary due for replacement fails the step and the "
-        "run."
+        "answer, a lost intent id, or a canary due for replacement fails the step and the run."
     ),
 }
 

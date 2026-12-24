@@ -970,12 +970,12 @@ def test_the_renew_step_makes_no_ledger_call_unless_the_repository_variable_says
     cmd = run.index("lease_intent renew")
     assert gate < cmd, "the gate must be checked before the renew command can run"
     lines = run.splitlines()
-    star = next(i for i, l in enumerate(lines) if l.strip().startswith("*)"))
+    star = next(i for i, line in enumerate(lines) if line.strip().startswith("*)"))
     branch = []
-    for l in lines[star + 1 :]:
-        if l.strip() == ";;":
+    for line in lines[star + 1 :]:
+        if line.strip() == ";;":
             break
-        branch.append(l)
+        branch.append(line)
     assert "exit 0" in "\n".join(branch), "the off branch itself must leave without the command"
     assert "--targets targets.json" in run  # ids and dseqs come from the targets state
 
@@ -1051,7 +1051,7 @@ def test_a_refused_bind_is_never_recorded_in_the_deploy_step():
     refusal that exited 0 would fall into the record and carry the abandoned id from
     run to run as if it were bound."""
     run = _canary_step("Deploy canaries")["run"]
-    line = next(l for l in run.splitlines() if "lease_intent bind" in l)
+    line = next(ln for ln in run.splitlines() if "lease_intent bind" in ln)
     assert "! uv run" in line, "the bind's rc must guard the record: a refusal must not take it"
     bind_at = run.index("lease_intent bind")
     record_at = run.index("intent_id", bind_at)
@@ -1066,12 +1066,12 @@ def test_a_missing_owner_fails_the_renew_step_visibly_when_renew_is_enabled():
     Collect + Publish (if: always()) instead of green with nothing measured."""
     step = _canary_step("Renew the bound intent")
     lines = step["run"].splitlines()
-    i = next(k for k, l in enumerate(lines) if '[ -z "$owner" ]' in l)
+    i = next(k for k, line in enumerate(lines) if '[ -z "$owner" ]' in line)
     block = []
-    for l in lines[i + 1 :]:
-        if l.strip() == "fi":
+    for line in lines[i + 1 :]:
+        if line.strip() == "fi":
             break
-        block.append(l)
+        block.append(line)
     block = "\n".join(block)
     assert "exit 1" in block, "an enabled renew that measured nothing must fail the step"
     assert "exit 0" not in block
@@ -1085,7 +1085,8 @@ def test_the_renew_texts_state_that_an_error_fails_the_step_and_the_run():
     root = Path(__file__).resolve().parents[1]
     inv = (root / ".github" / "scripts" / "check_repo_invariants.py").read_text()
     start = inv.index('"CANARY_INTENT_RENEW"')
-    entry = inv[start : inv.index('",\n', start)]
+    end = inv.index("\n    ),", start)
+    entry = inv[start:end]
     assert "never the run" not in entry
     assert "continue-on-error" not in entry
     assert "fails the step and the run" in entry
