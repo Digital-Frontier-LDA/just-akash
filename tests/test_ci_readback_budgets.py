@@ -117,6 +117,17 @@ def test_canary_job_covers_every_canary_create_at_the_child_budget():
     )
 
 
+# Every workflow in akash-wallet today (grep "group: akash-wallet" .github/workflows).
+WALLET_GROUP_WORKFLOWS = (
+    "auto-topup-audit.yml",
+    "bid-probe.yml",
+    "cleanup-stale.yml",
+    "close-orphans.yml",
+    "provider-canary.yml",
+    "provider-smoke.yml",
+)
+
+
 def _workflow_doc(name: str) -> dict:
     import yaml
 
@@ -125,12 +136,18 @@ def _workflow_doc(name: str) -> dict:
 
 def test_a_longer_canary_never_overlaps_or_is_cancelled_mid_create():
     """GA D-20261225-583: the canary starts every 30 minutes and may now run 45. Two
-    runs must never spend from the wallet at once, and a running one must never be
-    cancelled mid-create: every workflow that creates on that wallet shares ONE
-    concurrency group with cancel-in-progress false, so a new start waits in the queue
-    behind the running one instead of replacing it."""
+    canary runs must never spend at once, and a running one must never be cancelled
+    mid-create. The scheduled and maintenance workflows on the CI wallet share the
+    akash-wallet group with cancel-in-progress false, so a new start waits behind the
+    running one instead of replacing it. The two E2E jobs in ci.yml are the deliberate
+    exception: they hold their own lock, akash-ci-e2e, also never cancelled in progress
+    (#267, tests/test_ci_e2e_lock.py); their deployments carry other names, so the
+    read-back never takes one for a canary's or a smoke's.
+
+    GitHub keeps one PENDING run per group: a third arrival replaces the waiting one.
+    That can drop a waiting run; it never cancels a running one."""
     groups = {}
-    for name in ("provider-canary.yml", "provider-smoke.yml"):
+    for name in WALLET_GROUP_WORKFLOWS:
         conc = _workflow_doc(name).get("concurrency")
         assert isinstance(conc, dict), f"{name}: no top-level concurrency block"
         assert conc.get("cancel-in-progress") is False, (
@@ -138,7 +155,17 @@ def test_a_longer_canary_never_overlaps_or_is_cancelled_mid_create():
             "holding a live lease mid-create"
         )
         groups[name] = conc.get("group")
-    assert groups["provider-canary.yml"] == groups["provider-smoke.yml"] == "akash-wallet", groups
+    assert set(groups.values()) == {"akash-wallet"}, groups
+    ci_jobs = _workflow_doc("ci.yml")["jobs"]
+    e2e = {
+        name: job.get("concurrency")
+        for name, job in ci_jobs.items()
+        if name in ("e2e-shell", "e2e-secrets")
+    }
+    assert e2e == {
+        "e2e-shell": {"group": "akash-ci-e2e", "cancel-in-progress": False},
+        "e2e-secrets": {"group": "akash-ci-e2e", "cancel-in-progress": False},
+    }, e2e
     # The schedule really is every 30 minutes, so the 45-minute job DOES outlast it:
     # the shared group above is what keeps two from running at once.
     canary = _workflow_doc("provider-canary.yml")
