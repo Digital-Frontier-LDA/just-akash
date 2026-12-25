@@ -169,6 +169,33 @@ def test_a_proto_key_at_any_depth_is_refused(raw):
         _canon(raw)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "a: &a [*a]",  # a self-referencing list
+        "m: &m {n: *m}",  # a self-referencing mapping
+        "m:\n  a: &a [*a, 1]",  # a cycle inside a list value
+    ],
+    ids=["self-list", "self-dict", "cycle-in-list"],
+)
+def test_a_cyclic_document_is_the_typed_refusal(raw):
+    # PyYAML builds a container that contains itself from `a: &a [*a]`: the walk
+    # meets the same container twice on its CURRENT path and must refuse it as a
+    # cycle. (match= also keeps this honest: a RecursionError, which IS a
+    # RuntimeError, does not carry the word "cyclic" in its message.)
+    with pytest.raises(RuntimeError, match="cyclic"):
+        _canon(raw)
+
+
+def test_a_repeated_alias_is_not_a_cycle():
+    # `p: &s {x: 1}` with `q: *s` meets the anchored dict twice, but in SIBLING
+    # branches: it is not on the walk's current path the second time, so an ordinary
+    # repeated alias stays allowed (the "anchors" case above pins the same document
+    # end to end, including its re-serialisation).
+    canonical = _canon("m:\n  p: &s {x: 1}\n  q: *s")
+    assert json.loads(canonical) == {"m": {"p": {"x": 1}, "q": {"x": 1}}}
+
+
 def test_a_read_back_parse_failure_is_the_typed_refusal(monkeypatch):
     # The read-back yaml.safe_load can itself raise (a text the first parse accepted but
     # the re-serialisation does not): that must fail closed as the typed SDL_ERROR
