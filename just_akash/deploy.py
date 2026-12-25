@@ -25,7 +25,7 @@ import uuid
 from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from typing import Any, NoReturn, TypedDict, cast
 
 import yaml
 from akash_lease_core import Auction, AuctionPolicy, AuctionStatus, BidObservation
@@ -84,6 +84,7 @@ from .provenance import (
     OURS_PREFIXES,
     PLACEMENT_PREFIX,
     SIBLING_REAPED_PREFIX,
+    canonical_json_document,
     placement_keys,
     run_id_of,
     stamp_charter,
@@ -1309,6 +1310,341 @@ def _prepare_sdl_content(
         _log(logging.INFO, f"Injected {len(env_vars)} env var(s) into SDL (provider-visible)")
 
     return sdl_content
+
+
+# ── The canonical-form boundary (CodeRabbit #583; GA D-757) ─────────────────
+# Every malformed input — unparseable, unsafe to parse, over a limit, or past the
+# walk's node budget — is refused by _refuse_unparsed_sdl: one emit, one message, and
+# no quote of the document, which can carry secrets. The limits below are checked on
+# the RAW TEXT, before yaml.safe_load is even called, so a bad document never reaches
+# a parser or a serialiser.
+
+# The byte cap for one SDL text, checked on the raw text before anything is parsed.
+# The largest SDL in this repo is 5.5KB (sdl/github-runner-probe.yaml); a real-world
+# SDL is a few KB even with many services. 1_000_000 is ~200x the largest in this repo:
+# parsing 1MB of YAML takes milliseconds, and the cap bounds the canonical text's
+# memory (a document's JSON is O(n) in its text for any sane document). Beyond it is
+# not an SDL this tool should canonicalise — and the refusal is the cheapest possible:
+# a length check, no parse.
+MAX_CANONICAL_SDL_BYTES = 1_000_000
+
+# The nesting-depth cap for one SDL text, measured on the raw text without parsing
+# (_max_sdl_depth). Real SDLs are ≤ ~10 levels (version/profiles/compute/<name>/
+# resources/<kind>/<field>); 100 is 10x that. Its real job: stay far below the nesting
+# at which PyYAML's own constructor overflows a default-limit interpreter (~300-450
+# levels) — a text that PASSES the tripwire is guaranteed to parse without a
+# RecursionError at the default limit; the parse-boundary catch below is only the
+# backstop for non-default limits.
+MAX_CANONICAL_SDL_DEPTH = 100
+
+# The traversal budget of the document walk: every node of the parsed document's
+# LOGICAL tree is billed — each alias expansion counted as a fresh visit — and the
+# walk's own depth is billed against the same number. 10_000 is ~100x the largest SDL
+# in this repo and ~500x any real one: a document that needs more visits to walk is
+# already megabytes of YAML, and its alias-expanded canonical JSON is far larger
+# still. The 12-level anchor bomb (~340B of YAML, ~24.5K logical nodes, 21MB of JSON
+# at 16 levels) is refused on the 10_000th visit — microseconds, before json.dumps
+# has materialised a byte of it. The depth half refuses what the visit count cannot:
+# a shallow alias CHAIN (a16 wraps a15 wraps ...), whose visit count is small but
+# whose depth would overflow any recursive consumer (the encoder, the read-back).
+CANONICAL_NODE_BUDGET = 10_000
+
+# The serialisation boundary's overflow set (GA D-757): a depth or an encode failure
+# past what the interpreter can carry is the one fixed refusal, never a raw traceback.
+_BOUNDARY_OVERRUNS = (RecursionError, OverflowError, UnicodeEncodeError)
+
+# What yaml.safe_load can raise on bad TEXT (the parse boundary, GA D-757): YAMLError,
+# and the built-ins PyYAML's scalar constructors raise raw (UnicodeDecodeError is a
+# ValueError; AttributeError is `!!timestamp nope`, whose regex match is None).
+_PARSE_FAILURES = (
+    yaml.YAMLError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    KeyError,
+    IndexError,
+    RecursionError,
+    OverflowError,
+)
+
+
+class _NodeBudgetExceeded(ValueError):
+    """The document walk exceeded CANONICAL_NODE_BUDGET (visits or depth): alias
+    expansion would materialise far more JSON than an SDL before json.dumps could."""
+
+
+def _refuse_unparsed_sdl() -> NoReturn:
+    """The ONE fixed refusal for any SDL the canonical form cannot process: a document
+    that does not parse (or does not parse safely — a bad explicit scalar raises raw
+    ValueError, deep nesting a RecursionError), that is not UTF-8 encodable, that
+    overflows the byte/depth tripwire or the walk's node budget, or whose
+    serialisation/read-back overflows the interpreter's recursion. Every site emits
+    the same SDL_ERROR and raises the same message: none may quote the document, and
+    a caller never has to tell which refusal fired.
+    """
+    emit(
+        Code.SDL_ERROR,
+        "error",
+        "the SDL could not be parsed for the canonical opt-out submission",
+    )
+    raise RuntimeError(
+        "the SDL could not be parsed for the canonical opt-out submission ("
+        "--allow-third-party-providers); nothing was created"
+    ) from None
+
+
+def _max_sdl_depth(text: str) -> int:
+    """A cheap raw-text nesting estimate — no parsing. The deepest block indent (every
+    space is at most one nesting level: YAML allows 1-space indents, so the max indent
+    is an UPPER bound on block depth) plus the peak flow-bracket balance carried across
+    lines (counted naively: a bracket inside a quoted string or a comment can only
+    inflate the estimate, which is the safe direction for a tripwire). Blank and
+    comment-only lines carry no structure and are skipped.
+    """
+    max_indent = 0
+    max_flow = 0
+    flow = 0
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > max_indent:
+            max_indent = indent
+        for ch in stripped:
+            if ch in "[{":
+                flow += 1
+                if flow > max_flow:
+                    max_flow = flow
+            elif ch in "]}":
+                flow -= 1
+    return max_indent + max_flow
+
+
+def _has_proto_key(node: object) -> bool:
+    """True when a `__proto__` key sits anywhere in the parsed document, at any depth.
+
+    An ITERATIVE walk — its recursive predecessor raised RecursionError on a deep
+    alias chain instead of finishing — that bills every node it enters, each alias
+    expansion included, against CANONICAL_NODE_BUDGET (in visits) and the budget
+    again in the walk's own depth, so a document whose logical tree is far larger or
+    far deeper than its text is refused before json.dumps would materialise it. A
+    container met a second time on the CURRENT path (a self-referencing anchor,
+    ``a: &a [*a]``) is a cycle and raises ValueError; one met in a different branch
+    (``p: &s {x: 1}`` with ``q: *s``) is an ordinary repeated alias and stays
+    allowed, just billed twice.
+    """
+    on_path: set[int] = set()
+    visits = 0
+
+    # A frame is [node, child_iterator] — the iterator is empty for a scalar.
+    # Entering a container puts its id on the path; leaving it drops the id, so an
+    # alias shared by sibling branches is not a cycle.
+    def enter(n: object) -> list:
+        nonlocal visits
+        visits += 1
+        # Depth = the ancestors already on the stack + the node being entered.
+        if visits > CANONICAL_NODE_BUDGET or len(stack) + 1 > CANONICAL_NODE_BUDGET:
+            raise _NodeBudgetExceeded(
+                f"the parsed SDL exceeds the canonical node budget ({CANONICAL_NODE_BUDGET})"
+            )
+        if isinstance(n, (dict, list)):
+            if id(n) in on_path:
+                raise ValueError("the parsed SDL contains a cyclic structure")
+            on_path.add(id(n))
+            return [n, iter(n.values()) if isinstance(n, dict) else iter(n)]
+        return [n, iter(())]
+
+    stack: list = []
+    frame = enter(node)
+    while True:
+        n = frame[0]
+        if isinstance(n, dict) and "__proto__" in n:
+            return True
+        try:
+            child = next(frame[1])
+        except StopIteration:
+            if isinstance(n, (dict, list)):
+                on_path.discard(id(n))
+            if not stack:
+                return False
+            frame = stack.pop()
+            continue
+        stack.append(frame)
+        frame = enter(child)
+
+
+def _canonical_sdl_text(sdl_content: str) -> str:
+    """The canonical submission form of an SDL for the opt-out (just-akash-at3, GA
+    D-20261222-233, option b): one parse decides both.
+
+    Parse the run-stamped SDL exactly once, count the GPUs from that parsed document, and return
+    the ASCII-escaped JSON of the same document — valid YAML with none of the ambiguity PyYAML
+    and the Console's js-yaml disagree on (duplicate keys, merge keys, anchors/aliases, tags,
+    a second document). The Console would deploy exactly what was counted. The placement-key
+    line scanners do not read the canonical form: it is not reachable through deploy()
+    (GA D-20261225-521), so they never see it, and a JSON SDL is not special-cased for them.
+
+    In place for the opt-out, not reachable through deploy(): GA D-20261225-521 keeps the
+    third-party flag refusing, so this function and its direct tests
+    (tests/test_deploy_canonical_sdl.py) stand alone until the opt-out is restored.
+    An SDL whose GPU count cannot be read (DerivedProfiles.unavailable_reason set) is NOT
+    refused here: it is only logged, and the log does not carry the reason, which can quote
+    SDL values. Whoever wires the opt-out must refuse on unavailable_reason.
+    Fails closed, before anything is created: a
+    document that is not UTF-8 encodable, that overflows the raw-text byte or depth
+    limit (checked BEFORE parsing), that does not parse — or does not parse safely, a
+    bad explicit scalar (`!!int nope`) raising raw ValueError and deep nesting a
+    RecursionError — that is not a mapping, that carries a `__proto__` key at any
+    depth, whose logical tree overflows the walk's node budget (alias expansion, the
+    anchor bomb, or a deep alias chain), or whose values no JSON can carry (a
+    timestamp, binary, NaN) — or whose re-serialisation would not read back as exactly
+    the counted document — is refused. Every one of these is the ONE fixed refusal
+    (the parse message, SDL_ERROR): none quotes the document, and a RecursionError or
+    a raw ValueError never reaches a caller.
+    """
+    # A leading BOM is not structure the two parsers read the same: strip it. The canonical
+    # form (JSON) never carries one back, so the Console never sees one.
+    text = sdl_content.lstrip("\ufeff")
+    # GA D-757(b): the size and depth limits are checked on the RAW TEXT, before
+    # yaml.safe_load is even called: text that is not UTF-8 encodable (a lone
+    # surrogate — the only in-process shape of non-UTF-8 bytes) cannot round-trip
+    # through the Console, and text over the byte or depth limit is not an SDL. The
+    # one fixed refusal — and the cheapest possible: no parser is involved.
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeError:
+        _refuse_unparsed_sdl()
+    if size > MAX_CANONICAL_SDL_BYTES:
+        _refuse_unparsed_sdl()
+    if _max_sdl_depth(text) > MAX_CANONICAL_SDL_DEPTH:
+        _refuse_unparsed_sdl()
+    try:
+        doc = yaml.safe_load(text)
+    except _PARSE_FAILURES:
+        # PyYAML's constructors raise assorted built-ins for bad input, not only YAMLError:
+        # ValueError for `v: !!int nope` or a bad !!float, AttributeError for
+        # `!!timestamp nope`, RecursionError for nesting past the interpreter's budget.
+        # Each means "could not be parsed": the one fixed refusal, never the raw error
+        # (GA D-757). Named, not a broad except: the unmeasured-green ratchet (R1) and the
+        # rule that a bug of ours must not read as bad input.
+        _refuse_unparsed_sdl()
+    if not isinstance(doc, dict):
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL root is not a mapping for the canonical opt-out submission",
+        )
+        raise RuntimeError(
+            "the SDL root must be a mapping for the canonical opt-out submission "
+            "(--allow-third-party-providers); nothing was created"
+        )
+    # A `__proto__` key at any depth: a YAML reader that assigns keys plainly (the Console's
+    # js-yaml) would set the containing object's prototype instead of a value, and the GPUs
+    # would not be counted as submitted. PyYAML reads it as an ordinary key, so the round
+    # trip below cannot see it: the refusal walks the document itself.
+    try:
+        has_proto_key = _has_proto_key(doc)
+    except _NodeBudgetExceeded:
+        # Alias expansion past the node budget (the anchor bomb) or a logical depth
+        # past it (a deep alias chain): the canonical JSON would be far larger than
+        # an SDL. Refused before json.dumps has materialised a byte of it — the one
+        # fixed refusal.
+        _refuse_unparsed_sdl()
+    except ValueError:
+        # A self-referencing anchor (a: &a [*a]) is a cycle: the walk raises ValueError
+        # when it meets the container twice on the current path — refuse it as the
+        # typed SDL_ERROR.
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL carries a cyclic structure the canonical opt-out submission refuses",
+        )
+        raise RuntimeError(
+            "the SDL carries a cyclic structure: the canonical opt-out submission's "
+            "walk cannot finish it (--allow-third-party-providers); nothing was created"
+        ) from None
+    if has_proto_key:
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL carries a __proto__ key the canonical opt-out submission refuses",
+        )
+        raise RuntimeError(
+            "the SDL carries a __proto__ key: the Console's YAML reader may set an "
+            "object's prototype instead of the value, so the GPUs would not be counted "
+            "as submitted (--allow-third-party-providers); nothing was created"
+        )
+    try:
+        canonical = canonical_json_document(doc)
+    except (TypeError, ValueError):
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL carries a value no JSON can hold for the canonical opt-out submission",
+        )
+        raise RuntimeError(
+            "the SDL carries a value no JSON can hold (a timestamp, binary or non-finite "
+            "number) for the canonical opt-out submission (--allow-third-party-providers); "
+            "nothing was created"
+        ) from None
+    except _BOUNDARY_OVERRUNS:
+        # A logical depth (a shallow alias chain) that overflowed the recursive encoder
+        # rather than a value: the one fixed refusal, never a raw traceback.
+        _refuse_unparsed_sdl()
+    # The text must read back as EXACTLY the document counted: a re-serialisation that changes
+    # a key's type or a float's class is not the same document, and would re-open the
+    # PyYAML-vs-js-yaml disagreement this exists to close. A read-back that does not even
+    # parse is the same refusal, not a raw YAMLError.
+    try:
+        read_back = yaml.safe_load(canonical)
+    except yaml.YAMLError:
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL's canonical re-serialisation cannot be read back as the counted document",
+        )
+        raise RuntimeError(
+            "the SDL's canonical re-serialisation cannot be read back as the counted document "
+            "(--allow-third-party-providers); nothing was created"
+        ) from None
+    except _BOUNDARY_OVERRUNS:
+        _refuse_unparsed_sdl()
+    try:
+        same_document = read_back == doc
+    except _BOUNDARY_OVERRUNS:
+        _refuse_unparsed_sdl()
+    if not same_document:
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL's canonical re-serialisation would not read back as the counted document",
+        )
+        raise RuntimeError(
+            "the SDL's canonical re-serialisation would not read back as the counted document "
+            "(--allow-third-party-providers); nothing was created"
+        )
+    # The GPUs counted, from the very document that is submitted: the round-trip above proves
+    # this text parses to exactly `doc`, so the count and the submission cannot diverge.
+    try:
+        profiles = derive_resource_profiles(canonical)
+    except _BOUNDARY_OVERRUNS:
+        _refuse_unparsed_sdl()
+    if profiles.unavailable_reason is not None:
+        # The reason can quote SDL values into a log, so it is not logged: an uncountable
+        # SDL is only logged here, and whoever wires the opt-out must refuse on
+        # unavailable_reason (see the docstring).
+        detail = (
+            "GPU count unavailable (reason not logged; the opt-out wiring must refuse "
+            "on unavailable_reason)"
+        )
+    else:
+        detail = profiles.describe()
+    _log(
+        logging.INFO,
+        "OPT_OUT canonical SDL (one parse decides the count and the submission): " + detail,
+    )
+    return canonical
 
 
 def _check_wallet_credit(client: AkashConsoleAPI, deposit: float) -> None:

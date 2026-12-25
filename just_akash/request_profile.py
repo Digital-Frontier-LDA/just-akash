@@ -35,7 +35,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, Inexact, InvalidOperation, Overflow, localcontext
 from typing import Any
 
 import yaml
@@ -96,6 +96,12 @@ class DerivedProfiles:
         return f"REQUEST_PROFILE {groups} {source}"
 
 
+# Far past any real request (10^12 millicores is a billion cores), and small enough that
+# every check below is exact arithmetic on a short number.
+_MAX_CPU_MILLICORES = 10**12
+_CPU_EXPONENT_BOUND = 15
+
+
 def _mapping(value: object, where: str) -> dict:
     if not isinstance(value, dict):
         raise _Unreadable(f"{where} is not a mapping")
@@ -108,12 +114,34 @@ def _cpu_millicores(value: object) -> int:
     text = str(value).strip() if isinstance(value, (int, float, str)) else None
     if not text:
         raise _Unreadable("cpu units missing or not scalar")
+    in_millis = text.endswith("m")
     try:
-        millis = Decimal(text[:-1]) if text.endswith("m") else Decimal(text) * 1000
+        number = Decimal(text[:-1] if in_millis else text)
     except InvalidOperation as exc:
         raise _Unreadable(f"cpu units {text!r} is not a number") from exc
+    # NaN, sNaN and ±Infinity parse as Decimal but would signal in the arithmetic, the
+    # comparison or the int() below: is_finite() is the check that does not signal.
+    if not number.is_finite():
+        raise _Unreadable(f"cpu units {text!r} is not a finite number of millicores")
+    # Decimal(str) ignores the context's exponent range, so the size is bounded BEFORE any
+    # arithmetic: a huge exponent ("1e9999999999", "1e9999999999m") would otherwise overflow
+    # or build an enormous int, and a tiny one ("1e-9999999999") underflow to 0 millicores.
+    if (
+        not number.is_zero()
+        and not -_CPU_EXPONENT_BOUND <= number.adjusted() <= _CPU_EXPONENT_BOUND
+    ):
+        raise _Unreadable(f"cpu units {text!r} is out of range")
+    with localcontext() as ctx:
+        ctx.prec = 64
+        ctx.traps[Inexact] = True
+        try:
+            millis = number if in_millis else number * 1000
+        except (Inexact, InvalidOperation, Overflow) as exc:
+            raise _Unreadable(f"cpu units {text!r} is not a whole number of millicores") from exc
     if millis < 0 or millis != millis.to_integral_value():
         raise _Unreadable(f"cpu units {text!r} is not a whole number of millicores")
+    if millis > _MAX_CPU_MILLICORES:
+        raise _Unreadable(f"cpu units {text!r} is out of range")
     return int(millis)
 
 

@@ -179,6 +179,24 @@ def test_cpu_units(units: object, millicores: int) -> None:
         ("zero count", "{profile: small, count: 3}", "{profile: small, count: 0}"),
         ("undeclared compute profile", "{profile: small, count: 3}", "{profile: nope, count: 3}"),
         ("fractional millicore", "cpu: {units: 0.5}", "cpu: {units: 0.0005}"),
+        # Quoted non-finite values parse as Decimal and used to escape as
+        # InvalidOperation/OverflowError instead of becoming a stated reason.
+        ("quoted NaN cpu", "cpu: {units: 0.5}", 'cpu: {units: "NaN"}'),
+        ("quoted sNaN cpu", "cpu: {units: 0.5}", 'cpu: {units: "sNaN"}'),
+        ("quoted Infinity cpu", "cpu: {units: 0.5}", 'cpu: {units: "Infinity"}'),
+        ("quoted Infinitym cpu", "cpu: {units: 0.5}", 'cpu: {units: "Infinitym"}'),
+        ("exponent past the decimal range", "cpu: {units: 0.5}", 'cpu: {units: "1e9999999999"}'),
+        # The millicore form does no arithmetic, so it never overflowed: it must still be
+        # bounded before int() (it used to try to build a 10-billion-digit integer).
+        ("huge exponent in millicores", "cpu: {units: 0.5}", 'cpu: {units: "1e9999999999m"}'),
+        ("large in-range exponent", "cpu: {units: 0.5}", 'cpu: {units: "1e5000"}'),
+        ("more cores than any request", "cpu: {units: 0.5}", "cpu: {units: 1000000000000}"),
+        # A tiny exponent used to underflow to 0 millicores in * 1000 and pass as zero.
+        ("exponent below the decimal range", "cpu: {units: 0.5}", 'cpu: {units: "1e-9999999999"}'),
+        ("too many digits to be exact", "cpu: {units: 0.5}", 'cpu: {units: "0.' + "1" * 80 + '"}'),
+        # The GPU-count path must fail closed on the same values (it already does:
+        # "NaN" is not a digit string) — pinned so it stays that way.
+        ("quoted NaN gpu units", "gpu: {units: 1}", 'gpu: {units: "NaN"}'),
     ],
 )
 def test_unreadable_input_yields_no_profile_and_a_reason(label: str, old: str, new: str) -> None:
