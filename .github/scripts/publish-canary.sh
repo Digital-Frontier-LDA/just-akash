@@ -55,6 +55,15 @@ fi
 
 cp "$SRC_PROM"    "$tmp/canary-metrics.prom"
 cp "$SRC_STATE"   "$tmp/canary-state.json"
+
+# A run whose prior-state fetch failed started from an empty target set and would
+# publish canary-targets.json WITHOUT the recorded intent ids the branch still
+# has: every later renew would then fail (NO_INTENT_ID) until someone restored
+# the ids by hand. Keep them from the branch for the same dseq, and say so
+# (round 7). A replaced lease has a new dseq, so its old id is not resurrected.
+if [ -n "$ls_out" ] && [ -s "$tmp/canary-targets.json" ]; then
+  python3 "$(dirname "$0")/keep_intent_state.py" "$SRC_TARGETS" "$tmp/canary-targets.json"
+fi
 cp "$SRC_TARGETS" "$tmp/canary-targets.json"
 
 git -C "$tmp" add canary-metrics.prom canary-state.json canary-targets.json

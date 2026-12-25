@@ -57,6 +57,7 @@ guessed at: no close, no create, one clear line naming the dseq.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -279,9 +280,10 @@ class Ledger:
         """Raise a bound intent's limits in place (the ledger's /{id}/renew): measured
         from the lease's creation, must go UP, stops at the per-lease cap. True when
         raised. False only for the 409 that says the limits must extend AND names this
-        intent: the ask is not above what is already allowed, and that is not an error.
-        Any other 409 -- a closed, abandoned or unbound intent -- is an error, not a
-        pass (round 4)."""
+        intent id as a WHOLE VALUE (the same rule bind uses: an id inside a longer
+        token is not this intent): the ask is not above what is already allowed, and
+        that is not an error. Any other 409 -- a closed, abandoned or unbound intent
+        -- is an error, not a pass (round 4; the whole-value match is round 7)."""
         if not _ID.fullmatch(iid):
             raise IntentError("renew needs an intent id")
         status, out = self._post(
@@ -292,7 +294,9 @@ class Ledger:
             return True
         if status == 409:
             body = json.dumps(out)
-            if "must extend" in body.lower() and iid in body:
+            if "must extend" in body.lower() and re.search(
+                rf"(?<![A-Za-z0-9-]){re.escape(iid)}(?![A-Za-z0-9-])", body
+            ):
                 return False
             raise IntentError(
                 f"renew {iid} conflict (HTTP 409): the ledger's answer is not "
@@ -534,13 +538,22 @@ def _read_targets(path: str) -> dict:
 
 def _write_targets(path: str, doc: dict) -> None:
     """The same shape ensure.py writes (sorted keys, 2-space indent, trailing newline),
-    so the file renew touched is the file the collector and the next run read."""
+    so the file renew touched is the file the collector and the next run read. Atomic:
+    a temp file in the same directory, then a rename over the original, so a failure
+    can never leave a truncated or half-written file -- and a failure is a refusal, not
+    a WARN: a renewal that cannot be saved must not end green (round 7)."""
+    tmp = f"{path}.tmp"
     try:
-        with open(path, "w") as f:
+        with open(tmp, "w") as f:
             json.dump(doc, f, indent=2, sort_keys=True)
             f.write("\n")
+        os.replace(tmp, path)
     except OSError as e:
-        _log(f"WARN: could not write the targets {path} ({type(e).__name__})")
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise IntentError(
+            f"could not save the raised hours to {path} ({type(e).__name__})"
+        ) from None
 
 
 def summarize(results: list[tuple[str, str, str]]) -> tuple[int, list[str]]:
@@ -614,6 +627,19 @@ def renew_one(
             None,
         )
     if ledger.renew(intent_id, plan["max_hours"], plan["max_spend_act"]):
+        left = plan["max_hours"] - plan["age_h"]
+        if plan["max_hours"] >= FLYNN_MAX_HOURS and left <= margin_h:
+            # Raised to the cap, but the MEASURED age is already inside the margin:
+            # the next renewal cannot extend it, so the report comes NOW with the
+            # raise still recorded -- a RENEWED green would hide it until the next
+            # run (round 7).
+            return (
+                DUE_FOR_REPLACEMENT,
+                f"intent {intent_id} renewed to the {FLYNN_MAX_HOURS:g} h cap, but the "
+                f"measured age {plan['age_h']:.0f} h leaves {left:.0f} h "
+                f"(margin {margin_h:g} h) - needs replacement; a renewal cannot extend it",
+                plan["max_hours"],
+            )
         return (
             RENEWED,
             f"intent {intent_id} renewed ({plan['max_hours']:g} h, {plan['max_spend_act']:g} ACT)",
@@ -677,7 +703,20 @@ def _renew(
                 [provider, ERROR, f"the entry for {provider} is not an object - refusing it"]
             )
             continue
-        if not entry.get("live"):
+        live = entry.get("live")
+        if not isinstance(live, bool):
+            # A missing live key, or one that is not a boolean, is a refusal, not a
+            # silent skip: the target is named, and a non-empty string like 'false'
+            # must not read as live (round 7).
+            slots.append(
+                [
+                    provider,
+                    ERROR,
+                    f"the live key for {provider} is missing or not a boolean - refusing it",
+                ]
+            )
+            continue
+        if not live:
             continue  # not a target
         dseq = str(entry.get("dseq") or "")
         slot = [dseq or provider, NOT_MEASURED, ""]
@@ -694,13 +733,31 @@ def _renew(
                 f"bound it, or the canary keeps its current declaration",
             ]
             continue
+        raw = entry.get("intent_max_hours") or 0
+        try:
+            declared = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            slot[1:] = [
+                ERROR,
+                f"intent_max_hours {raw!r} for {provider} is not a number - refusing it",
+            ]
+            continue
+        if not math.isfinite(declared) or declared < 0 or declared > FLYNN_MAX_HOURS:
+            # A hand-typed value above the cap (or a non-finite one) must not read as
+            # 'plenty of margin left' and end green (round 7).
+            slot[1:] = [
+                ERROR,
+                f"intent_max_hours {declared!r} for {provider} is not a finite hour "
+                f"count between 0 and {FLYNN_MAX_HOURS:g} - refusing it",
+            ]
+            continue
         try:
             outcome, detail, hours = renew_one(
                 ledger=ledger,
                 owner=owner,
                 dseq=dseq,
                 intent_id=intent_id,
-                declared_hours=float(entry.get("intent_max_hours") or 0),
+                declared_hours=declared,
                 transport=transport,
                 group_prefix=group_prefix,
                 horizon_h=horizon_h,
@@ -729,7 +786,12 @@ def _renew(
             ]
         )
     if dirty:
-        _write_targets(targets_path, doc)
+        try:
+            _write_targets(targets_path, doc)
+        except IntentError as e:
+            # The raise happened but its record was not saved: red, and said so --
+            # a green would re-measure the stale hours on the next run (round 7).
+            slots.append(["renew", ERROR, str(e)])
     rc, lines = summarize([(slot[0], slot[1], slot[2]) for slot in slots])
     for line in lines:
         _log(line)

@@ -116,8 +116,8 @@ def declared_call_secrets(text: str) -> set[str]:
     from this repo.
 
     A file that does not parse RAISES: its declared secrets were not measured, and
-    an unmeasured result must fail or report, never be read as "none" (the ratchet's
-    R1). The caller reports the file.
+    an unmeasured result must fail or report, never be read as "none". The caller
+    reports the file.
     """
     try:
         import yaml
