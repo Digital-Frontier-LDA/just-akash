@@ -74,9 +74,7 @@ JSON_SDL_DOC = {
     "services": {"web": {"image": "python:3.13-slim"}},
 }
 JSON_SDL = json.dumps(JSON_SDL_DOC, indent=2) + "\n"
-FLEET_JSON_SDL = (
-    json.dumps(JSON_SDL_DOC, indent=2).replace("just-akash-gpu", "fleet-gpu") + "\n"
-)
+FLEET_JSON_SDL = json.dumps(JSON_SDL_DOC, indent=2).replace("just-akash-gpu", "fleet-gpu") + "\n"
 
 
 def test_a_json_sdl_with_our_keys_is_submitted_unstamped_as_on_main(tmp_path):
@@ -97,7 +95,9 @@ def test_a_json_sdl_with_a_fleet_key_is_unstampable_for_the_charter_gate(tmp_pat
     path = tmp_path / "fleet.json"
     path.write_text(FLEET_JSON_SDL, encoding="utf-8")
     keys, unscanned = deploy_mod._sdl_placement_keys(str(path), False)
-    assert keys == []
+    # Exactly main's answer (checked on the test machine at main c5f23b8b): the key is
+    # reported, and reported as unscanned, so the charter gate refuses before create.
+    assert keys == ["fleet-gpu"]
     assert unscanned == ["fleet-gpu"]
 
 
@@ -226,6 +226,7 @@ def test_an_uncountable_sdl_is_returned_and_logged_without_an_sdl_value(monkeypa
     assert all("canaryXYZ987" not in line for line in lines)
     # The docstring says who must refuse.
     docstring = deploy_mod._canonical_sdl_text.__doc__
+    assert docstring is not None
     assert "unavailable_reason" in docstring
     assert "refuse" in docstring
 
