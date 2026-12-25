@@ -378,7 +378,7 @@ jobs:
             #      quiet provider silently takes down the canaries for the whole fleet;
             #   2. every later step that carries no `if:` guard (re-resolve targets,
             #      renew) is skipped after a failed step; collect and publish carry
-            #      `if: ${{ !cancelled() }}`, which runs them after a failure but not
+            #      an if: on not-cancelled, which runs them after a failure but not
             #      after a cancel.
             #
             # (2) is the serious one. The .prom is scraped off the telemetry branch, so
