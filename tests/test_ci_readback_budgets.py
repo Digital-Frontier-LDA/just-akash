@@ -115,3 +115,36 @@ def test_canary_job_covers_every_canary_create_at_the_child_budget():
         "plus setup and collect. A kill mid-create publishes neither the orphan report "
         "nor the telemetry this workflow exists to publish."
     )
+
+
+def _workflow_doc(name: str) -> dict:
+    import yaml
+
+    return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+
+def test_a_longer_canary_never_overlaps_or_is_cancelled_mid_create():
+    """GA D-20261225-583: the canary starts every 30 minutes and may now run 45. Two
+    runs must never spend from the wallet at once, and a running one must never be
+    cancelled mid-create: every workflow that creates on that wallet shares ONE
+    concurrency group with cancel-in-progress false, so a new start waits in the queue
+    behind the running one instead of replacing it."""
+    groups = {}
+    for name in ("provider-canary.yml", "provider-smoke.yml"):
+        conc = _workflow_doc(name).get("concurrency")
+        assert isinstance(conc, dict), f"{name}: no top-level concurrency block"
+        assert conc.get("cancel-in-progress") is False, (
+            f"{name}: cancel-in-progress must be false, or a new start cancels a run "
+            "holding a live lease mid-create"
+        )
+        groups[name] = conc.get("group")
+    assert groups["provider-canary.yml"] == groups["provider-smoke.yml"] == "akash-wallet", groups
+    # The schedule really is every 30 minutes, so the 45-minute job DOES outlast it:
+    # the shared group above is what keeps two from running at once.
+    on = _workflow_doc("provider-canary.yml").get(True) or _workflow_doc("provider-canary.yml").get("on")
+    crons = [c["cron"] for c in on["schedule"]]
+    assert crons == ["5,35 * * * *"], crons
+    job = _workflow_doc("provider-canary.yml")["jobs"]
+    assert any(int(j.get("timeout-minutes", 0)) > 30 for j in job.values()), (
+        "if the canary job ever fits in 30 minutes again, this test's premise changed"
+    )
