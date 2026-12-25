@@ -1351,9 +1351,21 @@ CANONICAL_NODE_BUDGET = 10_000
 
 # The serialisation boundary's overflow set (GA D-757): a depth or an encode failure
 # past what the interpreter can carry is the one fixed refusal, never a raw traceback.
-# (UnicodeDecodeError is a ValueError subclass — the parse catch lists the ruling's
-# six names explicitly so they are all visible at one site.)
 _BOUNDARY_OVERRUNS = (RecursionError, OverflowError, UnicodeEncodeError)
+
+# What yaml.safe_load can raise on bad TEXT (the parse boundary, GA D-757): YAMLError,
+# and the built-ins PyYAML's scalar constructors raise raw (UnicodeDecodeError is a
+# ValueError; AttributeError is `!!timestamp nope`, whose regex match is None).
+_PARSE_FAILURES = (
+    yaml.YAMLError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    KeyError,
+    IndexError,
+    RecursionError,
+    OverflowError,
+)
 
 
 class _NodeBudgetExceeded(ValueError):
@@ -1509,12 +1521,13 @@ def _canonical_sdl_text(sdl_content: str) -> str:
         _refuse_unparsed_sdl()
     try:
         doc = yaml.safe_load(text)
-    except Exception:  # noqa: BLE001 - the parse boundary: any failure is the one refusal
-        # Not a list of names: PyYAML's constructors raise assorted built-ins for bad
-        # input, not only YAMLError (ValueError for `v: !!int nope` or a bad !!float,
-        # AttributeError for `!!timestamp nope`, RecursionError for nesting past the
-        # interpreter's budget). Whatever safe_load raises on this text means "could not
-        # be parsed": the one fixed refusal, never the raw error (GA D-757).
+    except _PARSE_FAILURES:
+        # PyYAML's constructors raise assorted built-ins for bad input, not only YAMLError:
+        # ValueError for `v: !!int nope` or a bad !!float, AttributeError for
+        # `!!timestamp nope`, RecursionError for nesting past the interpreter's budget.
+        # Each means "could not be parsed": the one fixed refusal, never the raw error
+        # (GA D-757). Named, not a broad except: the unmeasured-green ratchet (R1) and the
+        # rule that a bug of ours must not read as bad input.
         _refuse_unparsed_sdl()
     if not isinstance(doc, dict):
         emit(
