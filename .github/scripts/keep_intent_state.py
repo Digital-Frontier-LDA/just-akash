@@ -34,12 +34,24 @@ def merge_intent_state(incoming_path: str, branch_path: str) -> list[str]:
     if not isinstance(incoming, dict) or not isinstance(branch, dict):
         return []
     kept: list[str] = []
+    if not incoming and branch:
+        # The run's targets are empty (the fetch failed and nothing was written):
+        # publishing {} would overwrite every recorded id, so keep the branch whole.
+        incoming = {p: dict(v) for p, v in branch.items() if isinstance(v, dict)}
+        kept = [f"{p} (whole entry)" for p in incoming]
     for provider, old in branch.items():
         if not isinstance(old, dict):
             continue
         new = incoming.get(provider)
-        if not isinstance(new, dict) or new.get("dseq") != old.get("dseq"):
-            continue  # no such entry, or a replaced lease: nothing to keep
+        if not isinstance(new, dict):
+            continue  # no such entry: nothing to keep
+        if not new.get("dseq") and old.get("dseq"):
+            # An empty dseq means the run could not observe this canary, not that
+            # the lease was replaced: bring its dseq back so the next run matches it.
+            new["dseq"] = old["dseq"]
+            kept.append(f"{provider} (dseq)")
+        elif new.get("dseq") != old.get("dseq"):
+            continue  # a replaced lease (a different dseq): nothing to keep
         for key in INTENT_KEYS:
             if old.get(key) and not new.get(key):
                 new[key] = old[key]
@@ -60,7 +72,7 @@ def main() -> int:
         print(
             "Preserved recorded intent state the run's targets lost "
             f"({', '.join(kept)}) - the run's prior-state fetch failed, so renew "
-            "measured nothing for them this run; nothing was dropped"
+            "measured nothing for them this run"
         )
     return 0
 
