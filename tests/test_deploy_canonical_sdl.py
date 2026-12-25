@@ -8,11 +8,20 @@ a JSON document, so it goes out unstamped, and a chartered one is refused before
 Documents PyYAML and the Console's js-yaml read differently (duplicate keys, merge keys,
 anchors/aliases, tags, a second document, non-ASCII, tabs, a BOM) reach the canonical
 form only as that counted ASCII-escaped JSON (which is valid YAML).
+
+Boundary refusals (CodeRabbit on #583; GA ruling D-757): EVERY malformed input — deep
+nesting, a deep alias chain, alias expansion (the anchor bomb), bad explicit scalars,
+unclosed brackets, bad indentation, an undefined alias, a tab, a NUL byte, text that is
+not UTF-8 encodable, or text over the byte/depth limits — is refused as the ONE fixed
+typed refusal (SDL_ERROR + RuntimeError, the existing parse message), never a raw
+RecursionError/ValueError/TypeError, never a multi-megabyte serialisation. The size and
+depth limits are checked on the RAW TEXT, before yaml.safe_load is called.
 """
 
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 import yaml
@@ -270,3 +279,93 @@ def test_the_line_walk_is_blind_to_the_canonical_form():
     chartered, keys = stamp_charter(canonical, "ch-" + "0" * 10)
     assert chartered == canonical and keys == []
     assert placement_keys(FULL) == ["just-akash-gpu"]  # the block-style walk is unchanged
+
+
+# ── Boundary refusals (CodeRabbit #583; GA D-757) ────────────────────────────
+
+
+def _deep_block_yaml(levels: int) -> str:
+    """`levels`-deep block mapping (`a:` nested, leaf `v: 1`): acyclic, legal YAML.
+    The raw-text depth walk measures it as `2 * levels` spaces of max indent."""
+    lines = ["  " * i + "a:" for i in range(levels)]
+    lines.append("  " * levels + "v: 1")
+    return "\n".join(lines)
+
+
+def _alias_chain_yaml(levels: int) -> str:
+    """Shallow YAML, deep LOGICAL chain: `a{i}: &a{i} [*a{i-1}]` — each level wraps the
+    previous level's anchored list by alias. The text is flat; the document is
+    `levels`-deep, so any recursive consumer of it (json.dumps, the read-back parse)
+    overflows the interpreter's recursion."""
+    lines = ["a0: &a0 [0]"]
+    lines += [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, levels + 1)]
+    return "\n".join(lines)
+
+
+def _alias_bomb_yaml(levels: int) -> str:
+    """The CodeRabbit bomb: `a0: &a0 [0]`, then each level an anchored list holding the
+    previous alias TWICE — the logical tree is 2^n, the text stays ~340 bytes. Its
+    canonical JSON is megabytes; it must be refused before serialisation materialises
+    any of it."""
+    lines = ["a0: &a0 [0]"]
+    lines += [f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, levels + 1)]
+    return "\n".join(lines)
+
+
+# GA D-757(a): ONE table, EVERY row the same single kind of refusal — the existing
+# fixed-message SDL_ERROR + RuntimeError, nothing else. match= keeps it honest:
+# a leaked RecursionError (which IS a RuntimeError) does not carry that message.
+BAD_INPUTS = {
+    # 51 levels = 102 spaces of max indent: just over the 100 depth limit, far under
+    # the byte limit — this row proves the depth limit, measured on raw text.
+    "deep-nesting-over-depth-limit": _deep_block_yaml(51),
+    # 12000 levels: deeper than the walk's node budget, so the refusal cannot depend
+    # on the test machine's recursion limit.
+    "deep-alias-chain": _alias_chain_yaml(12000),
+    # ~24.5K logical nodes at 12 levels; 21MB of JSON at 16 (CodeRabbit's numbers).
+    "alias-bomb-12": _alias_bomb_yaml(12),
+    "alias-bomb-16": _alias_bomb_yaml(16),
+    # PyYAML's tag constructors raise ValueError (not YAMLError) for bad explicit
+    # scalars: the parse boundary must refuse them as a parse refusal.
+    "bad-!!int-scalar": "v: !!int nope",
+    "bad-!!float-scalar": "v: !!float nope",
+    "bad-!!timestamp-scalar": "v: !!timestamp nope",
+    "unclosed-bracket": "a: {b: 1",
+    "bad-indentation": "a:\n  b: 1\n   c: 2",
+    # An undefined alias is the error case (ComposerError). A DUPLICATE anchor name is
+    # legal YAML — last wins — so it is not an error row.
+    "undefined-alias": "v: *missing",
+    "tab-indent": "a:\n\tb: 1",
+    # A lone surrogate is the only in-process shape of non-UTF-8 bytes: the text
+    # cannot be UTF-8 encoded, so it cannot round-trip through the Console.
+    "non-utf8-bytes": "v: \ud800",
+    "nul-byte": "v: a\x00b",
+    # GA D-757(b): the byte limit, checked on raw text before any parse. Just OVER:
+    "over-byte-limit": "v: " + "x" * (1_000_000 + 1),
+}
+
+
+@pytest.mark.parametrize("spec", sorted(BAD_INPUTS))
+def test_malformed_input_is_the_one_fixed_refusal(spec):
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="could not be parsed"):
+        _canon(BAD_INPUTS[spec])
+    # refused QUICKLY: no pathological work — no 21MB materialised, no hang.
+    assert time.monotonic() - t0 < 10.0
+
+
+def test_a_real_sdl_just_under_both_limits_is_accepted():
+    # GA D-757(b): the limits must not bite a real SDL. Just under the DEPTH limit
+    # (96 spaces of block indent at 2-space steps = 48 levels, under the 100 limit)
+    # and just under the BYTE limit (a ~900KB leaf brings the text to ~0.91MB, under
+    # the 1_000_000 limit): accepted end to end, and the leaf comes back intact.
+    leaf = "x" * 900_000
+    lines = ["  " * i + "a:" for i in range(48)]
+    lines.append("  " * 96 + "v: " + leaf)
+    sdl = "\n".join(lines)
+    assert len(sdl.encode("utf-8")) < 1_000_000  # just under the byte limit
+    canonical = _canon(sdl)
+    node = leaf
+    for _ in range(48):
+        node = {"a": node}
+    assert json.loads(canonical) == node  # the counted document, leaf intact
