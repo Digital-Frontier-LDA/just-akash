@@ -376,11 +376,13 @@ jobs:
             #
             #   1. the remaining providers in missing.txt never get a canary either, so one
             #      quiet provider silently takes down the canaries for the whole fleet;
-            #   2. every later step -- re-resolve targets, collect, and PUBLISH TO THE
-            #      TELEMETRY BRANCH -- is skipped, because none of them carry if: always().
+            #   2. every later step that carries no `if:` guard (re-resolve targets,
+            #      renew) is skipped after a failed step; collect and publish carry
+            #      `if: ${{ !cancelled() }}`, which runs them after a failure but not
+            #      after a cancel.
             #
             # (2) is the serious one. The .prom is scraped off the telemetry branch, so
-            # skipping publication leaves the PREVIOUS file in place, still reporting
+            # a publication skipped by a cancel leaves the PREVIOUS file in place, still reporting
             # reachable=1 for a canary that no longer exists. akash_canary_ is in
             # FREEZE_CAPABLE_PREFIXES in df-grafana's validate_observability.py for exactly
             # this reason: a frozen file keeps every value it had, so AkashCanaryNoIngress and
@@ -588,9 +590,9 @@ jobs:
       # due for replacement are all not green, and each fails the STEP AND THE RUN --
       # reported first (::warning:: + summary for the state ones), the command's rc is
       # captured so the ledger answer is read, lands on an ::error line, and is the step's
-      # exit code. Collect + Publish carry if: always(), which runs them after a failed
-      # step, so the telemetry this job exists to publish is published, and the run is
-      # red behind them.
+      # exit code. Collect + Publish carry if: !cancelled(), which runs them after a
+      # failed step (but not after a cancel), so the telemetry this job exists to
+      # publish is published, and the run is red behind them.
       - name: Renew the bound intent for every live canary
         env:
           JUST_AKASH_INTENT_MODE: ${{ vars.CANARY_INTENT_RENEW == 'true' && 'enforce' || 'off' }}
@@ -598,7 +600,7 @@ jobs:
           set -euo pipefail
           # ABSENT INPUT IS NOT EVIDENCE OF HEALTH: without targets.json the live canaries
           # have not been resolved. That is a VISIBLE failure, not a quiet pass: exit 1
-          # fails the step and the run; Collect + Publish carry if: always(), so the
+          # fails the step and the run; Collect + Publish carry if: !cancelled(), so the
           # telemetry is still published after it.
           if [ ! -f targets.json ]; then
             echo "::error::targets.json was never written, so the live canaries could not be read - no intents renewed this run"
@@ -613,12 +615,31 @@ jobs:
               exit 0
               ;;
           esac
+          # FAIL CLOSED ON UNKNOWN PRIOR STATE: if the fetch of the prior canary state
+          # failed, this run's targets started from nothing, so the recorded intent ids
+          # are UNKNOWN, not lost. Renewing on unknown state would report every canary as
+          # having lost its id; instead no ledger call is made, nothing is renewed, the
+          # step and the run are red, and the loss is named (the publish step preserves
+          # the recorded ids from the branch, so the next run renews them) (round 7).
+          if [ "$(cat prior/STATUS 2>/dev/null || echo unknown)" != "fetched" ]; then
+            echo "::error::the prior canary state could not be fetched, so the recorded intent ids are unknown - renew fails closed: no ledger call, nothing renewed this run"
+            {
+              echo "### :rotating_light: renew failed closed on unknown prior state"
+              echo ""
+              echo "The fetch of the prior canary state failed, so this run's targets"
+              echo "started empty and the recorded intent ids are **unknown**, not"
+              echo "lost. No ledger call was made and nothing was renewed. The"
+              echo "publish step preserves the recorded ids from the branch, so the"
+              echo "next run with a working fetch renews as usual."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           owner=""
           owner="$(python3 -c 'import json;print(json.load(open("credit.json")).get("account",""))' 2>/dev/null)" || owner=""
           if [ -z "$owner" ]; then
             # The switch is on, so this step has committed to renewal: an owner it
             # cannot read is not a quiet pass. ::error + exit 1 fails the step and the
-            # run (Collect + Publish still run: if: always()).
+            # run (Collect + Publish still run: if: !cancelled()).
             echo "::error::renew is enabled but no owner address could be read from credit.json - nothing was measured or renewed this run"
             exit 1
           fi
@@ -658,7 +679,7 @@ jobs:
       # collect.py exits 0 on an outage by design. If it failed here the file would never
       # be published and we would lose the very reading we came for.
       - name: Collect from inside every deployment
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           cp prior/canary-state.json state.json 2>/dev/null || echo '{}' > state.json
@@ -718,7 +739,7 @@ jobs:
           echo "--- exposition ---"; cat canary-metrics.prom
 
       - name: Publish to the telemetry branch
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           SRC_PROM: canary-metrics.prom
           SRC_STATE: state.json

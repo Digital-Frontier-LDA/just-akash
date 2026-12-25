@@ -591,7 +591,7 @@ def _multi_targets_file(tmp_path: Path, middle_hours: object) -> Path:
 
 
 def test_one_red_target_does_not_stop_the_renewal_of_the_others(monkeypatch, tmp_path, capsys):
-    """GA D-20261224-352: try ALL targets, then end red. The middle target's
+    """The agreed multi-target rule: try ALL targets, then end red. The middle target's
     intent_max_hours is not a number: that is the middle target's ERROR, the two
     healthy canaries are still renewed and their raised hours are still saved, every
     target is named in the report, and the run ends red."""
@@ -618,7 +618,7 @@ def test_one_red_target_does_not_stop_the_renewal_of_the_others(monkeypatch, tmp
 
 
 def test_one_ledger_error_target_does_not_stop_the_others_either(monkeypatch, tmp_path, capsys):
-    """The same GA requirement for the IntentError shape: the middle target's renew is
+    """The same multi-target rule for the IntentError shape: the middle target's renew is
     refused by the ledger (HTTP 500), the healthy ones are still renewed and saved,
     the run is red behind them."""
     monkeypatch.setenv(LI.SECRET_ENV, SECRET)
@@ -1708,7 +1708,7 @@ def test_the_outcomes_come_from_a_closed_list_and_one_function():
 
 
 def test_summarize_is_red_on_an_unmeasured_or_unknown_outcome():
-    """D-341's unknown-outcome test, calling summarize() directly: a target still
+    """The unknown-outcome test, calling summarize() directly: a target still
     NOT_MEASURED at the end is red, an outcome string nobody listed is red, a green
     names the targets it is green for, and an empty list names nothing -- red, never
     a green. A later change to a deny-list would show up here."""
@@ -1865,7 +1865,7 @@ def test_a_failed_fetch_keeps_the_recorded_intent_ids_at_publish(tmp_path):
         "keep_intent_state",
         Path(__file__).resolve().parents[1] / ".github" / "scripts" / "keep_intent_state.py",
     )
-    assert spec is not None and spec.loader is not None, "keep_intent_state.py not importable"
+    assert spec and spec.loader, "keep_intent_state.py not importable"
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
@@ -1950,7 +1950,9 @@ def test_a_renew_error_fails_the_step_and_the_run_but_not_the_collection():
     assert "::error::" in run, "the failure must leave an error line"
     assert 'exit "$rc"' in run, "the captured rc must be the step's exit code"
     for name in ("Collect from inside every deployment", "Publish to the telemetry branch"):
-        assert steps[name].get("if") == "!cancelled()"
+        # `${{ !cancelled() }}`: the bare `!cancelled()` would be an unknown YAML tag
+        # to the parser these tests use, so the condition wears its expression form.
+        assert steps[name].get("if") == "${{ !cancelled() }}"
 
 
 def test_the_deploy_step_records_the_bound_intent_id_next_to_the_dseq():
