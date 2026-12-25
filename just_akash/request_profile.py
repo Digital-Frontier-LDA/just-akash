@@ -35,7 +35,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow
 from typing import Any
 
 import yaml
@@ -110,7 +110,9 @@ def _cpu_millicores(value: object) -> int:
         raise _Unreadable("cpu units missing or not scalar")
     try:
         millis = Decimal(text[:-1]) if text.endswith("m") else Decimal(text) * 1000
-    except (InvalidOperation, OverflowError) as exc:
+    # decimal.Overflow (an exponent past the context's range, e.g. "1e9999999999") is a
+    # DecimalException, not the built-in OverflowError: both are caught.
+    except (InvalidOperation, Overflow, OverflowError) as exc:
         raise _Unreadable(f"cpu units {text!r} is not a number") from exc
     # NaN, sNaN and ±Infinity parse as Decimal but would raise InvalidOperation or
     # OverflowError from the comparison or the int() below: is_finite() is the check
