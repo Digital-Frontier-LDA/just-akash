@@ -617,6 +617,26 @@ def test_one_red_target_does_not_stop_the_renewal_of_the_others(monkeypatch, tmp
     assert saved["p2"]["intent_max_hours"] == "bad"  # the red target's state untouched
 
 
+def test_an_hour_count_too_large_for_a_float_is_one_red_target(monkeypatch, tmp_path, capsys):
+    """CodeRabbit on #582: a JSON integer outside the float range (10**400) makes float()
+    raise OverflowError, not ValueError. It must be that target's ERROR like any other bad
+    number: the two healthy canaries are still renewed and their raised hours saved."""
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    monkeypatch.setenv(LI.MODE_ENV, "enforce")
+    fake = Fake()
+    _multi_chains(fake)
+    t = _multi_targets_file(tmp_path, middle_hours=10**400)
+    rc = LI.main(_renew_argv(t), transport=fake)
+    err = capsys.readouterr().err
+    assert rc == 1, err
+    assert f"{D2}: ERROR" in err, err
+    assert f"{D1}: RENEWED" in err and f"{D3}: RENEWED" in err, err
+    saved = json.loads(t.read_text())
+    assert saved["p1"]["intent_max_hours"] == math.ceil(800 + 720)
+    assert saved["p3"]["intent_max_hours"] == math.ceil(800 + 720)
+    assert saved["p2"]["intent_max_hours"] == 10**400  # the red target's state untouched
+
+
 def test_one_ledger_error_target_does_not_stop_the_others_either(monkeypatch, tmp_path, capsys):
     """The same multi-target rule for the IntentError shape: the middle target's renew is
     refused by the ledger (HTTP 500), the healthy ones are still renewed and saved,
