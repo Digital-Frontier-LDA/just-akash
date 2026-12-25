@@ -1943,8 +1943,20 @@ def _branch_two(tmp_path):
     branch.write_text(
         json.dumps(
             {
-                "p1": {"uri": "a.example.com", "dseq": D1, "live": True, "intent_id": I1, "intent_max_hours": 2160.0},
-                "p2": {"uri": "b.example.com", "dseq": D2, "live": True, "intent_id": I2, "intent_max_hours": 720.0},
+                "p1": {
+                    "uri": "a.example.com",
+                    "dseq": D1,
+                    "live": True,
+                    "intent_id": I1,
+                    "intent_max_hours": 2160.0,
+                },
+                "p2": {
+                    "uri": "b.example.com",
+                    "dseq": D2,
+                    "live": True,
+                    "intent_id": I2,
+                    "intent_max_hours": 720.0,
+                },
             }
         )
     )
