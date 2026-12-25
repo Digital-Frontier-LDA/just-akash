@@ -1301,6 +1301,15 @@ def _prepare_sdl_content(
     return sdl_content
 
 
+def _has_proto_key(node: object) -> bool:
+    """True when a `__proto__` key sits anywhere in the parsed document, at any depth."""
+    if isinstance(node, dict):
+        return "__proto__" in node or any(_has_proto_key(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_proto_key(v) for v in node)
+    return False
+
+
 def _canonical_sdl_text(sdl_content: str) -> str:
     """The canonical submission form of an SDL for the opt-out (just-akash-at3, GA
     D-20261222-233, option b): one parse decides both.
@@ -1308,16 +1317,20 @@ def _canonical_sdl_text(sdl_content: str) -> str:
     Parse the run-stamped SDL exactly once, count the GPUs from that parsed document, and return
     the ASCII-escaped JSON of the same document — valid YAML with none of the ambiguity PyYAML
     and the Console's js-yaml disagree on (duplicate keys, merge keys, anchors/aliases, tags,
-    a second document). The Console would deploy exactly what was counted, and the placement-key
-    line scanners (provenance.stamp_run, stamp_charter) keep working on the canonical form.
+    a second document). The Console would deploy exactly what was counted. The placement-key
+    line scanners do not read the canonical form: it is not reachable through deploy()
+    (GA D-20261225-521), so they never see it, and a JSON SDL is not special-cased for them.
 
-    In place for the opt-out, not yet reachable through deploy(): GA D-20261225-521 keeps the
+    In place for the opt-out, not reachable through deploy(): GA D-20261225-521 keeps the
     third-party flag refusing, so this function and its direct tests
     (tests/test_deploy_canonical_sdl.py) stand alone until the opt-out is restored.
+    An SDL whose GPU count cannot be read (DerivedProfiles.unavailable_reason set) is NOT
+    refused here: it is only logged, and the log does not carry the reason, which can quote
+    SDL values. Whoever wires the opt-out must refuse on unavailable_reason.
     Fails closed, before anything is created: a
-    document that does not parse, that is not a mapping, or whose values no JSON can carry
-    (a timestamp, binary, NaN) — or whose re-serialisation would not read back as exactly the
-    counted document — is refused.
+    document that does not parse, that is not a mapping, that carries a `__proto__` key at
+    any depth, or whose values no JSON can carry (a timestamp, binary, NaN) — or whose
+    re-serialisation would not read back as exactly the counted document — is refused.
     """
     # A leading BOM is not structure the two parsers read the same: strip it. The canonical
     # form (JSON) never carries one back, so the Console never sees one.
@@ -1344,6 +1357,21 @@ def _canonical_sdl_text(sdl_content: str) -> str:
             "the SDL root must be a mapping for the canonical opt-out submission "
             "(--allow-third-party-providers); nothing was created"
         )
+    # A `__proto__` key at any depth: a YAML reader that assigns keys plainly (the Console's
+    # js-yaml) would set the containing object's prototype instead of a value, and the GPUs
+    # would not be counted as submitted. PyYAML reads it as an ordinary key, so the round
+    # trip below cannot see it: the refusal walks the document itself.
+    if _has_proto_key(doc):
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL carries a __proto__ key the canonical opt-out submission refuses",
+        )
+        raise RuntimeError(
+            "the SDL carries a __proto__ key: the Console's YAML reader may set an "
+            "object's prototype instead of the value, so the GPUs would not be counted "
+            "as submitted (--allow-third-party-providers); nothing was created"
+        )
     try:
         canonical = canonical_json_document(doc)
     except (TypeError, ValueError):
@@ -1359,8 +1387,21 @@ def _canonical_sdl_text(sdl_content: str) -> str:
         ) from None
     # The text must read back as EXACTLY the document counted: a re-serialisation that changes
     # a key's type or a float's class is not the same document, and would re-open the
-    # PyYAML-vs-js-yaml disagreement this exists to close.
-    if yaml.safe_load(canonical) != doc:
+    # PyYAML-vs-js-yaml disagreement this exists to close. A read-back that does not even
+    # parse is the same refusal, not a raw YAMLError.
+    try:
+        read_back = yaml.safe_load(canonical)
+    except yaml.YAMLError:
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL's canonical re-serialisation cannot be read back as the counted document",
+        )
+        raise RuntimeError(
+            "the SDL's canonical re-serialisation cannot be read back as the counted document "
+            "(--allow-third-party-providers); nothing was created"
+        ) from None
+    if read_back != doc:
         emit(
             Code.SDL_ERROR,
             "error",
@@ -1373,10 +1414,19 @@ def _canonical_sdl_text(sdl_content: str) -> str:
     # The GPUs counted, from the very document that is submitted: the round-trip above proves
     # this text parses to exactly `doc`, so the count and the submission cannot diverge.
     profiles = derive_resource_profiles(canonical)
+    if profiles.unavailable_reason is not None:
+        # The reason can quote SDL values into a log, so it is not logged: an uncountable
+        # SDL is only logged here, and whoever wires the opt-out must refuse on
+        # unavailable_reason (see the docstring).
+        detail = (
+            "GPU count unavailable (reason not logged; the opt-out wiring must refuse "
+            "on unavailable_reason)"
+        )
+    else:
+        detail = profiles.describe()
     _log(
         logging.INFO,
-        "OPT_OUT canonical SDL (one parse decides the count and the submission): "
-        + profiles.describe(),
+        "OPT_OUT canonical SDL (one parse decides the count and the submission): " + detail,
     )
     return canonical
 

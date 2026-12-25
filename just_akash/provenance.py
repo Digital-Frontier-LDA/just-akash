@@ -113,19 +113,6 @@ def canonical_json_document(doc: dict) -> str:
     return json.dumps(doc, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
 
 
-def _json_document(text: str) -> dict | None:
-    """The document when `text` is a JSON object — the canonical form always is.
-
-    None otherwise (not JSON, or a JSON scalar or array): the block-style line walk applies,
-    exactly as for any other text.
-    """
-    try:
-        doc = json.loads(text)
-    except ValueError:
-        return None
-    return doc if isinstance(doc, dict) else None
-
-
 def is_templated(key: str) -> bool:
     """True if `key` is a shell template rather than a literal placement key.
 
@@ -161,14 +148,10 @@ def placement_keys(text: str) -> list[str]:
     Still a line scanner rather than yaml.safe_load: sdl/github-runner-probe.yaml is
     templated and does not parse, and a guard that silently skips the files it cannot read
     is not a guard.
+
+    A JSON document (valid YAML) gets no special case: GA D-20261225-521 keeps the
+    canonical form out of deploy(), so the line walk reads a JSON SDL exactly as on main.
     """
-    doc = _json_document(text)
-    if doc is not None:
-        # The canonical JSON form: every key is quoted, so the block-style regexes see
-        # nothing; read the structure the JSON parser already gave us.
-        profiles = doc.get("profiles")
-        placement = profiles.get("placement") if isinstance(profiles, dict) else None
-        return [str(k) for k in placement] if isinstance(placement, dict) else []
     keys: list[str] = []
     lines = text.split("\n")
     in_profiles = False
@@ -318,25 +301,11 @@ def _rewrite_keys(sdl_text: str, targets: dict[str, str]) -> str:
     alias). Any other line whose key merely shares the name (``params: {just-akash-x: 1}``)
     is data a workload reads and stays as it is. A service written as one flow mapping
     (``web: {just-akash-runner: {...}}``) has its reference renamed inside the mapping.
+
+    No JSON branch (GA D-20261225-521): the canonical form is not reachable through
+    deploy(), and a JSON SDL is rewritten by the line walk like any other text — which
+    finds no key in it, exactly as on main — never re-serialised.
     """
-    doc = _json_document(sdl_text)
-    if doc is not None:
-        # The canonical JSON form: rename structurally, where the key appears (the
-        # profiles.placement declaration and each deployment.<service> reference), and
-        # re-serialise in the same form, so the output is still what the opt-out submits.
-        profiles = doc.get("profiles")
-        if isinstance(profiles, dict) and isinstance(profiles.get("placement"), dict):
-            profiles["placement"] = {
-                targets.get(str(k), str(k)): v for k, v in profiles["placement"].items()
-            }
-        deployment = doc.get("deployment")
-        if isinstance(deployment, dict):
-            for service, groups in deployment.items():
-                if isinstance(groups, dict):
-                    deployment[service] = {
-                        targets.get(str(k), str(k)): v for k, v in groups.items()
-                    }
-        return canonical_json_document(doc)
     # A LINE WALK, not a regex over the document, and for the same reason
     # `placement_keys` is one: an SDL may embed a whole YAML document inside a block
     # scalar, e.g. `args: - |` followed by indented text a container receives as an
