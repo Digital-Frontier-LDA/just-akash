@@ -72,13 +72,10 @@ Tiers come from env (`AKASH_PROVIDERS`) or repeatable CLI flags (`--provider`,
 default**: before anything is created, `_enforce_owned_providers` refuses any
 named provider that is not one of `just_akash/owned_providers.OWNED_PROVIDERS`,
 and with no allowlist at all the auction is restricted to `OWNED_PROVIDERS`
-(cheapest owned bid wins; any other bid is FOREIGN and rejected). The opt-out
-`--allow-third-party-providers` (just-akash-at3, GA D-20261222-233 option b) lifts the
-restriction: named tiers may hold third parties and, with no allowlist, the auction is open
-(the Flynn-wallet refusal without a named allowlist still stands). Its guarantee: the SDL
-submitted is a canonical re-serialisation (ASCII-escaped JSON, valid YAML) of the very
-document that was counted, parsed once, so one parse decides both the GPU count and what
-the Console deploys; it runs before the charter and receipt steps. See `README.md` § Bid
+(cheapest owned bid wins; any other bid is FOREIGN and rejected). There is no
+opt-out: `--allow-third-party-providers` is refused before anything is created
+until just-akash-at3 (GA D-20261222-244), so the CI runner registry's `ci_only`
+providers are refused like any other third party. See `README.md` § Bid
 Selection.
 
 ### Failure/recovery paths

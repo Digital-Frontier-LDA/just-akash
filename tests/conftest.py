@@ -22,7 +22,7 @@ def _a_non_flynn_wallet(monkeypatch):
 #: Modules that test the owned-only provider policy itself (just-akash-nke). Every other test
 #: exercises auction mechanics with synthetic provider addresses (akash1prov, ...), so for them
 #: the policy passes the tiers through unchanged: the policy is pinned where it is tested.
-_OWNED_POLICY_MODULES = ("test_deploy_owned_only", "test_deploy_canonical_sdl")
+_OWNED_POLICY_MODULES = ("test_deploy_owned_only",)
 
 
 @pytest.fixture(autouse=True)

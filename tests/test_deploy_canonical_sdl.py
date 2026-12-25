@@ -1,29 +1,23 @@
-"""The opt-out submits a canonical re-serialisation of the counted SDL (just-akash-at3,
-GA D-20261222-233, option b): one parse decides both the GPU count and what the Console
-deploys. Documents PyYAML and the Console's js-yaml read differently (duplicate keys,
-merge keys, anchors/aliases, tags, a second document, non-ASCII, tabs, a BOM) reach the
-Console only as that counted canonical JSON; the placement-key line scanners work on it;
-without the opt-out nothing changes.
+"""The canonical SDL form the opt-out will submit (just-akash-at3, GA D-20261222-233,
+option b): one parse decides both the GPU count and what the Console deploys. In place
+for the opt-out, not yet reachable through deploy(): GA D-20261225-521 keeps the
+third-party flag refusing, so these tests exercise _canonical_sdl_text and the
+placement-key scanners directly. Documents PyYAML and the Console's js-yaml read
+differently (duplicate keys, merge keys, anchors/aliases, tags, a second document,
+non-ASCII, tabs, a BOM) reach the canonical form only as that counted ASCII-escaped
+JSON (which is valid YAML).
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import yaml
 
-from just_akash import charter as charter_mod
 from just_akash import deploy as deploy_mod
-from just_akash.deploy import deploy
 from just_akash.provenance import placement_keys, stamp_charter, stamp_run
 from just_akash.request_profile import derive_resource_profiles
-from tests import _charter_harness as harness
-from tests._fake_akash import _PROVIDER
-from tests.test_deploy_owned_only import H4I, STRANGER, OURS_CI, _run
 
 FULL = """\
 version: "2.0"
@@ -121,82 +115,3 @@ def test_the_scanners_find_their_keys_on_the_canonical_form():
     doc = json.loads(chartered)
     assert keys[0] in doc["profiles"]["placement"] and keys[0] in doc["deployment"]["web"]
     assert placement_keys(FULL) == ["just-akash-gpu"]  # the block-style walk is unchanged
-
-
-@patch("just_akash.deploy.time")
-@patch("just_akash.deploy.AkashConsoleAPI")
-def test_the_opt_out_submits_the_canonical_json_of_the_counted_document(
-    MockAPI, mock_time, tmp_path, monkeypatch
-):
-    from tests.test_deploy import SDL_YAML
-
-    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I)
-    deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, allow_third_party_providers=True)
-    (submitted,) = [c.args[0] for c in client.create_deployment.call_args_list]
-    assert json.loads(submitted) == yaml.safe_load(SDL_YAML)
-    assert all(ord(c) < 128 for c in submitted)
-
-
-@patch("just_akash.deploy.time")
-@patch("just_akash.deploy.AkashConsoleAPI")
-def test_the_opt_out_allows_a_named_third_party_to_win(
-    MockAPI, mock_time, tmp_path, monkeypatch
-):
-    client, sdl = _run(
-        MockAPI, mock_time, tmp_path, monkeypatch, providers=STRANGER, bids=(STRANGER,)
-    )
-    result = deploy(
-        sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, allow_third_party_providers=True
-    )
-    assert result["provider"] == STRANGER
-
-
-@patch("just_akash.deploy.time")
-@patch("just_akash.deploy.AkashConsoleAPI")
-def test_the_opt_out_receipt_binds_the_submitted_text_not_the_file(
-    MockAPI, mock_time, tmp_path, monkeypatch
-):
-    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I, sdl_text=FULL)
-    client.account_address.return_value = OURS_CI
-    receipt_dir = tmp_path / "private"
-    receipt_dir.mkdir(mode=0o700)
-    receipt_path = receipt_dir / "receipt.json"
-    deploy(
-        sdl_path=str(sdl),
-        bid_wait=10,
-        bid_wait_retry=10,
-        receipt_path=str(receipt_path),
-        receipt_operation_id="at3-1",
-        allow_third_party_providers=True,
-    )
-    (submitted,) = [c.args[0] for c in client.create_deployment.call_args_list]
-    receipt = json.loads(receipt_path.read_text())
-    assert receipt["artifact_digest"] == hashlib.sha256(submitted.encode("utf-8")).hexdigest()
-    assert receipt["artifact_digest"] != hashlib.sha256(FULL.encode("utf-8")).hexdigest()
-
-
-@pytest.fixture
-def h(monkeypatch, tmp_path):
-    hh = harness.start(monkeypatch, tmp_path)
-    yield hh
-    harness.stop(hh)
-
-
-def test_the_opt_out_charter_stamps_the_canonical_form(h, monkeypatch):
-    monkeypatch.setenv("AKASH_PROVIDERS", _PROVIDER)
-    h.set_bid_price(1000)
-    charter = charter_mod.load_charter(h.write_charter())
-    sdl = h.write_sdl("fleet-serve-qwen")
-    result = deploy(
-        sdl_path=sdl,
-        bid_wait=1,
-        bid_wait_retry=1,
-        charter=charter,
-        allow_third_party_providers=True,
-    )
-    submitted = h.app.deployments[result["dseq"]]["sdl"]
-    doc = json.loads(submitted)  # the Console received the canonical JSON, stamped
-    assert all(ord(c) < 128 for c in submitted)
-    assert doc == yaml.safe_load(Path(sdl).read_text())
-    key = "fleet-serve-qwen.ch-0123456789"
-    assert key in doc["profiles"]["placement"] and key in doc["deployment"]["web"]

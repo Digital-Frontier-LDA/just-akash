@@ -3,10 +3,9 @@
 Owner rule: our workloads take bids only from our own providers. Before anything is created,
 a deploy refuses any preferred or backup provider not in OWNED_PROVIDERS, and with no allowlist
 the auction is restricted to OWNED_PROVIDERS, so a non-owned bid is FOREIGN and rejected.
---allow-third-party-providers is the opt-out (just-akash-at3, GA D-20261222-233 option b):
-it lifts the owned-only restriction, and the submitted SDL is a canonical re-serialisation of
-the very document that was counted, so one parse decides both the GPU count and what the
-Console deploys (tests/test_deploy_canonical_sdl.py).
+--allow-third-party-providers is DISABLED: it refuses always, before anything is created,
+until just-akash-at3 counts and submits the same canonical SDL text (GA D-20261222-244, the
+D-233 stop rule: four reads each found PyYAML and js-yaml disagreeing on what an SDL asks for).
 """
 
 from __future__ import annotations
@@ -28,6 +27,23 @@ FALLBACK_1 = "akash1s3hq36mpas4nmkqasn7fgwhs9968cgl3u5esnw"  # ci_only third par
 STRANGER = "akash16yr3wxt97ae045a06kr3ycde9srcgpg8syjxxm"  # third party, not ci_only
 CONSOLE_3 = "akash14n4rkmz64rn0tey0r5g07l8q5x0fh2h4hu44kt"  # Flynn
 OURS_CI = "akash1rja3y2ctj3tzmesvh0zfhzzx95rfjw405hwt8d"  # a resolved, non-Flynn account
+
+GPU_SDL = (
+    SDL_YAML
+    + """
+profiles:
+  compute:
+    web:
+      resources:
+        cpu:
+          units: 1
+        gpu:
+          units: 1
+          attributes:
+            vendor:
+              nvidia:
+"""
+)
 
 
 def _run(
@@ -251,10 +267,39 @@ def test_n6_a_late_stranger_bid_in_the_fallback_window_is_never_probed(
     assert all(STRANGER not in s for s in seen), seen
 
 
-# --- GA ruling D-20261222-244: the D-233 stop rule is lifted (just-akash-at3, option b) -----
-# The opt-out is live and submits a canonical re-serialisation of the counted SDL;
-# tests/test_deploy_canonical_sdl.py pins that. What stays pinned here: a ci_only
-# provider is refused like any other third party, and a policy refusal is typed.
+# --- GA ruling D-20261222-244: the D-233 stop rule, the opt-out refuses always ----------------
+
+
+@pytest.mark.parametrize(
+    "providers,backup,sdl_text",
+    [
+        (H4I, None, SDL_YAML),
+        (H4I, [FALLBACK_1], SDL_YAML),
+        (None, None, SDL_YAML),
+        (H4I, None, GPU_SDL),
+    ],
+    ids=["owned_only", "ci_only_backup", "no_allowlist", "gpu"],
+)
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_the_opt_out_refuses_always_before_anything_is_created(
+    MockAPI, mock_time, tmp_path, monkeypatch, providers, backup, sdl_text
+):
+    client, sdl = _run(
+        MockAPI, mock_time, tmp_path, monkeypatch, providers=providers, sdl_text=sdl_text
+    )
+    MockAPI.reset_mock()
+    with pytest.raises(RuntimeError, match="just-akash-at3") as err:
+        deploy(
+            sdl_path=str(sdl),
+            bid_wait=10,
+            bid_wait_retry=10,
+            backup_providers=backup,
+            allow_third_party_providers=True,
+        )
+    assert "--allow-third-party-providers" in str(err.value)
+    assert MockAPI.call_count == 0, "no Console client is made, so nothing can be created"
+    client.create_deployment.assert_not_called()
 
 
 @patch("just_akash.deploy.time")
@@ -274,8 +319,9 @@ def test_a_ci_only_provider_is_refused_like_any_third_party(
 
 @patch("just_akash.deploy.time")
 @patch("just_akash.deploy.AkashConsoleAPI")
+@pytest.mark.parametrize("case", ["opt_out_flag", "ci_only_backup"])
 def test_a_policy_refusal_emits_config_error(
-    MockAPI, mock_time, tmp_path, monkeypatch, capsys
+    MockAPI, mock_time, tmp_path, monkeypatch, capsys, case
 ):
     # The reader's N5 on 27b39cd4: with no typed code, runner-pool.yml retried the refusal 3
     # times as "unclassified" and reported PROVIDER_CAPACITY, a market cause. CONFIG_ERROR is
@@ -286,9 +332,14 @@ def test_a_policy_refusal_emits_config_error(
     _client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=H4I)
     capsys.readouterr()
     with pytest.raises(RuntimeError):
-        deploy(
-            sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, backup_providers=[FALLBACK_1]
-        )
+        if case == "opt_out_flag":
+            deploy(
+                sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, allow_third_party_providers=True
+            )
+        else:
+            deploy(
+                sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, backup_providers=[FALLBACK_1]
+            )
     events = []
     for line in capsys.readouterr().err.splitlines():
         try:
@@ -302,9 +353,12 @@ def test_a_policy_refusal_emits_config_error(
     assert events[0].get("level") == "error"
     # GA on 19:35Z: name what caused it, so the run shows which candidate to fix.
     context = events[0].get("context") or {}
-    # No full address in the context either: the first refused one, shortened.
-    assert context.get("provider") == f"{FALLBACK_1[:10]}…{FALLBACK_1[-4:]}", context
-    assert context.get("refused_providers") == 1, context
+    if case == "ci_only_backup":
+        # No full address in the context either: the first refused one, shortened.
+        assert context.get("provider") == f"{FALLBACK_1[:10]}…{FALLBACK_1[-4:]}", context
+        assert context.get("refused_providers") == 1, context
+    else:
+        assert context.get("option") == "--allow-third-party-providers", context
 
 
 def test_runner_pool_fails_at_once_on_config_error():
@@ -347,8 +401,8 @@ def test_in_repo_callers_no_longer_pass_the_opt_out(module):
 
 
 def test_szc_reverted_the_runner_pool_deploy_does_not_pass_the_opt_out():
-    # D-20261222-244: the pool deploys without the opt-out, so a ci_only candidate in its
-    # candidate list is still refused before create (the pool opts in only by passing the flag).
+    # D-20261222-244: with the flag refusing always, passing it would fail every pool deploy.
+    # The pool is owned-only until just-akash-at3; a ci_only candidate is refused before create.
     import pathlib
 
     import yaml

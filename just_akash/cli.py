@@ -406,10 +406,8 @@ def main():
         action="store_true",
         dest="allow_third_party_providers",
         help=(
-            "Opt out of the owned-only default: named tiers may hold third-party providers, "
-            "and with no allowlist the auction is open. The submitted SDL is a canonical "
-            "re-serialisation of the very document that was counted, so one parse decides "
-            "both the GPU count and what the Console deploys (GA D-20261222-233, option b)."
+            "Disabled until just-akash-at3: refused before anything is created. Deploys "
+            "take bids only from our own providers."
         ),
     )
     deploy_p.add_argument(
