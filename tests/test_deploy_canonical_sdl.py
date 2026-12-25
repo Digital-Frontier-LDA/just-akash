@@ -356,16 +356,16 @@ def test_malformed_input_is_the_one_fixed_refusal(spec):
 
 def test_a_real_sdl_just_under_both_limits_is_accepted():
     # GA D-757(b): the limits must not bite a real SDL. Just under the DEPTH limit
-    # (96 spaces of block indent at 2-space steps = 48 levels, under the 100 limit)
+    # (48 levels of block mapping at 2-space steps, 96 spaces at the leaf, under the 100 limit)
     # and just under the BYTE limit (a ~900KB leaf brings the text to ~0.91MB, under
     # the 1_000_000 limit): accepted end to end, and the leaf comes back intact.
     leaf = "x" * 900_000
     lines = ["  " * i + "a:" for i in range(48)]
-    lines.append("  " * 96 + "v: " + leaf)
+    lines.append("  " * 48 + "v: " + leaf)
     sdl = "\n".join(lines)
     assert len(sdl.encode("utf-8")) < 1_000_000  # just under the byte limit
     canonical = _canon(sdl)
-    node = leaf
+    node = {"v": leaf}
     for _ in range(48):
         node = {"a": node}
     assert json.loads(canonical) == node  # the counted document, leaf intact

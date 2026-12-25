@@ -1424,6 +1424,7 @@ def _has_proto_key(node: object) -> bool:
     """
     on_path: set[int] = set()
     visits = 0
+
     # A frame is [node, child_iterator] — the iterator is empty for a scalar.
     # Entering a container puts its id on the path; leaving it drops the id, so an
     # alias shared by sibling branches is not a cycle.
@@ -1508,19 +1509,12 @@ def _canonical_sdl_text(sdl_content: str) -> str:
         _refuse_unparsed_sdl()
     try:
         doc = yaml.safe_load(text)
-    except (
-        yaml.YAMLError,
-        ValueError,
-        TypeError,
-        RecursionError,
-        UnicodeDecodeError,
-        OverflowError,
-    ):
-        # ValueError, NOT YAMLError: PyYAML's tag constructors raise it raw for a bad
-        # explicit scalar (`v: !!int nope`, a bad !!float or !!timestamp). RecursionError:
-        # nesting that overflows the interpreter's recursion budget. The other three:
-        # the same boundary in other shapes. All of them are "could not be parsed":
-        # the one fixed refusal, never the raw error.
+    except Exception:  # noqa: BLE001 - the parse boundary: any failure is the one refusal
+        # Not a list of names: PyYAML's constructors raise assorted built-ins for bad
+        # input, not only YAMLError (ValueError for `v: !!int nope` or a bad !!float,
+        # AttributeError for `!!timestamp nope`, RecursionError for nesting past the
+        # interpreter's budget). Whatever safe_load raises on this text means "could not
+        # be parsed": the one fixed refusal, never the raw error (GA D-757).
         _refuse_unparsed_sdl()
     if not isinstance(doc, dict):
         emit(
