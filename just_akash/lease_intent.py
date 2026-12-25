@@ -736,7 +736,7 @@ def _renew(
         raw = entry.get("intent_max_hours") or 0
         try:
             declared = float(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             slot[1:] = [
                 ERROR,
                 f"intent_max_hours {raw!r} for {provider} is not a number - refusing it",
