@@ -141,10 +141,13 @@ def test_a_longer_canary_never_overlaps_or_is_cancelled_mid_create():
     assert groups["provider-canary.yml"] == groups["provider-smoke.yml"] == "akash-wallet", groups
     # The schedule really is every 30 minutes, so the 45-minute job DOES outlast it:
     # the shared group above is what keeps two from running at once.
-    on = _workflow_doc("provider-canary.yml").get(True) or _workflow_doc("provider-canary.yml").get("on")
+    canary = _workflow_doc("provider-canary.yml")
+    # PyYAML reads the bare key `on` as the boolean True.
+    on = canary.get(True) or canary.get("on")
+    assert isinstance(on, dict), "provider-canary.yml: no `on:` mapping"
     crons = [c["cron"] for c in on["schedule"]]
     assert crons == ["5,35 * * * *"], crons
-    job = _workflow_doc("provider-canary.yml")["jobs"]
+    job = canary["jobs"]
     assert any(int(j.get("timeout-minutes", 0)) > 30 for j in job.values()), (
         "if the canary job ever fits in 30 minutes again, this test's premise changed"
     )
