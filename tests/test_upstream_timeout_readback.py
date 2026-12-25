@@ -7,8 +7,9 @@ after waiting ``retry_after``, and never less than READ_BACK_DEFAULT_WAIT_S:
 
 - exactly one deployment proven to be this run's: adopt it, no second POST;
 - nothing that could be ours in two complete chain listings, each from a source whose latest
-  block is newer than the end of the first POST, and the Console lists the same deployments
-  as they do: one more POST;
+  block is newer than the end of the read-back wait, less a small block-time grace (a source
+  whose latest block time cannot be read never counts, and the decision fails closed without
+  one), and the Console lists the same deployments as they do: one more POST;
 - anything else: fail as before.
 
 RED at b9e790f9: every test here except those named ``test_control_*``.
@@ -561,6 +562,52 @@ def test_two_current_sources_prove_absence_without_the_third(monkeypatch, tmp_pa
         world.lcd_errors = {LCDS[0]: RuntimeError("HTTP 503")}
     out = _run(monkeypatch, tmp_path, world)
     assert (world.posts, out.error) == (2, None)
+
+
+# ── (h) freshness is measured at the END of the wait, less a block-time grace ──
+
+
+def test_sources_stalled_between_the_timeout_and_the_end_of_the_wait_do_not_prove_absence(
+    monkeypatch, tmp_path, capsys
+):
+    """The narrow window the timeout comparison left open: the LCDs answer from blocks
+    NEWER than the timeout (so they read as current) but stalled long before the end of
+    the wait; the origin commits in the gap; the Console answers an empty page. Every
+    listing is truthful about its own block — and every one of them is stale, so the
+    absence they show proves nothing and nothing is re-sent."""
+    world = World("late", "ok")
+    # 30s past the timeout: past the old floor, and before the commit (60s later), so a
+    # stalled listing shows nothing while the origin's commit is still invisible to it.
+    world.behind = dict.fromkeys(LCDS, 30.0)
+    world.console_hides_everything = True
+    out = _run(monkeypatch, tmp_path, world)
+    _assert_failed_as_before(out, capsys.readouterr().out, world, posts=1)
+    _assert_read_back(world)
+
+
+def test_a_source_newer_than_the_end_of_the_wait_less_the_grace_still_proves_absence(
+    monkeypatch, tmp_path
+):
+    """The grace is small: a source that caught up to the end of the wait (less a few
+    block times) still counts, and a proven absence still gets its one more POST."""
+    world = World("lost", "ok")
+    # The floor is the end of the wait (the default 120s here) less READ_BACK_BLOCK_GRACE_S;
+    # sit just past it.
+    world.behind = dict.fromkeys(
+        LCDS, dp.READ_BACK_DEFAULT_WAIT_S - dp.READ_BACK_BLOCK_GRACE_S + 10
+    )
+    out = _run(monkeypatch, tmp_path, world)
+    assert (world.posts, out.error) == (2, None)
+
+
+def test_no_source_dates_its_latest_block_no_absence_is_proven(monkeypatch, tmp_path, capsys):
+    """A source whose latest block time cannot be read cannot count, whatever it lists:
+    with none current the decision fails closed."""
+    world = World("lost", "ok")
+    world.blockless = set(LCDS)
+    out = _run(monkeypatch, tmp_path, world)
+    _assert_failed_as_before(out, capsys.readouterr().out, world, posts=1)
+    _assert_read_back(world)
 
 
 # ── (f) controls: every other create error behaves as before ───────────────

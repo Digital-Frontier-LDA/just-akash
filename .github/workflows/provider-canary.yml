@@ -74,7 +74,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # publishes to the telemetry branch
-    timeout-minutes: 25
+    # Covers every canary create running to the full paid-create budget (a timed-out
+    # create waits, reads back, and may POST once more, #266) plus the non-create
+    # steps: 3 x 11m + ~6m = 39m, so 45m leaves headroom (pinned by
+    # tests/test_ci_readback_budgets.py). A shorter job was killed mid-create, with
+    # no orphan report and no telemetry published.
+    timeout-minutes: 45
     steps:
       # TRUSTED REF ONLY, and before checkout on purpose, for the reason auto-topup-audit.yml
       # gives: workflow_dispatch lets any repo writer pick a branch or tag, and checkout then

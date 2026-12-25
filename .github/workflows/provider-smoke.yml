@@ -53,10 +53,13 @@ jobs:
     # NOT the job: a *job* timeout cancels the whole job, so the always()-cleanup
     # step below would never run and a live probe would leak until the next day's
     # startup sweep. A *step* timeout fails only that step and lets cleanup run.
-    # Keep this comfortably above setup + smoke (40m) + reap (10m) so the job
-    # backstop can never fire *during* the cleanup step and cancel it: worst case
-    # is ~5m setup + 40m + 10m = 55m, so 70m leaves clear headroom.
-    timeout-minutes: 70
+    # Keep this over setup + smoke (60m) + credit (5m) + reap (20m), with headroom,
+    # so the job backstop can never fire *during* the cleanup step and cancel it:
+    # worst case is ~5m setup + 60m + 5m + 20m = 90m, so 100m leaves clear headroom.
+    # The smoke step covers every owned create running to the full paid-create budget
+    # (a timed-out create waits, reads back, and may POST once more, #266);
+    # tests/test_ci_readback_budgets.py pins all of this.
+    timeout-minutes: 100
     steps:
       # TRUSTED REF ONLY, and before checkout on purpose, for the reason auto-topup-audit.yml
       # gives: workflow_dispatch lets any repo writer pick a branch or tag, and checkout then
@@ -113,7 +116,11 @@ jobs:
       - name: Run provider smoke test
         # Step-level timeout (not job-level) so a hang fails THIS step and still
         # lets the always()-cleanup step below reap any probe left behind.
-        timeout-minutes: 40
+        # Covers every owned create (--all) running to the full paid-create budget
+        # (a timed-out create waits, reads back, and may POST once more, #266),
+        # with the 1m-per-provider margin the old budget carried. Pinned by
+        # tests/test_ci_readback_budgets.py.
+        timeout-minutes: 60
         env:
           # AKASH_API_KEY / AKASH_PROVIDERS / AKASH_PROVIDERS_BACKUP and
           # SMOKE_QUARANTINE_PROVIDERS are loaded from secrets/ci.sops.env by the
@@ -136,9 +143,9 @@ jobs:
           # ⛔ THE STEP'S END, NOT A LOOKUP BUDGET (#378). The smoke loops every provider in one
           # process (557–717s measured), so a 600s ceiling exported here went stale and every
           # later probe cleanup exited 75 without a lookup. Each cleanup now takes its own
-          # ceiling, min(now + 600s, this deadline). start + timeout-minutes (40) x 60 - 240s
+          # ceiling, min(now + 600s, this deadline). start + timeout-minutes (60) x 60 - 240s
           # of close/audit margin; tests/test_owner_lookup_deadline.py pins the literal.
-          export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 40 * 60 - 240 ))
+          export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 60 * 60 - 240 ))
           if [ "$RUN_ALL_PROVIDERS" = "true" ]; then
             uv run python -m just_akash.smoke_providers --all
           else
