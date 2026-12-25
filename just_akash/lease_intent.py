@@ -57,6 +57,7 @@ guessed at: no close, no create, one clear line naming the dseq.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -548,10 +549,8 @@ def _write_targets(path: str, doc: dict) -> None:
             f.write("\n")
         os.replace(tmp, path)
     except OSError as e:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp)
-        except OSError:
-            pass
         raise IntentError(
             f"could not save the raised hours to {path} ({type(e).__name__})"
         ) from None
