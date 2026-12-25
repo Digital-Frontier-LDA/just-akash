@@ -110,8 +110,13 @@ def _cpu_millicores(value: object) -> int:
         raise _Unreadable("cpu units missing or not scalar")
     try:
         millis = Decimal(text[:-1]) if text.endswith("m") else Decimal(text) * 1000
-    except InvalidOperation as exc:
+    except (InvalidOperation, OverflowError) as exc:
         raise _Unreadable(f"cpu units {text!r} is not a number") from exc
+    # NaN, sNaN and ±Infinity parse as Decimal but would raise InvalidOperation or
+    # OverflowError from the comparison or the int() below: is_finite() is the check
+    # that does not signal, and turns them into the stated refusal.
+    if not millis.is_finite():
+        raise _Unreadable(f"cpu units {text!r} is not a finite number of millicores")
     if millis < 0 or millis != millis.to_integral_value():
         raise _Unreadable(f"cpu units {text!r} is not a whole number of millicores")
     return int(millis)

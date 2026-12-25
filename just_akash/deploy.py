@@ -1301,12 +1301,29 @@ def _prepare_sdl_content(
     return sdl_content
 
 
-def _has_proto_key(node: object) -> bool:
-    """True when a `__proto__` key sits anywhere in the parsed document, at any depth."""
-    if isinstance(node, dict):
-        return "__proto__" in node or any(_has_proto_key(v) for v in node.values())
-    if isinstance(node, list):
-        return any(_has_proto_key(v) for v in node)
+def _has_proto_key(node: object, _on_path: set[int] | None = None) -> bool:
+    """True when a `__proto__` key sits anywhere in the parsed document, at any depth.
+
+    A container met a second time on the CURRENT path (a self-referencing anchor,
+    ``a: &a [*a]``) is a cycle: the walk would recurse until a RecursionError, which
+    is not a typed refusal, so it raises ValueError instead. A container met in a
+    different branch (``p: &s {x: 1}`` with ``q: *s``) is not on the path when it is
+    re-entered, and an ordinary repeated alias stays allowed.
+    """
+    if _on_path is None:
+        _on_path = set()
+    if isinstance(node, (dict, list)):
+        if id(node) in _on_path:
+            raise ValueError("the parsed SDL contains a cyclic structure")
+        _on_path.add(id(node))
+        try:
+            if isinstance(node, dict):
+                if "__proto__" in node:
+                    return True
+                return any(_has_proto_key(v, _on_path) for v in node.values())
+            return any(_has_proto_key(v, _on_path) for v in node)
+        finally:
+            _on_path.discard(id(node))
     return False
 
 
@@ -1361,7 +1378,21 @@ def _canonical_sdl_text(sdl_content: str) -> str:
     # js-yaml) would set the containing object's prototype instead of a value, and the GPUs
     # would not be counted as submitted. PyYAML reads it as an ordinary key, so the round
     # trip below cannot see it: the refusal walks the document itself.
-    if _has_proto_key(doc):
+    try:
+        has_proto_key = _has_proto_key(doc)
+    except ValueError:
+        # A self-referencing anchor (a: &a [*a]) is a cycle the walk would otherwise
+        # recurse on until a RecursionError: refuse it as the typed SDL_ERROR.
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL carries a cyclic structure the canonical opt-out submission refuses",
+        )
+        raise RuntimeError(
+            "the SDL carries a cyclic structure: the canonical opt-out submission's "
+            "walk cannot finish it (--allow-third-party-providers); nothing was created"
+        ) from None
+    if has_proto_key:
         emit(
             Code.SDL_ERROR,
             "error",
