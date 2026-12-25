@@ -519,8 +519,8 @@ def read_pull_credentials(
 
 
 PUBLIC_BB_CE1_IMAGE = (
-    "ghcr.io/digital-frontier-lda/df-akash-runner:2.337.0@sha256:"
-    "ce1b123c98e273479e08e6315fc81f7017957c23dbf88878076e75572b7b18cc"  # pragma: allowlist secret
+    "ghcr.io/digital-frontier-lda/df-akash-runner:2.339.0@sha256:"
+    "644223f52e67369d493b6871259dee2557c70c60d7014e1087401647c378ca7d"  # pragma: allowlist secret
 )
 
 
@@ -624,7 +624,7 @@ def validate_public_profile(profile: str) -> str:
 
 PRIVATE_BB_CE1_IMAGE = (
     "docker.io/digitalfrontierunipessoallda/df-akash-runner@sha256:"
-    "ce1b123c98e273479e08e6315fc81f7017957c23dbf88878076e75572b7b18cc"  # pragma: allowlist secret
+    "644223f52e67369d493b6871259dee2557c70c60d7014e1087401647c378ca7d"  # pragma: allowlist secret
 )
 
 
