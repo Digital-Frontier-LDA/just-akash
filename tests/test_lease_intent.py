@@ -1925,6 +1925,71 @@ def test_a_failed_fetch_keeps_the_recorded_intent_ids_at_publish(tmp_path):
     assert json.loads(incoming.read_text())["p1"]["intent_max_hours"] == 720.0
 
 
+def _keep_mod():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "keep_intent_state",
+        Path(__file__).resolve().parents[1] / ".github" / "scripts" / "keep_intent_state.py",
+    )
+    assert spec and spec.loader, "keep_intent_state.py not importable"
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _branch_two(tmp_path):
+    branch = tmp_path / "branch.json"
+    branch.write_text(
+        json.dumps(
+            {
+                "p1": {"uri": "a.example.com", "dseq": D1, "live": True, "intent_id": I1, "intent_max_hours": 2160.0},
+                "p2": {"uri": "b.example.com", "dseq": D2, "live": True, "intent_id": I2, "intent_max_hours": 720.0},
+            }
+        )
+    )
+    return branch
+
+
+def test_an_unobserved_canary_keeps_its_dseq_and_intent_after_a_failed_fetch(tmp_path):
+    """Round 8 (Claude B1 at 1d7a0dfe): after a failed fetch a canary the run could not
+    observe is written with an EMPTY dseq. Empty means "not observed", not "replaced":
+    its dseq, intent id and hours come back from the branch, so the next good run still
+    matches the lease. A different, non-empty dseq is still a replaced lease."""
+    mod = _keep_mod()
+    branch = _branch_two(tmp_path)
+    incoming = tmp_path / "targets.json"
+    incoming.write_text(
+        json.dumps(
+            {
+                "p1": {"uri": "", "dseq": "", "live": False},
+                "p2": {"uri": "b.example.com", "dseq": "900004", "live": True},
+            }
+        )
+    )
+    kept = mod.merge_intent_state(str(incoming), str(branch))
+    doc = json.loads(incoming.read_text())
+    assert doc["p1"]["dseq"] == D1
+    assert doc["p1"]["intent_id"] == I1
+    assert doc["p1"]["intent_max_hours"] == 2160.0
+    assert "intent_id" not in doc["p2"]
+    assert any("p1" in k for k in kept)
+
+
+def test_empty_run_targets_keep_every_branch_entry(tmp_path):
+    """Round 8 (same root): if the run's targets are {} (the fetch failed and the
+    targets step wrote nothing), publishing must not overwrite every recorded id:
+    the branch's entries are kept whole."""
+    mod = _keep_mod()
+    branch = _branch_two(tmp_path)
+    incoming = tmp_path / "targets.json"
+    incoming.write_text("{}")
+    kept = mod.merge_intent_state(str(incoming), str(branch))
+    doc = json.loads(incoming.read_text())
+    assert doc == json.loads(branch.read_text())
+    assert kept
+
+
 def test_a_canary_needing_replacement_or_a_lost_id_reaches_a_warning_and_the_summary():
     """Round 2 (M2): both non-fatal reports must leave the green-run log and land as a
     ::warning:: and a step summary, like every other refusal in this job."""
