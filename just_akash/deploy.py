@@ -110,6 +110,13 @@ READ_BACK_MAX_WAIT_S = 180
 # A DSEQ comes from the Console's clock, not ours. A deployment dated this much before the
 # request is still looked at, so a slow Console clock cannot hide a create that landed.
 READ_BACK_CLOCK_SKEW_S = 300
+# A chain source counts as CURRENT for the absence decision only when its latest block is
+# newer than the END of the read-back wait, less this grace. Blocks come every few seconds,
+# and an LCD can still be serving an older one at the end of the wait: a source inside the
+# grace may not have seen a commit yet, so it cannot help prove absence. A source whose
+# latest block time cannot be read never counts; with fewer than MIN_CONFIRMATIONS
+# current sources the decision fails closed and nothing is re-sent.
+READ_BACK_BLOCK_GRACE_S = 15
 
 
 def emit(code, level, message, **context):
@@ -632,11 +639,11 @@ def _read_back_timed_out_create(
 
     Seeing nothing is weaker than seeing something: a chain source can lag, and the Console
     can answer an empty page or another account's listing. So None also needs MIN_CONFIRMATIONS
-    chain sources whose latest block is newer than the end of the timed-out request, and a
-    Console that lists exactly the deployments they list. With AKASH_REST_URL pinned there is
-    one source, so absence cannot be proven.
+    chain sources whose latest block is newer than the end of the read-back wait, less a
+    small block-time grace (a source whose block time cannot be read never counts, and the
+    decision fails closed without one), and a Console that lists exactly the deployments
+    they list. With AKASH_REST_URL pinned there is one source, so absence cannot be proven.
     """
-    timed_out_at = time.time()
     expected = sorted(str(group["name"]) for group in artifact_identity(sdl_content)[0])
     wait = min(max(error.retry_after or 0, READ_BACK_DEFAULT_WAIT_S), READ_BACK_MAX_WAIT_S)
     _log(
@@ -645,6 +652,10 @@ def _read_back_timed_out_create(
         f"reading back in {wait}s, before anything else is sent.",
     )
     time.sleep(wait)
+    # The absence decision is made at the END of the wait, not at the timeout: a listing
+    # whose latest block is older than that, less the block-time grace, may not show a
+    # commit the origin made while we waited.
+    fresh_from = time.time() - READ_BACK_BLOCK_GRACE_S
 
     owner = receipt["expected_owner"] if receipt is not None else client.account_address()
     if not is_canonical_akash_address(owner):
@@ -691,7 +702,7 @@ def _read_back_timed_out_create(
         current = [
             dseqs
             for dseqs, block_time in on_chain
-            if block_time is not None and block_time.timestamp() > timed_out_at
+            if block_time is not None and block_time.timestamp() > fresh_from
         ]
         if len(current) < MIN_CONFIRMATIONS:
             raise RuntimeError(
