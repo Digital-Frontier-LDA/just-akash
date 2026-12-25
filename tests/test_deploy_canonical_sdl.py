@@ -114,7 +114,9 @@ def test_the_scanners_find_their_keys_on_the_canonical_form():
     doc = json.loads(stamped)
     assert "just-akash-gpu.a1b2c3d4e5f6" in doc["profiles"]["placement"]
     assert "just-akash-gpu.a1b2c3d4e5f6" in doc["deployment"]["web"]
-    chartered, keys = stamp_charter(_canon(FULL.replace("just-akash-gpu", "fleet-gpu")), "ch-" + "0" * 10)
+    chartered, keys = stamp_charter(
+        _canon(FULL.replace("just-akash-gpu", "fleet-gpu")), "ch-" + "0" * 10
+    )
     assert keys == ["fleet-gpu.ch-" + "0" * 10]
     doc = json.loads(chartered)
     assert keys[0] in doc["profiles"]["placement"] and keys[0] in doc["deployment"]["web"]
@@ -137,9 +139,15 @@ def test_the_opt_out_submits_the_canonical_json_of_the_counted_document(
 
 @patch("just_akash.deploy.time")
 @patch("just_akash.deploy.AkashConsoleAPI")
-def test_the_opt_out_allows_a_named_third_party_to_win(MockAPI, mock_time, tmp_path, monkeypatch):
-    client, sdl = _run(MockAPI, mock_time, tmp_path, monkeypatch, providers=STRANGER, bids=(STRANGER,))
-    result = deploy(sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, allow_third_party_providers=True)
+def test_the_opt_out_allows_a_named_third_party_to_win(
+    MockAPI, mock_time, tmp_path, monkeypatch
+):
+    client, sdl = _run(
+        MockAPI, mock_time, tmp_path, monkeypatch, providers=STRANGER, bids=(STRANGER,)
+    )
+    result = deploy(
+        sdl_path=str(sdl), bid_wait=10, bid_wait_retry=10, allow_third_party_providers=True
+    )
     assert result["provider"] == STRANGER
 
 
@@ -179,7 +187,13 @@ def test_the_opt_out_charter_stamps_the_canonical_form(h, monkeypatch):
     h.set_bid_price(1000)
     charter = charter_mod.load_charter(h.write_charter())
     sdl = h.write_sdl("fleet-serve-qwen")
-    result = deploy(sdl_path=sdl, bid_wait=1, bid_wait_retry=1, charter=charter, allow_third_party_providers=True)
+    result = deploy(
+        sdl_path=sdl,
+        bid_wait=1,
+        bid_wait_retry=1,
+        charter=charter,
+        allow_third_party_providers=True,
+    )
     submitted = h.app.deployments[result["dseq"]]["sdl"]
     doc = json.loads(submitted)  # the Console received the canonical JSON, stamped
     assert all(ord(c) < 128 for c in submitted)

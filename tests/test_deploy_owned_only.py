@@ -347,8 +347,8 @@ def test_in_repo_callers_no_longer_pass_the_opt_out(module):
 
 
 def test_szc_reverted_the_runner_pool_deploy_does_not_pass_the_opt_out():
-    # D-20261222-244: with the flag refusing always, passing it would fail every pool deploy.
-    # The pool is owned-only until just-akash-at3; a ci_only candidate is refused before create.
+    # D-20261222-244: the pool deploys without the opt-out, so a ci_only candidate in its
+    # candidate list is still refused before create (the pool opts in only by passing the flag).
     import pathlib
 
     import yaml

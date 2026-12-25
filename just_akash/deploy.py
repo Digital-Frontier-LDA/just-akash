@@ -84,6 +84,7 @@ from .provenance import (
     OURS_PREFIXES,
     PLACEMENT_PREFIX,
     SIBLING_REAPED_PREFIX,
+    canonical_json_document,
     placement_keys,
     run_id_of,
     stamp_charter,
@@ -1150,8 +1151,9 @@ def _enforce_owned_providers(
     """Owned-only (just-akash-nke, GA D-20261222-111/113/244), checked BEFORE create.
 
     Every preferred and backup provider must be one of OWNED_PROVIDERS. With no allowlist the
-    auction is restricted to OWNED_PROVIDERS. There is no opt-out (deploy() refuses
-    --allow-third-party-providers until just-akash-at3).
+    auction is restricted to OWNED_PROVIDERS. The opt-out (deploy's allow_third_party_providers,
+    live since just-akash-at3, GA D-20261222-233 option b) skips this check: named tiers may
+    then hold third parties and, with no allowlist, the auction is open.
     """
     named = list(dict.fromkeys(preferred + backup))
     bad = [p for p in named if not is_owned_provider(p)]
@@ -1298,6 +1300,83 @@ def _prepare_sdl_content(
         _log(logging.INFO, f"Injected {len(env_vars)} env var(s) into SDL (provider-visible)")
 
     return sdl_content
+
+
+def _canonical_sdl_text(sdl_content: str) -> str:
+    """The opt-out submission (just-akash-at3, GA D-20261222-233, option b):
+    one parse decides both.
+
+    Parse the run-stamped SDL exactly once, count the GPUs from that parsed document, and return
+    the ASCII-escaped JSON of the same document — valid YAML with none of the ambiguity PyYAML
+    and the Console's js-yaml disagree on (duplicate keys, merge keys, anchors/aliases, tags,
+    a second document). The Console deploys exactly what was counted, and the placement-key line
+    scanners (provenance.stamp_run, stamp_charter) keep working on the canonical form.
+
+    Runs BEFORE the charter and receipt steps. Fails closed, before anything is created: a
+    document that does not parse, that is not a mapping, or whose values no JSON can carry
+    (a timestamp, binary, NaN) — or whose re-serialisation would not read back as exactly the
+    counted document — is refused.
+    """
+    # A leading BOM is not structure the two parsers read the same: strip it. The canonical
+    # form (JSON) never carries one back, so the Console never sees one.
+    text = sdl_content.lstrip("\ufeff")
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL could not be parsed for the canonical opt-out submission",
+        )
+        raise RuntimeError(
+            "the SDL could not be parsed for the canonical opt-out submission ("
+            "--allow-third-party-providers); nothing was created"
+        ) from None
+    if not isinstance(doc, dict):
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL root is not a mapping for the canonical opt-out submission",
+        )
+        raise RuntimeError(
+            "the SDL root must be a mapping for the canonical opt-out submission "
+            "(--allow-third-party-providers); nothing was created"
+        )
+    try:
+        canonical = canonical_json_document(doc)
+    except (TypeError, ValueError):
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL carries a value no JSON can hold for the canonical opt-out submission",
+        )
+        raise RuntimeError(
+            "the SDL carries a value no JSON can hold (a timestamp, binary or non-finite "
+            "number) for the canonical opt-out submission (--allow-third-party-providers); "
+            "nothing was created"
+        ) from None
+    # The text must read back as EXACTLY the document counted: a re-serialisation that changes
+    # a key's type or a float's class is not the same document, and would re-open the
+    # PyYAML-vs-js-yaml disagreement this exists to close.
+    if yaml.safe_load(canonical) != doc:
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL's canonical re-serialisation would not read back as the counted document",
+        )
+        raise RuntimeError(
+            "the SDL's canonical re-serialisation would not read back as the counted document "
+            "(--allow-third-party-providers); nothing was created"
+        )
+    # The GPUs counted, from the very document that is submitted: the round-trip above proves
+    # this text parses to exactly `doc`, so the count and the submission cannot diverge.
+    profiles = derive_resource_profiles(canonical)
+    _log(
+        logging.INFO,
+        "OPT_OUT canonical SDL (one parse decides the count and the submission): "
+        + profiles.describe(),
+    )
+    return canonical
 
 
 def _check_wallet_credit(client: AkashConsoleAPI, deposit: float) -> None:
@@ -1565,18 +1644,10 @@ def deploy(
     recover_stale_on_conflict: bool = False,
     allow_third_party_providers: bool = False,
 ) -> dict:
-    if allow_third_party_providers:
-        # GA D-20261222-244: the D-233 stop rule. Four reads each found an SDL that PyYAML and
-        # the Console's js-yaml read differently, so a GPU could pass a count of 0. The opt-out
-        # stays off until just-akash-at3 counts and submits the same canonical text.
-        why = (
-            "--allow-third-party-providers is disabled until just-akash-at3: our workloads take "
-            "bids only from our own providers (OWNED_PROVIDERS). Nothing was created."
-        )
-        # A typed code, so runner-pool.yml stops at once instead of retrying the refusal as an
-        # unclassified failure and reporting PROVIDER_CAPACITY (reader N5 on 27b39cd4).
-        emit(Code.CONFIG_ERROR, "error", why, option="--allow-third-party-providers")
-        raise RuntimeError(why)
+    # GA D-20261222-233, option b (just-akash-at3): the opt-out is live. Its guarantee sits in
+    # Step 1: the SDL submitted is the canonical re-serialisation of the very document that was
+    # counted — one parse decides both the GPU count and what the Console deploys
+    # (_canonical_sdl_text), and it runs before the charter and receipt steps below.
     # deposit is user-controlled (--deposit); reject non-finite/non-positive
     # values before they reach json.dumps (which would emit invalid NaN/Infinity).
     if not math.isfinite(deposit) or deposit <= 0:
@@ -1730,7 +1801,10 @@ def deploy(
         _refuse_open_auction(wallet, client)
     # Owned-only (just-akash-nke): refuses before anything is created, and with no allowlist
     # restricts the auction to our own providers, so any other bid is FOREIGN and rejected.
-    preferred, backup = _enforce_owned_providers(preferred, backup)
+    # The opt-out (just-akash-at3) lifts that: named tiers may hold third parties and, with no
+    # allowlist, the auction is open. The Flynn-wallet refusal above stands either way.
+    if not allow_third_party_providers:
+        preferred, backup = _enforce_owned_providers(preferred, backup)
     has_allowlist = bool(preferred or backup)
 
     _log(
@@ -1752,6 +1826,12 @@ def deploy(
     sdl_path = _resolve_sdl_path(sdl_path, gpu)
     _log(logging.INFO, "STEP 1: Preparing SDL")
     sdl_content = _prepare_sdl_content(sdl_path, image=image, env_vars=env_vars)
+    if allow_third_party_providers:
+        # GA D-20261222-233 option b, BEFORE the charter and receipt steps: the submitted SDL
+        # becomes the canonical re-serialisation of the very document that was counted (the
+        # run-stamped, validated text above). The placement-key line scanners work on the
+        # canonical form, so the charter stamps below still find and rewrite their keys.
+        sdl_content = _canonical_sdl_text(sdl_content)
     protect_content(sdl_content)
     charter_id = flynn = charter_wallet_label = None
     if charter is not None:
@@ -3563,8 +3643,10 @@ def deploy_main():
         action="store_true",
         dest="allow_third_party_providers",
         help=(
-            "Disabled until just-akash-at3: refused before anything is created. Deploys "
-            "take bids only from our own providers."
+            "Opt out of the owned-only default: named tiers may hold third-party providers, "
+            "and with no allowlist the auction is open. The submitted SDL is a canonical "
+            "re-serialisation of the very document that was counted, so one parse decides "
+            "both the GPU count and what the Console deploys (GA D-20261222-233, option b)."
         ),
     )
     parser.add_argument("--receipt-path")

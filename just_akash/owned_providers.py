@@ -52,9 +52,9 @@ def is_owned_provider(address: str | None) -> bool:
 
 #: The CI runner registry's third-party providers, tagged ci_only (df-cicd
 #: templates/akash-runner-ci.yml, the providers input of just-akash's runner-pool workflow, read
-#: 2026-12-22). NOT ours, and refused like any other third party: deploy is owned-only and
-#: --allow-third-party-providers is disabled (GA D-20261222-244). Kept as the reference set for
-#: just-akash-at3, which may bring a narrow ci_only opt-out back; tests pin that it is refused.
+#: 2026-12-22). NOT ours; without the opt-out they are refused like any other third party.
+#: Kept as the reference set for the opt-out (just-akash-at3, GA D-20261222-233 option b):
+#: with --allow-third-party-providers they may be named, on a canonical SDL submission.
 _CI_FALLBACK_1 = "akash1s3hq36mpas4nmkqasn7fgwhs9968cgl3u5esnw"  # pragma: allowlist secret
 _CI_FALLBACK_2 = "akash1ggfvyhr9sar4uxjs4hth3p4kzrwk7lysnenj3g"  # pragma: allowlist secret
 _HURRICANE = "akash15tl6v6gd0nte0syyxnv57zmmspgju4c3xfmdhk"  # pragma: allowlist secret
