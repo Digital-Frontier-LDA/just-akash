@@ -591,7 +591,7 @@ def _multi_targets_file(tmp_path: Path, middle_hours: object) -> Path:
 
 
 def test_one_red_target_does_not_stop_the_renewal_of_the_others(monkeypatch, tmp_path, capsys):
-    """GA D-20261224-352: try ALL targets, then end red. The middle target's
+    """The agreed multi-target rule: try ALL targets, then end red. The middle target's
     intent_max_hours is not a number: that is the middle target's ERROR, the two
     healthy canaries are still renewed and their raised hours are still saved, every
     target is named in the report, and the run ends red."""
@@ -617,8 +617,28 @@ def test_one_red_target_does_not_stop_the_renewal_of_the_others(monkeypatch, tmp
     assert saved["p2"]["intent_max_hours"] == "bad"  # the red target's state untouched
 
 
+def test_an_hour_count_too_large_for_a_float_is_one_red_target(monkeypatch, tmp_path, capsys):
+    """CodeRabbit on #582: a JSON integer outside the float range (10**400) makes float()
+    raise OverflowError, not ValueError. It must be that target's ERROR like any other bad
+    number: the two healthy canaries are still renewed and their raised hours saved."""
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    monkeypatch.setenv(LI.MODE_ENV, "enforce")
+    fake = Fake()
+    _multi_chains(fake)
+    t = _multi_targets_file(tmp_path, middle_hours=10**400)
+    rc = LI.main(_renew_argv(t), transport=fake)
+    err = capsys.readouterr().err
+    assert rc == 1, err
+    assert f"{D2}: ERROR" in err, err
+    assert f"{D1}: RENEWED" in err and f"{D3}: RENEWED" in err, err
+    saved = json.loads(t.read_text())
+    assert saved["p1"]["intent_max_hours"] == math.ceil(800 + 720)
+    assert saved["p3"]["intent_max_hours"] == math.ceil(800 + 720)
+    assert saved["p2"]["intent_max_hours"] == 10**400  # the red target's state untouched
+
+
 def test_one_ledger_error_target_does_not_stop_the_others_either(monkeypatch, tmp_path, capsys):
-    """The same GA requirement for the IntentError shape: the middle target's renew is
+    """The same multi-target rule for the IntentError shape: the middle target's renew is
     refused by the ledger (HTTP 500), the healthy ones are still renewed and saved,
     the run is red behind them."""
     monkeypatch.setenv(LI.SECRET_ENV, SECRET)
@@ -680,6 +700,31 @@ def test_a_must_extend_409_records_the_asked_hours_and_turns_red_at_the_cap(
     assert json.loads(t.read_text())["provider"]["intent_max_hours"] == LI.FLYNN_MAX_HOURS
 
 
+def test_a_targets_save_failure_is_red_not_green(monkeypatch, tmp_path, capsys):
+    """Round 7: a renewal that cannot be SAVED is not a pass. The write is a temp
+    file renamed over the original, so a failed save leaves the original file
+    untouched (a truncate-then-write would have rewritten it), and the run ends red
+    with the failure named -- a green would re-measure the stale hours next run."""
+    monkeypatch.setenv(LI.SECRET_ENV, SECRET)
+    monkeypatch.setenv(LI.MODE_ENV, "enforce")
+    fake = Fake()
+    latest = 29_600_000
+    _chain(fake, D1, created=latest - int(800 * 3600 / LI.BLOCK_TIME_S), latest=latest)
+    t = _targets_file(tmp_path, D1, max_hours=800.0)
+    before = t.read_text()
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(LI.os, "replace", boom)
+    rc = LI.main(_renew_argv(t), transport=fake)
+    err = capsys.readouterr().err
+    assert rc == 1, err
+    assert "ERROR" in err and "save" in err.lower(), err
+    assert t.read_text() == before, "a failed save must not truncate or change the file"
+    assert not (t.parent / f"{t.name}.tmp").exists(), "the temp file must be cleaned up"
+
+
 # The one renew decision, crossed: age x recorded hours x ledger answer (round 6).
 # Every expected cell is written by hand from the rule: a lease at or past the cap is
 # not renewable; a recorded declaration that still covers the measured age past the
@@ -688,8 +733,10 @@ def test_a_must_extend_409_records_the_asked_hours_and_turns_red_at_the_cap(
 # recorded, and the 409 'must extend' (the ledger already allows at least the ask) is
 # NOTHING_TO_EXTEND with the ask recorded, EXCEPT at the cap when the MEASURED age has
 # used up the margin: that canary is DUE_FOR_REPLACEMENT, because no renewal can extend
-# an intent declared to the wall. The cells from 1440 h to 2087 h with a must-extend
-# 409 are the old code's mistake: it read a cap-sized ask as the margin being used up.
+# an intent declared to the wall -- and so is a successful RAISE to the cap made
+# inside the margin (round 7): the raise is recorded, and the report comes now.
+# The cells from 1440 h to 2087 h with a must-extend 409 are the old code's mistake:
+# it read a cap-sized ask as the margin being used up.
 RENEW_ONE_CROSS = [
     dict(
         row="age 100 h, nothing recorded, ledger raises",
@@ -906,7 +953,7 @@ RENEW_ONE_CROSS = [
         age_h=2088,
         declared=0.0,
         answer="raised",
-        expect=("RENEWED", 1, 2160.0),
+        expect=("DUE_FOR_REPLACEMENT", 1, 2160.0),
     ),
     dict(
         row="age 2088 h, 72 h left, at the margin, nothing recorded, 409 must extend",
@@ -920,7 +967,7 @@ RENEW_ONE_CROSS = [
         age_h=2088,
         declared=2000.0,
         answer="raised",
-        expect=("RENEWED", 1, 2160.0),
+        expect=("DUE_FOR_REPLACEMENT", 1, 2160.0),
     ),
     dict(
         row="age 2088 h, stale 2000 h recorded, 409 must extend",
@@ -948,7 +995,7 @@ RENEW_ONE_CROSS = [
         age_h=2100,
         declared=0.0,
         answer="raised",
-        expect=("RENEWED", 1, 2160.0),
+        expect=("DUE_FOR_REPLACEMENT", 1, 2160.0),
     ),
     dict(
         row="age 2100 h, 60 h left, inside the margin, nothing recorded, 409 must extend",
@@ -962,7 +1009,7 @@ RENEW_ONE_CROSS = [
         age_h=2100,
         declared=2100.0,
         answer="raised",
-        expect=("RENEWED", 1, 2160.0),
+        expect=("DUE_FOR_REPLACEMENT", 1, 2160.0),
     ),
     dict(
         row="age 2100 h, stale 2100 h recorded, 409 must extend",
@@ -1234,6 +1281,25 @@ RENEW_FAULTS_AND_OUTCOMES = [
         expect=(1, "ERROR", 0, "no live canary"),
     ),
     dict(
+        row="a missing live key: ERROR, a refusal not a silent skip",
+        mode="enforce",
+        targets={"provider": {"uri": "x.example.com", "dseq": D1, "intent_id": I1}},
+        expect=(1, "ERROR", 0, "live key"),
+    ),
+    dict(
+        row="a non-boolean live key: ERROR, a refusal not a silent skip",
+        mode="enforce",
+        targets={
+            "provider": {
+                "uri": "x.example.com",
+                "dseq": D1,
+                "live": "false",
+                "intent_id": I1,
+            }
+        },
+        expect=(1, "ERROR", 0, "live key"),
+    ),
+    dict(
         row="no intent id recorded: NO_INTENT_ID, reported, not green",
         mode="enforce",
         age_h=800,
@@ -1267,6 +1333,17 @@ RENEW_FAULTS_AND_OUTCOMES = [
         age_h=800,
         declared=860.0,
         expect=(0, "RENEWED", 1, None),
+    ),
+    dict(
+        row=(
+            "a raise to the cap inside the margin answered 200: "
+            "DUE_FOR_REPLACEMENT, not RENEWED; the raise is recorded"
+        ),
+        mode="enforce",
+        age_h=2100,
+        declared=2100.0,
+        expect=(1, "DUE_FOR_REPLACEMENT", 1, "needs replacement"),
+        recorded=2160.0,
     ),
     dict(
         row="409 'must extend' naming the intent: NOTHING_TO_EXTEND, a measured pass",
@@ -1372,6 +1449,25 @@ RENEW_FAULTS_AND_OUTCOMES = [
         expect=(1, "ERROR", 1, None),
     ),
     dict(
+        row=(
+            "409 'must extend' naming this id only inside a longer token: "
+            "ERROR, the id is matched as a whole value"
+        ),
+        mode="enforce",
+        age_h=800,
+        declared=860.0,
+        renew=(
+            409,
+            json.dumps(
+                {
+                    "detail": f"intent {I1}5 must extend: the ask is not above "
+                    "the current declaration"
+                }
+            ).encode(),
+        ),
+        expect=(1, "ERROR", 1, None),
+    ),
+    dict(
         row="409 that is not 'must extend' (intent closed): ERROR",
         mode="enforce",
         age_h=800,
@@ -1407,6 +1503,66 @@ RENEW_FAULTS_AND_OUTCOMES = [
         mode="enforce",
         targets={"provider": {"uri": "x.example.com", "dseq": "90000x", "live": True}},
         expect=(1, "ERROR", 0, None),
+    ),
+    dict(
+        row="intent_max_hours above the cap: ERROR before any call",
+        mode="enforce",
+        age_h=800,
+        targets={
+            "provider": {
+                "uri": "x.example.com",
+                "dseq": D1,
+                "live": True,
+                "intent_id": I1,
+                "intent_max_hours": 99999.0,
+            }
+        },
+        expect=(1, "ERROR", 0, "intent_max_hours"),
+    ),
+    dict(
+        row="intent_max_hours not a number: ERROR before any call",
+        mode="enforce",
+        age_h=800,
+        targets={
+            "provider": {
+                "uri": "x.example.com",
+                "dseq": D1,
+                "live": True,
+                "intent_id": I1,
+                "intent_max_hours": "bad",
+            }
+        },
+        expect=(1, "ERROR", 0, "intent_max_hours"),
+    ),
+    dict(
+        row="intent_max_hours negative: ERROR before any call",
+        mode="enforce",
+        age_h=800,
+        targets={
+            "provider": {
+                "uri": "x.example.com",
+                "dseq": D1,
+                "live": True,
+                "intent_id": I1,
+                "intent_max_hours": -5.0,
+            }
+        },
+        expect=(1, "ERROR", 0, "intent_max_hours"),
+    ),
+    dict(
+        row="intent_max_hours not finite: ERROR before any call",
+        mode="enforce",
+        age_h=800,
+        targets={
+            "provider": {
+                "uri": "x.example.com",
+                "dseq": D1,
+                "live": True,
+                "intent_id": I1,
+                "intent_max_hours": float("inf"),
+            }
+        },
+        expect=(1, "ERROR", 0, "intent_max_hours"),
     ),
 ]
 
@@ -1572,7 +1728,7 @@ def test_the_outcomes_come_from_a_closed_list_and_one_function():
 
 
 def test_summarize_is_red_on_an_unmeasured_or_unknown_outcome():
-    """D-341's unknown-outcome test, calling summarize() directly: a target still
+    """The unknown-outcome test, calling summarize() directly: a target still
     NOT_MEASURED at the end is red, an outcome string nobody listed is red, a green
     names the targets it is green for, and an empty list names nothing -- red, never
     a green. A later change to a deny-list would show up here."""
@@ -1679,7 +1835,7 @@ def test_a_missing_targets_json_fails_the_renew_step_visibly():
     Round 2's continue-on-error made that red step a non-event for the run; the
     agreed design is that a renew error is visible AND fails the step (and the
     run), so nothing on the step may absorb the exit 1. Collect + Publish carry
-    if: always(), so the telemetry is still published after the red step."""
+    if: !cancelled(), so the telemetry is still published after the red step."""
     step = _canary_step("Renew the bound intent")
     assert not step.get("continue-on-error"), "a renew error must fail the step, not be absorbed"
     lines = step["run"].splitlines()
@@ -1692,6 +1848,178 @@ def test_a_missing_targets_json_fails_the_renew_step_visibly():
     block = "\n".join(block)
     assert "exit 1" in block, "the absent-file branch must fail the step"
     assert "exit 0" not in block, "...and not also pass it"
+
+
+def test_renew_fails_closed_when_the_prior_state_cannot_be_fetched():
+    """Round 7 (M4): a failed fetch of the prior state leaves the recorded intent ids
+    UNKNOWN, not lost. A renew on unknown state would report every canary as having
+    lost its id; instead the step makes no ledger call, says so, and fails the run,
+    so the loss is visible the moment it happens (and the publish step keeps the
+    ids, so the next run renews them)."""
+    run = _canary_step("Renew the bound intent")["run"]
+    gate = run.index("prior/STATUS")
+    cmd = run.index("lease_intent renew")
+    assert gate < cmd, "the prior-state check must run before the renew command"
+    lines = run.splitlines()
+    i = next(k for k, line in enumerate(lines) if "prior/STATUS" in line)
+    block = []
+    for line in lines[i + 1 :]:
+        if line.strip() == "fi":
+            break
+        block.append(line)
+    block = "\n".join(block)
+    assert "exit 1" in block, "unknown prior state must fail the step and the run"
+    assert "exit 0" not in block, "...and not also pass it"
+
+
+def test_a_failed_fetch_keeps_the_recorded_intent_ids_at_publish(tmp_path):
+    """Round 7 (M4): a run whose prior-state fetch failed starts from {} and would
+    publish canary-targets.json WITHOUT the recorded intent ids the branch still
+    has: every later renew would fail (NO_INTENT_ID) until someone restored them by
+    hand. The publish merges them back from the branch for the SAME dseq -- a
+    replaced lease has a new dseq, so its old id is never resurrected -- and says
+    so."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "keep_intent_state",
+        Path(__file__).resolve().parents[1] / ".github" / "scripts" / "keep_intent_state.py",
+    )
+    assert spec and spec.loader, "keep_intent_state.py not importable"
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    branch = tmp_path / "branch.json"
+    branch.write_text(
+        json.dumps(
+            {
+                "p1": {
+                    "uri": "a.example.com",
+                    "dseq": D1,
+                    "live": True,
+                    "intent_id": I1,
+                    "intent_max_hours": 2160.0,
+                },
+                "p2": {
+                    "uri": "b.example.com",
+                    "dseq": D2,
+                    "live": True,
+                    "intent_id": I2,
+                    "intent_max_hours": 720.0,
+                },
+            }
+        )
+    )
+    incoming = tmp_path / "targets.json"
+    # the run's targets lost both ids (prior fetch failed); p2 was replaced (new dseq)
+    incoming.write_text(
+        json.dumps(
+            {
+                "p1": {"uri": "a.example.com", "dseq": D1, "live": True},
+                "p2": {"uri": "b.example.com", "dseq": "900004", "live": True},
+            }
+        )
+    )
+    kept = mod.merge_intent_state(str(incoming), str(branch))
+    doc = json.loads(incoming.read_text())
+    assert doc["p1"]["intent_id"] == I1
+    assert doc["p1"]["intent_max_hours"] == 2160.0
+    assert "intent_id" not in doc["p2"] and "intent_max_hours" not in doc["p2"]
+    assert kept, "the preservation must be said"
+    assert json.loads(branch.read_text())["p1"]["intent_id"] == I1  # branch untouched
+    # a run that still has the ids is left alone (no overwrite of newer state)
+    incoming.write_text(
+        json.dumps(
+            {
+                "p1": {
+                    "uri": "a.example.com",
+                    "dseq": D1,
+                    "live": True,
+                    "intent_id": I1,
+                    "intent_max_hours": 720.0,
+                }
+            }
+        )
+    )
+    assert mod.merge_intent_state(str(incoming), str(branch)) == []
+    assert json.loads(incoming.read_text())["p1"]["intent_max_hours"] == 720.0
+
+
+def _keep_mod():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "keep_intent_state",
+        Path(__file__).resolve().parents[1] / ".github" / "scripts" / "keep_intent_state.py",
+    )
+    assert spec and spec.loader, "keep_intent_state.py not importable"
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _branch_two(tmp_path):
+    branch = tmp_path / "branch.json"
+    branch.write_text(
+        json.dumps(
+            {
+                "p1": {
+                    "uri": "a.example.com",
+                    "dseq": D1,
+                    "live": True,
+                    "intent_id": I1,
+                    "intent_max_hours": 2160.0,
+                },
+                "p2": {
+                    "uri": "b.example.com",
+                    "dseq": D2,
+                    "live": True,
+                    "intent_id": I2,
+                    "intent_max_hours": 720.0,
+                },
+            }
+        )
+    )
+    return branch
+
+
+def test_an_unobserved_canary_keeps_its_dseq_and_intent_after_a_failed_fetch(tmp_path):
+    """Round 8 (Claude B1 at 1d7a0dfe): after a failed fetch a canary the run could not
+    observe is written with an EMPTY dseq. Empty means "not observed", not "replaced":
+    its dseq, intent id and hours come back from the branch, so the next good run still
+    matches the lease. A different, non-empty dseq is still a replaced lease."""
+    mod = _keep_mod()
+    branch = _branch_two(tmp_path)
+    incoming = tmp_path / "targets.json"
+    incoming.write_text(
+        json.dumps(
+            {
+                "p1": {"uri": "", "dseq": "", "live": False},
+                "p2": {"uri": "b.example.com", "dseq": "900004", "live": True},
+            }
+        )
+    )
+    kept = mod.merge_intent_state(str(incoming), str(branch))
+    doc = json.loads(incoming.read_text())
+    assert doc["p1"]["dseq"] == D1
+    assert doc["p1"]["intent_id"] == I1
+    assert doc["p1"]["intent_max_hours"] == 2160.0
+    assert "intent_id" not in doc["p2"]
+    assert any("p1" in k for k in kept)
+
+
+def test_empty_run_targets_keep_every_branch_entry(tmp_path):
+    """Round 8 (same root): if the run's targets are {} (the fetch failed and the
+    targets step wrote nothing), publishing must not overwrite every recorded id:
+    the branch's entries are kept whole."""
+    mod = _keep_mod()
+    branch = _branch_two(tmp_path)
+    incoming = tmp_path / "targets.json"
+    incoming.write_text("{}")
+    kept = mod.merge_intent_state(str(incoming), str(branch))
+    doc = json.loads(incoming.read_text())
+    assert doc == json.loads(branch.read_text())
+    assert kept
 
 
 def test_a_canary_needing_replacement_or_a_lost_id_reaches_a_warning_and_the_summary():
@@ -1708,8 +2036,9 @@ def test_a_renew_error_fails_the_step_and_the_run_but_not_the_collection():
     error must be visible AND fail the step: the command's rc is captured so the
     ledger answer is read, lands on an ::error line, and is the step's exit code,
     so the run is red behind it. The collection is never lost to a red renew:
-    Collect + Publish carry if: always(), which runs them after a failed step,
-    so the telemetry this job exists to publish is published."""
+    Collect + Publish carry if: !cancelled(), which runs them after a failed step
+    (but not after a cancel), so the telemetry this job exists to publish is
+    published."""
     steps = _canary_steps()
     renew = steps["Renew the bound intent for every live canary"]
     assert not renew.get("continue-on-error"), "a renew error must fail the step and the run"
@@ -1718,7 +2047,9 @@ def test_a_renew_error_fails_the_step_and_the_run_but_not_the_collection():
     assert "::error::" in run, "the failure must leave an error line"
     assert 'exit "$rc"' in run, "the captured rc must be the step's exit code"
     for name in ("Collect from inside every deployment", "Publish to the telemetry branch"):
-        assert steps[name].get("if") == "always()"
+        # `${{ !cancelled() }}`: the bare `!cancelled()` would be an unknown YAML tag
+        # to the parser these tests use, so the condition wears its expression form.
+        assert steps[name].get("if") == "${{ !cancelled() }}"
 
 
 def test_the_deploy_step_records_the_bound_intent_id_next_to_the_dseq():
@@ -1756,7 +2087,7 @@ def test_a_refused_bind_is_never_recorded_in_the_deploy_step():
 def test_a_missing_owner_fails_the_renew_step_visibly_when_renew_is_enabled():
     """Round 4 (B3.1): with the switch on, the step has committed to renewal. An owner
     it cannot read is not a quiet pass: ::error + exit 1, so the run is red behind
-    Collect + Publish (if: always()) instead of green with nothing measured."""
+    Collect + Publish (if: !cancelled()) instead of green with nothing measured."""
     step = _canary_step("Renew the bound intent")
     lines = step["run"].splitlines()
     i = next(k for k, line in enumerate(lines) if '[ -z "$owner" ]' in line)
