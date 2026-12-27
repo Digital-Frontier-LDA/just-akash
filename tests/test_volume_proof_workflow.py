@@ -82,12 +82,98 @@ def _shell(script, **env):
     )
 
 
+def _protection_responses():
+    reviewer = {"type": "User", "reviewer": {"id": 1}}
+    rule = {"type": "required_reviewers", "reviewers": [reviewer]}
+    policy = {"protected_branches": False, "custom_branch_policies": True}
+    environment = {
+        "name": "volume-proof",
+        "protection_rules": [rule],
+        "deployment_branch_policy": policy,
+    }
+    branch = {"type": "branch", "name": "trunk"}
+    return environment, {"total_count": 1, "branch_policies": [branch]}
+
+
+def _check_protection(job, environment, policies, case=""):
+    stub = """
+    gh() {
+      case "$*" in
+        "api repos/test/repo/environments/volume-proof")
+          [ "$CASE" != absent ] || return 1
+          echo "$ENVIRONMENT" ;;
+        "api repos/test/repo/environments/volume-proof/deployment-branch-policies")
+          echo "$POLICIES"
+          [ "$CASE" != api-error ] ;;
+        *) return 1 ;;
+      esac
+    }
+    """
+    return _shell(
+        stub + DOC["jobs"][job]["steps"][1]["run"],
+        GITHUB_REPOSITORY="test/repo",
+        DEFAULT="trunk",
+        CASE=case,
+        ENVIRONMENT=environment,
+        POLICIES=policies,
+    )
+
+
+def _mutated_json(value):
+    # Keep duplicate keys on the wire, including inside nested objects.
+    yield "wrong-type", "true" if type(value) is int else "0"
+    if isinstance(value, dict):
+        yield "extra", json.dumps({**value, "unexpected": True})
+        for key, child in value.items():
+            rest = value.copy()
+            del rest[key]
+            yield f"{key}.removed", json.dumps(rest)
+            prefix = json.dumps(rest)[:-1] + (", " if rest else "") + json.dumps(key) + ": "
+            field = json.dumps(key) + ": " + json.dumps(child)
+            yield f"{key}.duplicate", json.dumps(value)[:-1] + ", " + field + "}"
+            for path, replacement in _mutated_json(child):
+                yield f"{key}.{path}", prefix + replacement + "}"
+    elif isinstance(value, list):
+        yield "empty", "[]"
+        yield "duplicate", json.dumps(value * 2)
+        for path, replacement in _mutated_json(value[0]):
+            yield f"item.{path}", f"[{replacement}]"
+
+
+def _protection_mutations():
+    environment, policies = _protection_responses()
+    for path, payload in _mutated_json(environment):
+        yield pytest.param(payload, json.dumps(policies), id=f"environment.{path}")
+    for path, payload in _mutated_json(policies):
+        yield pytest.param(json.dumps(environment), payload, id=f"policies.{path}")
+
+
+@pytest.mark.parametrize("job", ["preflight", "proof"])
+@pytest.mark.parametrize(("environment", "policies"), list(_protection_mutations()))
+def test_protection_rejects_each_field_mutation(job, environment, policies):
+    assert _check_protection(job, environment, policies).returncode != 0
+
+
 @pytest.mark.parametrize("job", ["preflight", "proof"])
 @pytest.mark.parametrize(
     "case",
     [
         "valid",
         "mixed-valid",
+        "metadata-valid",
+        "reviewer-user-team-contradiction",
+        "duplicate-reviewer-id",
+        "duplicate-reviewer-node-id",
+        "duplicate-review-rule",
+        "invalid-reviewer-id",
+        "invalid-reviewer-node-id",
+        "invalid-environment-id",
+        "invalid-policy-id",
+        "invalid-policy-node-id",
+        "invalid-reviewer-metadata",
+        "invalid-team-parent",
+        "invalid-team-permissions",
+        "fractional-count",
         "conflicting-timers",
         "duplicate-timer",
         "duplicate-branch",
@@ -117,20 +203,17 @@ def _shell(script, **env):
     ],
 )
 def test_preflight_refuses_unverified_environment(job, case):
-    reviewer = {"type": "User", "reviewer": {"id": 1}}
-    rule = {"type": "required_reviewers", "reviewers": [reviewer]}
-    policy = {"protected_branches": False, "custom_branch_policies": True}
-    environment = {
-        "name": "volume-proof",
-        "protection_rules": [rule],
-        "deployment_branch_policy": policy,
-    }
-    branch = {"type": "branch", "name": "trunk"}
-    policies = {"total_count": 1, "branch_policies": [branch]}
+    environment, policies = _protection_responses()
+    rule = environment["protection_rules"][0]
+    reviewer = rule["reviewers"][0]["reviewer"]
+    policy = environment["deployment_branch_policy"]
+    branch = policies["branch_policies"][0]
+    team = {"type": "Team", "reviewer": {"type": "Team", "id": 2, "node_id": "team"}}
     timer = {"type": "wait_timer", "wait_timer": 5, "id": 1, "node_id": "timer"}
     branch_rule = {"type": "branch_policy", "id": 2, "node_id": "node"}
     mixed = {
         "mixed-valid": [{"type": "wait_timer", "wait_timer": 5}, branch_rule],
+        "duplicate-review-rule": [{"type": "required_reviewers", "reviewers": [team]}],
         "conflicting-timers": [timer, {**timer, "wait_timer": 10}],
         "duplicate-timer": [timer, {"type": "wait_timer", "wait_timer": 5}],
         "duplicate-branch": [branch_rule, {**branch_rule, "id": 3, "node_id": "other"}],
@@ -146,6 +229,41 @@ def test_preflight_refuses_unverified_environment(job, case):
     }
     if case in mixed:
         environment["protection_rules"].extend(mixed[case])
+    elif case == "metadata-valid":
+        environment.update(id=10, node_id="env", can_admins_bypass=False)
+        rule.update(id=11, node_id="rule", prevent_self_review=True)
+        reviewer.update(type="User", node_id="user", login="example", site_admin=False)
+        team["reviewer"].update(name="Reviewers", slug="reviewers", parent=None)
+        rule["reviewers"].append(team)
+        branch.update(id=12, node_id="branch")
+    elif case == "reviewer-user-team-contradiction":
+        reviewer["type"] = "Team"
+    elif case == "duplicate-reviewer-id":
+        team["reviewer"]["id"] = reviewer["id"]
+        rule["reviewers"].append(team)
+    elif case == "duplicate-reviewer-node-id":
+        reviewer["node_id"] = "team"
+        rule["reviewers"].append(team)
+    elif case == "invalid-reviewer-id":
+        reviewer["id"] = 1.5
+    elif case == "invalid-reviewer-node-id":
+        reviewer["node_id"] = ""
+    elif case == "invalid-environment-id":
+        environment["id"] = False
+    elif case == "invalid-policy-id":
+        branch["id"] = -1
+    elif case == "invalid-policy-node-id":
+        branch["node_id"] = 1
+    elif case == "invalid-reviewer-metadata":
+        reviewer["site_admin"] = 1
+    elif case == "invalid-team-parent":
+        team["reviewer"]["parent"] = {"id": 3, "unexpected": True}
+        rule["reviewers"].append(team)
+    elif case == "invalid-team-permissions":
+        team["reviewer"]["permissions"] = {"push": "false"}
+        rule["reviewers"].append(team)
+    elif case == "fractional-count":
+        policies["total_count"] = 1.0
     elif case == "no-rule":
         environment["protection_rules"] = []
     elif case == "no-reviewers":
@@ -168,28 +286,10 @@ def test_preflight_refuses_unverified_environment(job, case):
         policies["total_count"] = 2
     elif case == "missing-type":
         del branch["type"]
-    stub = """
-    gh() {
-      case "$*" in
-        "api repos/test/repo/environments/volume-proof")
-          [ "$CASE" != absent ] || return 1
-          echo "$ENVIRONMENT" ;;
-        "api repos/test/repo/environments/volume-proof/deployment-branch-policies")
-          echo "$POLICIES"
-          [ "$CASE" != api-error ] ;;
-        *) return 1 ;;
-      esac
-    }
-    """
-    result = _shell(
-        stub + DOC["jobs"][job]["steps"][1]["run"],
-        GITHUB_REPOSITORY="test/repo",
-        DEFAULT="trunk",
-        CASE=case,
-        ENVIRONMENT=json.dumps(environment),
-        POLICIES="{" if case == "bad-json" else json.dumps(policies),
-    )
-    assert (result.returncode == 0) == (case in {"valid", "mixed-valid"}), result.stderr
+    payload = "{" if case == "bad-json" else json.dumps(policies)
+    result = _check_protection(job, json.dumps(environment), payload, case)
+    allowed = case in {"valid", "mixed-valid", "metadata-valid"}
+    assert (result.returncode == 0) == allowed, result.stderr
 
 
 def test_smoke_action_pins_and_sops_before_proof():
@@ -397,7 +497,7 @@ def test_summary_cannot_pass_after_step_failure(tmp_path, failed_step):
     (tmp_path / "result.json").write_text(json.dumps({"verdict": "PASSED", "run_s": 1.5}))
     code, line = _report(tmp_path, failed_step)
     assert code != 0
-    assert line == ("FAIL 1.5s\n" if failed_step == "PROOF_OUTCOME" else "FAILED (cleanup) 1.5s\n")
+    assert line == "FAIL 1.5s\n"
     proof, close, sweep, report = STEPS[PROOF_INDEX:]
     assert [proof["id"], close["id"], sweep["id"]] == ["proof_run", "close", "sweep"]
     assert report["env"] == {
