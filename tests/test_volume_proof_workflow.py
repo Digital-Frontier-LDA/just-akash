@@ -88,6 +88,11 @@ def _shell(script, **env):
     [
         "valid",
         "mixed-valid",
+        "conflicting-timers",
+        "duplicate-timer",
+        "duplicate-branch",
+        "conflicting-id",
+        "conflicting-node-id",
         "empty-rule",
         "empty-type",
         "unknown-type",
@@ -122,11 +127,15 @@ def test_preflight_refuses_unverified_environment(job, case):
     }
     branch = {"type": "branch", "name": "trunk"}
     policies = {"total_count": 1, "branch_policies": [branch]}
+    timer = {"type": "wait_timer", "wait_timer": 5, "id": 1, "node_id": "timer"}
+    branch_rule = {"type": "branch_policy", "id": 2, "node_id": "node"}
     mixed = {
-        "mixed-valid": [
-            {"type": "wait_timer", "wait_timer": 5},
-            {"type": "branch_policy", "id": 2, "node_id": "node"},
-        ],
+        "mixed-valid": [{"type": "wait_timer", "wait_timer": 5}, branch_rule],
+        "conflicting-timers": [timer, {**timer, "wait_timer": 10}],
+        "duplicate-timer": [timer, {"type": "wait_timer", "wait_timer": 5}],
+        "duplicate-branch": [branch_rule, {**branch_rule, "id": 3, "node_id": "other"}],
+        "conflicting-id": [timer, {**branch_rule, "id": 1}],
+        "conflicting-node-id": [timer, {**branch_rule, "node_id": "timer"}],
         "empty-rule": [{}],
         "empty-type": [{"type": ""}],
         "unknown-type": [{"type": "other"}],
@@ -332,33 +341,76 @@ exec(sys.stdin.read())
 
 
 @pytest.mark.parametrize(
-    ("message", "ok"),
+    ("message", "exit_code", "ok"),
     [
-        ("orphan sweep: no leaked probes found", True),
-        ("orphan sweep: reaped 1/1 leaked probe(s)", True),
-        ("orphan sweep skipped: list failed", False),
-        ("orphan sweep INCOMPLETE: unreadable", False),
-        ("orphan sweep: 1 probe(s) could NOT be destroyed", False),
+        ("orphan sweep: no leaked probes found", 0, True),
+        ("orphan sweep: no leaked probes found", 1, False),
+        ("orphan sweep: reaped 1/1 leaked probe(s)", 0, True),
+        ("orphan sweep: reaped 1/2 leaked probe(s)", 0, False),
+        ("orphan sweep skipped: list failed", 0, False),
+        ("orphan sweep INCOMPLETE: unreadable", 0, False),
+        ("orphan sweep: 1 probe(s) could NOT be destroyed", 0, False),
     ],
 )
-def test_sweep_cannot_hide_a_failed_audit(tmp_path, message, ok):
+def test_sweep_cannot_hide_a_failed_audit(tmp_path, message, exit_code, ok):
     (tmp_path / "proof-started").touch()
     stub = """
     uv() {
       [ "$*" = "run python -m just_akash.smoke_providers --sweep-only --min-age 0" ] || return 1
       echo "$MESSAGE"
+      return "$EXIT_CODE"
     }
     """
-    result = _shell(stub + STEPS[-2]["run"], RUNNER_TEMP=str(tmp_path), MESSAGE=message)
+    result = _shell(
+        stub + STEPS[-2]["run"],
+        RUNNER_TEMP=str(tmp_path),
+        MESSAGE=message,
+        EXIT_CODE=str(exit_code),
+    )
     assert (result.returncode == 0) == ok
     assert message not in result.stdout + result.stderr
+
+
+def _report(tmp_path, failed_step=None):
+    (tmp_path / "proof-started").touch()
+    summary = tmp_path / "summary"
+    outcomes = {
+        name: "failure" if name == failed_step else "success"
+        for name in ("PROOF_OUTCOME", "CLOSE_OUTCOME", "SWEEP_OUTCOME")
+    }
+    run = _shell(
+        STEPS[-1]["run"], RUNNER_TEMP=str(tmp_path), GITHUB_STEP_SUMMARY=str(summary), **outcomes
+    )
+    assert not (run.stdout or run.stderr)
+    return run.returncode, summary.read_text()
 
 
 @pytest.mark.parametrize("verdict", ["PASSED", "FAILED", "INCONCLUSIVE"])
 def test_summary_only_reports_pass_fail_and_seconds(tmp_path, verdict):
     result = {"verdict": verdict, "run_s": 1.5, "phases": ["private"]}
     (tmp_path / "result.json").write_text(json.dumps(result))
-    summary = tmp_path / "summary"
-    run = _shell(STEPS[-1]["run"], RUNNER_TEMP=str(tmp_path), GITHUB_STEP_SUMMARY=str(summary))
-    assert run.returncode == 0 and not (run.stdout or run.stderr)
-    assert summary.read_text() == ("PASS 1.5s\n" if verdict == "PASSED" else "FAIL 1.5s\n")
+    assert _report(tmp_path) == (0, "PASS 1.5s\n" if verdict == "PASSED" else "FAIL 1.5s\n")
+
+
+@pytest.mark.parametrize("failed_step", ["CLOSE_OUTCOME", "SWEEP_OUTCOME", "PROOF_OUTCOME"])
+def test_summary_cannot_pass_after_step_failure(tmp_path, failed_step):
+    (tmp_path / "result.json").write_text(json.dumps({"verdict": "PASSED", "run_s": 1.5}))
+    code, line = _report(tmp_path, failed_step)
+    assert code != 0
+    assert line == ("FAIL 1.5s\n" if failed_step == "PROOF_OUTCOME" else "FAILED (cleanup) 1.5s\n")
+    proof, close, sweep, report = STEPS[PROOF_INDEX:]
+    assert [proof["id"], close["id"], sweep["id"]] == ["proof_run", "close", "sweep"]
+    assert report["env"] == {
+        "PROOF_OUTCOME": "${{ steps.proof_run.outcome }}",
+        "CLOSE_OUTCOME": "${{ steps.close.outcome }}",
+        "SWEEP_OUTCOME": "${{ steps.sweep.outcome }}",
+    }
+
+
+@pytest.mark.parametrize("run_s", [None, -1, "private"])
+def test_summary_fails_on_missing_result_or_invalid_duration(tmp_path, run_s):
+    if run_s is not None:
+        (tmp_path / "result.json").write_text(json.dumps({"verdict": "PASSED", "run_s": run_s}))
+    code, line = _report(tmp_path)
+    assert code != 0
+    assert line == "FAIL\n"
