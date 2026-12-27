@@ -189,6 +189,8 @@ def test_protection_rejects_each_field_mutation(job, environment, policies):
         "absent",
         "no-rule",
         "no-reviewers",
+        "too-many-reviewers",
+        "duplicate-reviewer",
         "bad-reviewer",
         "missing-policy",
         "protected",
@@ -268,6 +270,15 @@ def test_preflight_refuses_unverified_environment(job, case):
         environment["protection_rules"] = []
     elif case == "no-reviewers":
         rule["reviewers"] = []
+    elif case == "too-many-reviewers":
+        # GitHub allows at most six required reviewers; seven distinct ones is not a
+        # response it can give, so it is refused like any other odd shape.
+        first = rule["reviewers"][0]
+        rule["reviewers"] = [
+            {**first, "reviewer": {**first["reviewer"], "id": i}} for i in range(1, 8)
+        ]
+    elif case == "duplicate-reviewer":
+        rule["reviewers"] = rule["reviewers"][:1] * 2
     elif case == "bad-reviewer":
         rule["reviewers"] = [{}]
     elif case == "missing-policy":
