@@ -693,6 +693,64 @@ def test_a_file_that_becomes_a_directory_during_the_walk_invalidates_the_capture
     assert page["problems"]
 
 
+def test_a_directory_swapped_for_a_link_never_shows_names_from_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture = _copy("healthy", tmp_path / "in")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "name-from-outside.txt").write_text("x\n")
+    extra = capture / "extra"
+    extra.mkdir()
+    real_scandir = os.scandir
+    swapped: list[bool] = []
+    restored: list[bool] = []
+
+    class _Entry:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self._entry = entry
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._entry, name)
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            answer = self._entry.is_dir(follow_symlinks=follow_symlinks)
+            if self._entry.name == "extra" and not swapped:
+                swapped.append(True)
+                extra.rmdir()
+                extra.symlink_to(outside, target_is_directory=True)
+            elif self._entry.name == "name-from-outside.txt" and not restored:
+                # The walk looked through the link: put a real directory back, so that only
+                # what the walk listed could carry the outside name into a problem.
+                restored.append(True)
+                extra.unlink()
+                extra.mkdir()
+            return answer
+
+    class _Scan:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> _Scan:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._inner.__exit__(*exc)  # type: ignore[attr-defined]
+
+        def __iter__(self) -> _Scan:
+            return self
+
+        def __next__(self) -> _Entry:
+            return _Entry(next(self._inner))  # type: ignore[call-overload]
+
+    monkeypatch.setattr(os, "scandir", lambda path=".": _Scan(real_scandir(path)))
+    page = diagnose(capture)
+    assert swapped
+    assert page["verdict"] == "invalid"
+    assert "name-from-outside" not in json.dumps(page)
+    assert not any("name-from-outside" in problem for problem in validate(capture))
+
+
 # ── the two renderings ──────────────────────────────────────────────────────
 
 
