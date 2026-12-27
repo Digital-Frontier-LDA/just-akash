@@ -42,7 +42,9 @@ jobs:
 
       # Referencing a missing environment can create it without protection.
       # Verify it from a job that never enters it or checks out the repository.
-      - name: Require reviewers and a single default branch policy
+      - &check-protection
+        name: Require reviewers and a single default branch policy
+        timeout-minutes: 4
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT: ${{ github.event.repository.default_branch }}
@@ -50,21 +52,30 @@ jobs:
           set -euo pipefail
           endpoint="repos/$GITHUB_REPOSITORY/environments/volume-proof"
           gh api "$endpoint" | jq -es '
+            def positive_integer: type == "number" and . > 0 and . == floor;
+            def valid_rule:
+              type == "object" and
+              ((has("id") | not) or (.id | positive_integer)) and
+              ((has("node_id") | not) or (.node_id | type == "string" and length > 0)) and
+              (if .type == "required_reviewers" then
+                (keys - ["id", "node_id", "type", "reviewers", "prevent_self_review"] == []) and
+                ((has("prevent_self_review") | not) or (.prevent_self_review | type == "boolean")) and
+                (.reviewers | type == "array" and length > 0 and
+                  all(.[]; (.type == "User" or .type == "Team") and
+                    (.reviewer.id | positive_integer)))
+              elif .type == "wait_timer" then
+                (keys - ["id", "node_id", "type", "wait_timer"] == []) and
+                (.wait_timer | positive_integer and . <= 43200)
+              elif .type == "branch_policy" then
+                keys == ["id", "node_id", "type"]
+              else false end);
             length == 1 and (.[0] |
               .name == "volume-proof" and
               .deployment_branch_policy.custom_branch_policies == true and
               .deployment_branch_policy.protected_branches == false and
               (.protection_rules |
-                type == "array" and all(.[]; .type | type == "string") and
-                ([.[] | select(.type == "required_reviewers")] |
-                  length == 1 and (.[0].reviewers |
-                    type == "array" and length > 0 and
-                    all(.[];
-                      (.type == "User" or .type == "Team") and
-                      (.reviewer.id | type == "number" and . > 0 and . == floor)
-                    )
-                  )
-                )
+                type == "array" and all(.[]; valid_rule) and
+                ([.[] | select(.type == "required_reviewers")] | length == 1)
               )
             )' >/dev/null
           gh api "$endpoint/deployment-branch-policies" | jq -es --arg branch "$DEFAULT" '
@@ -78,10 +89,12 @@ jobs:
     needs: preflight
     environment: volume-proof
     runs-on: ubuntu-latest
-    # A job timeout cancels even the always() cleanup. A step timeout fails
-    # just the proof and leaves time for the sweep. Allow 31 minutes for setup,
-    # 125 for the proof, 20 for cleanup and 1 for the summary, plus headroom.
-    timeout-minutes: 190
+    permissions:
+      actions: read
+      contents: read
+    # Allow 35 minutes for setup, 125 for the proof, 20 each for receipt
+    # recovery and the sweep, and 1 for the summary. Leave 9 minutes spare.
+    timeout-minutes: 210
     steps:
       # A writer can dispatch a branch or tag whose checkout would run its own
       # local action and CLI with wallet access. Check the full ref before
@@ -97,6 +110,9 @@ jobs:
             echo "::error::Only the default branch can run this workflow."
             exit 1
           fi
+
+      # Protection may have changed while waiting for approval or a rerun.
+      - *check-protection
 
       - name: Checkout
         timeout-minutes: 5
@@ -135,7 +151,13 @@ jobs:
       - name: Run one volume proof
         timeout-minutes: 125
         env:
-          CHOICE: ${{ inputs.provider }}
+          # Only fixed aliases can appear in the runner's environment header.
+          CHOICE: >-
+            ${{ inputs.provider == 'p1' && 'p1' ||
+            inputs.provider == 'p2' && 'p2' ||
+            inputs.provider == 'p3' && 'p3' ||
+            inputs.provider == 'p4' && 'p4' ||
+            inputs.provider == 'p5' && 'p5' || '' }}
         run: |
           set -euo pipefail
           export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 125 * 60 - 240 ))
@@ -155,10 +177,9 @@ jobs:
           uv run python -m just_akash.smoke_providers --volume-proof --provider "$address" \
             --vp-result-file "$RUNNER_TEMP/result.json" >/dev/null 2>&1
 
-      # The proof checks closure on chain in its finally block. After a step
-      # timeout, reap fresh probes under the shared lock with the same audited
-      # destroy path as smoke. The sweep can report failure with a zero exit.
-      - name: Reap any leaked probe
+      # A stopped service may be invisible to the sweep. Give this run's
+      # receipt its own window for verified_cleanup to destroy and audit on chain.
+      - name: Close and verify the proof deployment
         if: always()
         timeout-minutes: 20
         run: |
@@ -166,23 +187,9 @@ jobs:
           [ -f "$RUNNER_TEMP/proof-started" ] || exit 0
           export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 20 * 60 - 240 ))
           failed=0
-          report=$(uv run python -m just_akash.smoke_providers --sweep-only --min-age 0 2>&1) || failed=1
-          case "$report" in
-            *"orphan sweep skipped"*|*"orphan sweep INCOMPLETE"*|*"could NOT be destroyed"*) failed=1 ;;
-            *"orphan sweep: no leaked probes found"*) ;;
-            *)
-              if [[ "$report" =~ orphan\ sweep:\ reaped\ ([0-9]+)/([0-9]+) ]]; then
-                [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] || failed=1
-              else
-                failed=1
-              fi ;;
-          esac
-
-          # A stopped service may be invisible to the sweep. Retry any known
-          # deployment using this job's receipt and the same settlement audit.
           shopt -s nullglob
           for receipt in "$RUNNER_TEMP"/just-akash-deployment-receipts/provider-smoke-*.json; do
-            uv run python - "$receipt" >/dev/null 2>&1 <<'PY'
+            uv run python - "$receipt" >/dev/null 2>&1 <<'PY' || failed=1
           import sys
           from pathlib import Path
           from just_akash.deployment_receipt import decode_receipt
@@ -202,6 +209,29 @@ jobs:
               raise SystemExit(1)
           PY
           done
+          exit "$failed"
+
+      # Sweep even if the receipt was unresolved or the close timed out.
+      # The sweep can report failure with a zero exit.
+      - name: Reap any leaked probe
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/proof-started" ] || exit 0
+          export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 20 * 60 - 240 ))
+          failed=0
+          report=$(uv run python -m just_akash.smoke_providers --sweep-only --min-age 0 2>&1) || failed=1
+          case "$report" in
+            *"orphan sweep skipped"*|*"orphan sweep INCOMPLETE"*|*"could NOT be destroyed"*) failed=1 ;;
+            *"orphan sweep: no leaked probes found"*) ;;
+            *)
+              if [[ "$report" =~ orphan\ sweep:\ reaped\ ([0-9]+)/([0-9]+) ]]; then
+                [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] || failed=1
+              else
+                failed=1
+              fi ;;
+          esac
           exit "$failed"
 
       - name: Report result
