@@ -567,29 +567,54 @@ def validate(folder: str | Path) -> list[str]:
     problems: list[str] = []
     paths: dict[str, Path] = {}
 
-    def walk(directory: Path) -> Iterator[tuple[Path, bool]]:
+    no_follow = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def walk(fd: int, directory: Path) -> Iterator[tuple[Path, bool]]:
         # By hand, not os.walk: os.walk files an entry it cannot classify as a plain file and
         # never looks inside it, so its files would be missing without any problem recorded.
+        # Each directory is opened through its parent's handle and never through a link, so a
+        # name swapped for a link while the walk runs cannot lead it outside the capture.
         # Each path comes with whether the walk went inside it: a directory it did not enter
-        # (it was a file, or unreadable, when the walk looked) is a problem, never accepted.
+        # (it was a file, a link, or unreadable when the walk looked) is a problem.
+        found: list[tuple[str, bool]] = []
         try:
-            with os.scandir(directory) as entries:
-                children = list(entries)
+            with os.scandir(fd) as entries:
+                for child in entries:
+                    try:
+                        inside = child.is_dir(follow_symlinks=False)
+                    except OSError:
+                        problems.append("capture: cannot read a directory")
+                        inside = False
+                    found.append((child.name, inside))
         except OSError:
             problems.append("capture: cannot read a directory")
             return
-        for child in children:
-            path = directory / child.name
+        for name, inside in found:
+            path = directory / name
+            if not inside:
+                yield path, False
+                continue
             try:
-                inside = child.is_dir(follow_symlinks=False)
+                child_fd = os.open(name, no_follow, dir_fd=fd)
             except OSError:
                 problems.append("capture: cannot read a directory")
-                inside = False
-            yield path, inside
-            if inside:
-                yield from walk(path)
+                yield path, False
+                continue
+            try:
+                yield path, True
+                yield from walk(child_fd, path)
+            finally:
+                os.close(child_fd)
 
-    for path, entered in sorted(walk(root)):
+    try:
+        root_fd = os.open(root, no_follow)
+    except OSError:
+        return ["capture: not a folder"]
+    try:
+        listing = sorted(walk(root_fd, root))
+    finally:
+        os.close(root_fd)
+    for path, entered in listing:
         name = path.relative_to(root).as_posix()
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             shown = "(a name that is withheld)" if findings(name) else name
