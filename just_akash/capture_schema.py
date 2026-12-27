@@ -567,9 +567,11 @@ def validate(folder: str | Path) -> list[str]:
     problems: list[str] = []
     paths: dict[str, Path] = {}
 
-    def walk(directory: Path) -> Iterator[Path]:
+    def walk(directory: Path) -> Iterator[tuple[Path, bool]]:
         # By hand, not os.walk: os.walk files an entry it cannot classify as a plain file and
         # never looks inside it, so its files would be missing without any problem recorded.
+        # Each path comes with whether the walk went inside it: a directory it did not enter
+        # (it was a file, or unreadable, when the walk looked) is a problem, never accepted.
         try:
             with os.scandir(directory) as entries:
                 children = list(entries)
@@ -578,20 +580,22 @@ def validate(folder: str | Path) -> list[str]:
             return
         for child in children:
             path = directory / child.name
-            yield path
             try:
                 inside = child.is_dir(follow_symlinks=False)
             except OSError:
                 problems.append("capture: cannot read a directory")
-                continue
+                inside = False
+            yield path, inside
             if inside:
                 yield from walk(path)
 
-    for path in sorted(walk(root)):
+    for path, entered in sorted(walk(root)):
         name = path.relative_to(root).as_posix()
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             shown = "(a name that is withheld)" if findings(name) else name
             problems.append(f"{shown}: must be a plain file")
+        elif path.is_dir() and not entered:
+            problems.append("capture: cannot read a directory")
         elif path.is_file():
             paths[name] = path
 
