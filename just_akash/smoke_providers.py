@@ -23,10 +23,22 @@ path. That is the v0.14.2-df.1 regression where lease-shell returned HTTP 500
 while the provider bid and ran workloads fine; a normal rental never exercises
 that path, so nothing else surfaces it.
 
+With --volume-proof (opt-in, default off), each provider gets one lease running
+the persistent-volume update check instead of the matrix: the probe also
+serves from a small persistent volume (class beta3, 1Gi) at /data; a marker
+file and a 200 MB file are written to the volume, and they must still be there
+with the same sha256 after an in-place update with a changed marker, after an
+update to a container that cannot start, and after a rollback back to the good
+SDL. The run is bounded by a 2 h wall budget in the tool, and the close is
+verified at the end (the deployment's closed state read back; anything else
+fails).
+
 Usage:
     uv run python -m just_akash.smoke_providers            # preferred tier (AKASH_PROVIDERS)
     uv run python -m just_akash.smoke_providers --all       # preferred + backup tiers
     uv run python -m just_akash.smoke_providers --provider akash1... [--provider ...]
+    uv run python -m just_akash.smoke_providers --volume-proof --provider akash1...
+        # opt-in: the persistent-volume update check (default off, one lease per provider)
 
 Costs a small amount of AKT: one minimal lease per provider, destroyed
 immediately (and on Ctrl-C). An ephemeral SSH keypair is generated per run for
@@ -46,10 +58,13 @@ Run from the repository root: cleanup goes through robust_destroy(), which invok
 from __future__ import annotations
 
 import argparse
+import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -77,7 +92,7 @@ from ._e2e import (
     destroy_owned_deployment as robust_destroy,
 )
 from ._states import TERMINAL_DEPLOYMENT_STATES
-from .api import AkashConsoleAPI, _extract_dseq
+from .api import AkashAPIError, AkashConsoleAPI, _extract_dseq
 from .deployment_receipt import create_refusal_status, decode_receipt
 from .paid_create import (
     OUTCOME_KEY as RECEIPT_OUTCOME_KEY,
@@ -140,7 +155,7 @@ _PROBE_STORAGE_BYTES = 5 * 1024**3  # 5Gi
 # idles. openssh + busybox-extras (for httpd) are installed at boot -- the stock
 # busybox has no httpd applet. Nothing about this workload can explain a provider
 # feature failing, so a failure is unambiguously the provider's.
-PROBE_SDL = """\
+_PROBE_SDL_TEMPLATE = """\
 ---
 version: "2.0"
 services:
@@ -237,16 +252,73 @@ deployment:
     just-akash-smoke:
       profile: probe
       count: 1
-""".replace("__SMOKE_MARKER__", INGRESS_BASELINE).replace(
+"""
+
+
+def _beacon_url() -> str:
     # The death-cause beacon ships DARK: BEACON_URL reaches the container only when
     # the operator sets SMOKE_BEACON_URL in the smoke's environment (a collector on
     # their infra). Empty by default -> the in-probe `[ -z "$BEACON_URL" ]` guard
     # no-ops it, so nothing is POSTed and no curl is installed.
     # .strip() so a pasted trailing newline/space in the secret can't inject a broken
     # line or a spurious extra env entry into the SDL YAML.
-    "__BEACON_URL__",
-    os.environ.get("SMOKE_BEACON_URL", "").strip(),
+    return os.environ.get("SMOKE_BEACON_URL", "").strip()
+
+
+# The --volume-proof variant of the probe: the same service, plus one small
+# PERSISTENT volume (class beta3, 1Gi) mounted at /data beside the existing
+# ephemeral storage, plus a ticker (one epoch-seconds line per second, from
+# boot, on the volume) so the gap between the old and the new container is
+# measurable from the file after each update.
+_VP_STORAGE_EPHEMERAL = "        storage: [{ size: 5Gi }]"
+_VP_STORAGE_VOLUME = (
+    "        storage:\n"
+    "          - size: 5Gi\n"
+    "          - name: data\n"
+    "            size: 1Gi\n"
+    "            attributes:\n"
+    "              persistent: true\n"
+    "              class: beta3"
 )
+_VP_PARAMS_MOUNT = "    params:\n      storage:\n        data:\n          mount: /data\n"
+_VP_TICKER = (
+    "        # Ticker: one line per second on the volume, from the top of the boot\n"
+    "        # script, before the slow installs (so a container that dies during\n"
+    "        # the install still leaves ticks). Each line is the epoch seconds plus\n"
+    "        # a random id written once at boot: the old container keeps ticking\n"
+    "        # after an update is sent, so a cutover gap is measured from the old\n"
+    "        # boot's last tick to the new boot's first, never from the send time.\n"
+    "        BOOT_ID=$(od -An -N4 -tx4 /dev/urandom | tr -d ' \\n')\n"
+    "        (\n"
+    "          while true; do\n"
+    '            echo "$(date +%s) $BOOT_ID" >> /data/ticks.log\n'
+    "            sleep 1\n"
+    "          done\n"
+    "        ) &\n"
+)
+_VP_TICKER_TOP_ANCHOR = "        set -e\n        # HTTP first:"
+
+
+def _probe_sdl(marker: str, *, volume_proof: bool = False) -> str:
+    """The probe SDL serving ``marker``.
+
+    The daily smoke is ``_probe_sdl(INGRESS_BASELINE)`` -- byte for byte the
+    historical PROBE_SDL. With ``volume_proof`` the same probe also carries the
+    small persistent volume (class beta3, 1Gi) at /data and its ticker, started
+    at the top of the boot script; nothing else differs, so an update between
+    the variants changes only the marker.
+    """
+    sdl = _PROBE_SDL_TEMPLATE.replace("__SMOKE_MARKER__", marker)
+    if volume_proof:
+        sdl = (
+            sdl.replace(_VP_STORAGE_EPHEMERAL, _VP_STORAGE_VOLUME, 1)
+            .replace("\nprofiles:", "\n" + _VP_PARAMS_MOUNT + "profiles:", 1)
+            .replace(_VP_TICKER_TOP_ANCHOR, _VP_TICKER + _VP_TICKER_TOP_ANCHOR, 1)
+        )
+    return sdl.replace("__BEACON_URL__", _beacon_url())
+
+
+PROBE_SDL = _probe_sdl(INGRESS_BASELINE)
 
 # Ordered feature columns for the report.
 FEATURES = [
@@ -1386,7 +1458,12 @@ def _deployment_dead(dseq: str) -> bool:
     return _dead_state(dseq) is not None
 
 
-def _wait_ready(dseq: str, cap_s: float = READY_CAP_S, diag: dict | None = None) -> bool:
+def _wait_ready(
+    dseq: str,
+    cap_s: float = READY_CAP_S,
+    diag: dict | None = None,
+    deadline: float | None = None,
+) -> bool:
     """Wait until the container is genuinely SERVING, not just lease-'ready'.
 
     The lease flips to ``status: ready`` the moment the provider accepts a
@@ -1399,9 +1476,12 @@ def _wait_ready(dseq: str, cap_s: float = READY_CAP_S, diag: dict | None = None)
     up to a generous cap otherwise so readiness LAG isn't misread as failure.
     """
     start = time.monotonic()
+    end = start + cap_s
+    if deadline is not None:
+        end = min(end, deadline)
     time.sleep(6)
     last_exec_probe = 0.0
-    while time.monotonic() - start < cap_s:
+    while time.monotonic() < end:
         elapsed = int(time.monotonic() - start)
         dead_state = _dead_state(dseq)
         if dead_state is not None:
@@ -1433,13 +1513,20 @@ def _wait_ready(dseq: str, cap_s: float = READY_CAP_S, diag: dict | None = None)
                 )
                 return True
         time.sleep(6)
+    if deadline is not None and time.monotonic() >= deadline:
+        # The deadline ends the wait: the post-cap classification (90 s of
+        # polling + a 25 s exec probe) would run past the budget.
+        print(f"  {RED}not serving before the run deadline — no post-cap classification{RESET}")
+        return False
     print(f"  {RED}not serving within {int(cap_s)}s{RESET}")
     # Cap exceeded → FAIL. Classify slow-vs-stuck WITHOUT changing that verdict.
     _record_ready_timeout(dseq, diag, cap_s)
     return False
 
 
-def _wait_exec_ready(dseq: str, attempts: int = 12, interval: int = 8) -> bool:
+def _wait_exec_ready(
+    dseq: str, attempts: int = 12, interval: int = 8, deadline: float | None = None
+) -> bool:
     """Poll until an exec both succeeds AND returns its output.
 
     Two warm-up effects to clear before the matrix is meaningful: (1) a lease
@@ -1451,6 +1538,8 @@ def _wait_exec_ready(dseq: str, attempts: int = 12, interval: int = 8) -> bool:
     """
     marker = "exec-ready-probe"
     for _ in range(attempts):
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
         r = _run(
             [
                 "uv",
@@ -2132,6 +2221,991 @@ def _check_update(dseq: str, sdl_path: str, uri: str, diag: dict | None = None) 
     return False
 
 
+# ── --volume-proof: the opt-in persistent-volume update check ────────────
+#
+# Default off, so the daily smoke is untouched. One throwaway lease: the usual
+# probe plus a small PERSISTENT volume (class beta3, 1Gi) at /data. Phases,
+# riskiest last:
+#   write-files  a marker file + a 200 MB file are written to /data over the
+#                same lease-shell exec the smoke already uses; their sha256 are
+#                recorded (an empty readback is unknown, never a pass)
+#   good-update  in-place update with a changed marker: the files are still
+#                there with the same sha256 (a lost file fails), the new marker
+#                serves, and the tick gap across the cutover is measured from
+#                the ticks file (not measurable is unknown, never a pass)
+#   bad-update   update to a container that cannot start (args exit 1):
+#                status, events, and how long the marker that was live kept
+#                serving are recorded
+#   rollback     update back to the good SDL: time to serving again, files
+#                still there
+#   close        the hard end: the close is verified by reading the
+#                deployment's state back (a closed deployment is the only
+#                pass; any other or unread state, or an unverified destroy,
+#                fails loudly)
+# One JSON result (phase rows like the smoke's feature rows, plus timings) is
+# written to --vp-result-file. The run is bounded by a 2 h wall budget enforced
+# in the tool itself (the deadline is checked between steps and inside every
+# wait), so the run stops itself.
+VP_BASELINE = "vp-baseline"
+VP_UPDATED = "vp-updated"
+
+VP_MARKER_PATH = "/data/vp-marker"
+VP_MARKER_CONTENT = "vp-marker-1"
+VP_PAYLOAD_PATH = "/data/vp-payload.bin"
+VP_PAYLOAD_MB = 200
+VP_TICKS_PATH = "/data/ticks.log"
+
+VP_READY_CAP_S = float(os.environ.get("SMOKE_VP_READY_CAP_S", "240"))
+VP_CUTOVER_CAP_S = float(os.environ.get("SMOKE_VP_CUTOVER_CAP_S", "300"))
+VP_BAD_WATCH_S = float(os.environ.get("SMOKE_VP_BAD_WATCH_S", "300"))
+VP_ROLLBACK_CAP_S = float(os.environ.get("SMOKE_VP_ROLLBACK_CAP_S", "600"))
+VP_READ_ATTEMPTS = int(os.environ.get("SMOKE_VP_READ_ATTEMPTS", "3"))
+VP_READ_BACKOFF_S = float(os.environ.get("SMOKE_VP_READ_BACKOFF_S", "2"))
+VP_TICK_WAIT_S = float(os.environ.get("SMOKE_VP_TICK_WAIT_S", "60"))
+VP_BAD_FETCH_FAILURES = int(os.environ.get("SMOKE_VP_BAD_FETCH_FAILURES", "3"))
+
+# The readback's per-file marker for an absent file: a definitive answer (the
+# caller FAILs it), not an unknown.
+_VP_MISSING = "MISSING"
+
+# The hard end: a 2 h wall budget in the tool, and the close verified at the
+# end (only a read-confirmed closed deployment passes).
+VP_RUNTIME_LIMIT_S = 2 * 3600
+
+VP_PHASES = [
+    "deploy",
+    "ready",
+    "write-files",
+    "good-update",
+    "bad-update",
+    "rollback",
+    "close",
+]
+
+# _deploy's refusal notes, read the same way the daily smoke reads them.
+# RECEIPT_UNKNOWN is unknown (an unknown deployment may exist: never a pass);
+# everything else that returns no dseq is a skip, not a provider verdict.
+_VP_DEPLOY_NOTES = {
+    "no-bid": "NO-BID",
+    "no-credit": "NO-CREDIT",
+    "no-auth": "NO-AUTH",
+    "bid-index-lag": "BID-INDEX-LAG",
+    "no-bid-unverified": "NO-BID-UNVERIFIED",
+    "receipt-unknown": "UNKNOWN",
+}
+
+
+def _vp_bad_sdl(good_sdl: str) -> str:
+    """The VP probe whose start command exits immediately (the bad update):
+    same image, volume, mount and ticker -- only the args change."""
+    head, sep, tail = good_sdl.partition("\nprofiles:")
+    if not sep:
+        raise ValueError("probe SDL: profiles section not found")
+    before, args_sep, rest = head.partition("\n    args:")
+    if not args_sep:
+        raise ValueError("probe SDL: args block not found")
+    # The args block is the last service key before the params block; the
+    # params (the /data mount) must stay: the bad container holds the same
+    # volume, it just cannot start.
+    _, params_sep, params = rest.partition("\n    params:")
+    params_block = ("\n    params:" + params) if params_sep else ""
+    return (
+        before
+        + "\n    args:\n      - sh\n      - -c\n      - exit 1"
+        + params_block
+        + "\nprofiles:"
+        + tail
+    )
+
+
+def _vp_within_budget(run_start: float, now: float | None = None) -> bool:
+    """The run must fit the 2 h wall budget (the hard end)."""
+    now = time.monotonic() if now is None else now
+    return now - run_start < VP_RUNTIME_LIMIT_S
+
+
+def _vp_exec(dseq: str, command: str, timeout: int = 60) -> subprocess.CompletedProcess | None:
+    """One lease-shell exec (the same transport the smoke's checks use). None on
+    a subprocess-level failure (timeout/OSError): the answer is unknown, never a
+    pass."""
+    try:
+        return _run(
+            [
+                "uv",
+                "run",
+                "just-akash",
+                "exec",
+                command,
+                "--dseq",
+                dseq,
+                "--transport",
+                "lease-shell",
+            ],
+            timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError) as e:
+        # A transport failure is unknown, not a verdict: log what broke, then
+        # the caller retries or re-reads (an empty answer is never a pass).
+        print(
+            f"  {YELLOW}volume-proof: exec failed: {type(e).__name__}: "
+            f"{error_text(e)[:120]} — unknown{RESET}"
+        )
+        return None
+
+
+def _vp_write(dseq: str, command: str, timeout: int = 120) -> str:
+    """Run a lease-shell write command, retrying a failed round-trip. Returns
+    'ok' (rc=0), 'failed' (a definitive nonzero rc on the last attempt) or
+    'unknown' (no usable answer). The write itself produces no output: the
+    readback (the sha256s) is the verification."""
+    last = "unknown"
+    for attempt in range(VP_READ_ATTEMPTS):
+        r = _vp_exec(dseq, command, timeout=timeout)
+        if r is None:
+            last = "unknown"
+        elif r.returncode == 0:
+            return "ok"
+        else:
+            last = "failed"
+        if attempt + 1 < VP_READ_ATTEMPTS:
+            time.sleep(VP_READ_BACKOFF_S)
+    return last
+
+
+def _vp_parse_shas(out: str) -> dict | None:
+    """Parse the readback for exactly the two volume files: a sha256 line per
+    present file, or a 'MISSING <path>' line per absent one (a definitive
+    answer). None when a file is not accounted for (unusable answer)."""
+    want = {VP_MARKER_PATH: "marker", VP_PAYLOAD_PATH: "payload"}
+    found: dict[str, str] = {}
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        digest, path = parts[0], parts[-1]
+        key = want.get(path)
+        if key is None or key in found:
+            continue
+        if digest == _VP_MISSING:
+            found[key] = _VP_MISSING
+        elif re.fullmatch(r"[0-9a-f]{64}", digest):
+            found[key] = digest
+    return found if len(found) == 2 else None
+
+
+def _vp_read_shas(dseq: str) -> dict | None:
+    """The readback of both volume files (a sha256 per present file, MISSING
+    per absent one), or None when the answer is unusable (unknown, never a
+    pass): re-read up to VP_READ_ATTEMPTS times. A definitive answer (both
+    files accounted for) is returned as-is, even when a file is missing."""
+    # The lease-shell argv has no shell: the per-file logic rides in sh -c. The
+    # script is shlex.quote()d so the whole command splits cleanly back to
+    # [sh, -c, <script>] (an unbalanced hand-placed quote would raise in the
+    # transport). The script always exits 0 so an absent file reads as
+    # MISSING, not rc 1.
+    script = (
+        "for f in " + VP_MARKER_PATH + " " + VP_PAYLOAD_PATH + "; do "
+        'if [ -f "$f" ]; then sha256sum "$f"; else echo "MISSING $f"; fi; done'
+    )
+    command = "sh -c " + shlex.quote(script)
+    for attempt in range(VP_READ_ATTEMPTS):
+        r = _vp_exec(dseq, command, timeout=120)
+        if r is not None and r.returncode == 0:
+            shas = _vp_parse_shas(r.stdout or "")
+            if shas:
+                return shas
+        if attempt + 1 < VP_READ_ATTEMPTS:
+            time.sleep(VP_READ_BACKOFF_S)
+    return None
+
+
+def _vp_read_ticks(dseq: str) -> list[tuple[int, str]] | None:
+    """The probe's ticks file (one line per second: the epoch seconds and the
+    boot's random id), or None when it cannot be read (unknown, never a pass)."""
+    for attempt in range(VP_READ_ATTEMPTS):
+        r = _vp_exec(dseq, f"cat {VP_TICKS_PATH}", timeout=60)
+        if r is not None and r.returncode == 0:
+            ticks = []
+            for line in (r.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].isdigit() and len(parts[0]) >= 9:
+                    ticks.append((int(parts[0]), parts[1]))
+            if ticks:
+                return ticks
+        if attempt + 1 < VP_READ_ATTEMPTS:
+            time.sleep(VP_READ_BACKOFF_S)
+    return None
+
+
+def _vp_current_boot(dseq: str) -> str | None:
+    """The boot id writing the current ticks (the container serving now), or
+    None when the ticks file is unreadable or empty (the gap is then not
+    measurable: unknown, never a pass)."""
+    ticks = _vp_read_ticks(dseq)
+    if not ticks:
+        return None
+    return ticks[-1][1]
+
+
+def _vp_tick_gap(ticks: list[int] | None) -> int | None:
+    """Largest gap between consecutive ticks, in seconds. 1 = no gap; more =
+    the silent seconds between the old and the new container. None = not
+    measurable (fewer than two ticks / unknown)."""
+    if not ticks or len(ticks) < 2:
+        return None
+    return max(ticks[i + 1] - ticks[i] for i in range(len(ticks) - 1))
+
+
+def _vp_tick_gap_across(ticks: list[tuple[int, str]] | None, old_boot: str | None) -> int | None:
+    """The silent seconds across a cutover: the OLD boot's last tick to the
+    first tick of the boot that started after it (the new container). Not from
+    the update's send time (the old container keeps ticking after it), and not
+    to an earlier boot's ticks. None when the old boot never ticked or no later
+    boot ever did (not measurable: never a pass)."""
+    if not ticks or old_boot is None:
+        return None
+    old = [epoch for epoch, bid in ticks if bid == old_boot]
+    if not old:
+        return None
+    old_last = max(old)
+    new = [epoch for epoch, bid in ticks if bid != old_boot and epoch > old_last]
+    if not new:
+        return None
+    return min(new) - old_last
+
+
+def _vp_wait_new_boot(
+    dseq: str, old_boot: str, cap_s: float, deadline: float | None = None
+) -> list[tuple[int, str]] | None:
+    """Poll the ticks file until the new boot's first tick appears: a tick
+    from a boot that started AFTER ``old_boot`` (later than its last tick).
+    An EARLIER boot's ticks do not end the wait -- on a rollback the
+    append-only file still holds the first boot's ticks. Returns the most
+    recent ticks read -- a later-boot tick is present only when the new
+    container has ticked -- or None when the file was never readable
+    (unknown, never a pass). A file that only ever holds the old boot's (and
+    earlier boots') ticks times out: the new container never ticked, which
+    the caller fails (never a pass)."""
+    t0 = time.monotonic()
+    end = t0 + cap_s
+    if deadline is not None:
+        end = min(end, deadline)
+    last = None
+    while True:
+        ticks = _vp_read_ticks(dseq)
+        if ticks is not None:
+            last = ticks
+            if _vp_tick_gap_across(ticks, old_boot) is not None:
+                return ticks
+        if time.monotonic() >= end:
+            return last
+        time.sleep(5)
+
+
+def _vp_wait_serving(
+    uri: str, marker: str, t0: float, cap_s: float, deadline: float | None = None
+) -> float | None:
+    """Seconds from ``t0`` (set when the update command is sent) until the
+    ingress serves ``marker``, or None past the cap (or the run deadline)."""
+    end = t0 + cap_s
+    if deadline is not None:
+        end = min(end, deadline)
+    while time.monotonic() < end:
+        try:
+            if marker in _fetch(uri):
+                return time.monotonic() - t0
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        time.sleep(5)
+    return None
+
+
+def _vp_status(dseq: str) -> str:
+    """The lease status word (Console read), or 'unknown' (unknown is never a
+    pass)."""
+    try:
+        st = _status_json(dseq)
+    except (subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError) as e:
+        # A read error is unknown, not a verdict: log what broke; the caller
+        # treats the sentinel as "not yet", never as a pass.
+        print(
+            f"  {YELLOW}volume-proof: status read failed: {type(e).__name__}: "
+            f"{error_text(e)[:120]} — unknown{RESET}"
+        )
+        return "unknown"
+    state = st.get("status") if isinstance(st, dict) else None
+    return state if isinstance(state, str) and state else "unknown"
+
+
+def _vp_events(dseq: str, duration: int = 15) -> list[str]:
+    """A bounded tail of kube events (what names the failure). Best-effort:
+    [] on any failure — an empty events record is evidence in itself."""
+    try:
+        r = _run(
+            [
+                "uv",
+                "run",
+                "just-akash",
+                "events",
+                "--dseq",
+                dseq,
+                "--duration",
+                str(duration),
+            ],
+            timeout=duration + 25,
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError) as e:
+        # A capture failure is an empty transcript, not a verdict: log it.
+        print(
+            f"  {YELLOW}volume-proof: events capture failed: {type(e).__name__}: "
+            f"{error_text(e)[:120]}{RESET}"
+        )
+        return []
+    if r.returncode != 0:
+        return []
+    lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    return lines[-10:]
+
+
+def _expected_marker_sha() -> str:
+    """The known sha256 of the exact bytes written to the marker file."""
+    return hashlib.sha256(VP_MARKER_CONTENT.encode()).hexdigest()
+
+
+def _expected_payload_sha() -> str:
+    """The known sha256 of the payload (200 MB of zeros), streamed."""
+    h = hashlib.sha256()
+    chunk = b"\0" * (1024 * 1024)
+    for _ in range(VP_PAYLOAD_MB):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def _vp_write_files(dseq: str) -> tuple[str, dict]:
+    """Write the marker + the 200 MB payload to /data over lease-shell exec
+    (the shell syntax rides in sh -c: the argv path has no shell), then read
+    both back. The readback is checked against the known sums of the exact
+    bytes written (an empty or rewritten file is not a pass). Returns
+    (outcome, extra)."""
+    marker_w = _vp_write(dseq, f"sh -c 'printf %s {VP_MARKER_CONTENT} > {VP_MARKER_PATH}'")
+    if marker_w == "failed":
+        return "FAIL", {}
+    if marker_w == "unknown":
+        return "UNKNOWN", {}
+    payload_w = _vp_write(
+        dseq,
+        f"sh -c 'dd if=/dev/zero bs=1M count={VP_PAYLOAD_MB} of={VP_PAYLOAD_PATH}'",
+        timeout=180,
+    )
+    if payload_w == "failed":
+        return "FAIL", {}
+    if payload_w == "unknown":
+        return "UNKNOWN", {}
+    _vp_write(dseq, "sync")  # flush before the readback; the readback decides
+    shas = _vp_read_shas(dseq)
+    if shas is None:
+        return "UNKNOWN", {}
+    lost = [k for k in ("marker", "payload") if shas[k] == _VP_MISSING]
+    if lost:
+        return "FAIL", {"lost_files": lost}
+    # A readback that is not the known sum of the bytes we wrote is a failure:
+    # an empty (or rewritten) file is not a pass.
+    if shas["marker"] != _expected_marker_sha() or shas["payload"] != _expected_payload_sha():
+        return "FAIL", {
+            "sums_mismatch": True,
+            "marker_sha256": shas["marker"],
+            "payload_sha256": shas["payload"],
+        }
+    return (
+        "PASS",
+        {
+            "marker_sha256": shas["marker"],
+            "payload_sha256": shas["payload"],
+            "payload_mb": VP_PAYLOAD_MB,
+        },
+    )
+
+
+def _vp_good_update(
+    dseq: str,
+    updated_sdl: str,
+    uri: str,
+    shas: dict,
+    cap_s: float = VP_CUTOVER_CAP_S,
+    deadline: float | None = None,
+) -> tuple[str, dict]:
+    """The in-place update with the changed marker: the new marker serves
+    (timed from the command), the volume files are still there with the same
+    sha256 (a lost file is a FAIL), and the tick gap across THIS update is
+    measured (the new container never ticking is a fail; an unreadable ticks
+    file is an unknown; never a pass). Returns (outcome, extra)."""
+    t0 = time.monotonic()
+    # The boot serving now (its ticks' id): the gap is measured from ITS last
+    # tick to the new boot's first, not from the update's send time (the old
+    # container keeps ticking after the send).
+    old_boot = _vp_current_boot(dseq)
+    r = _run(
+        ["uv", "run", "just-akash", "update", "--dseq", dseq, "--sdl", updated_sdl],
+        timeout=120,
+    )
+    if r.returncode != 0:
+        err = " ".join((r.stderr or r.stdout or "").split())
+        err = _SECRETISH.sub("<redacted>", err)
+        shown = err if len(err) <= 400 else f"…{err[-400:]}"
+        print(f"  good-update: update command failed (rc={r.returncode}): {shown}")
+        return "FAIL", {"cutover_s": None}
+    cutover = _vp_wait_serving(uri, VP_UPDATED, t0, cap_s, deadline=deadline)
+    if cutover is None:
+        print(f"  {RED}good-update: new marker not served within {int(cap_s)}s{RESET}")
+        return "FAIL", {"cutover_s": None}
+    new_shas = _vp_read_shas(dseq)
+    if new_shas is None:
+        print(f"  {RED}good-update: volume files unreadable after the update (unknown){RESET}")
+        return "UNKNOWN", {"cutover_s": round(cutover, 1)}
+    lost = [k for k in ("marker", "payload") if new_shas[k] == _VP_MISSING]
+    intact = new_shas == shas
+    extra = {
+        "cutover_s": round(cutover, 1),
+        "files_intact": intact,
+        "marker_sha256": new_shas["marker"],
+        "payload_sha256": new_shas["payload"],
+    }
+    if lost:
+        print(f"  {RED}good-update: volume files LOST after the update ({', '.join(lost)}){RESET}")
+        return "FAIL", extra
+    if not intact:
+        print(f"  {RED}good-update: volume files CHANGED after the update{RESET}")
+        return "FAIL", extra
+    # The tick gap across THIS update: wait for the new boot's first tick. The
+    # old container keeps ticking after the update is sent, so the gap is from
+    # the old boot's last tick to the new boot's first, never from the send time.
+    if old_boot is None:
+        extra["tick_gap_s"] = None
+        print(f"  {YELLOW}good-update: the serving boot could not be read — unknown{RESET}")
+        return "UNKNOWN", extra
+    ticks = _vp_wait_new_boot(dseq, old_boot, VP_TICK_WAIT_S, deadline=deadline)
+    if ticks is None:
+        extra["tick_gap_s"] = None
+        print(f"  {YELLOW}good-update: the ticks file was never readable — unknown{RESET}")
+        return "UNKNOWN", extra
+    gap = _vp_tick_gap_across(ticks, old_boot)
+    extra["tick_gap_s"] = gap
+    if gap is None:
+        print(f"  {RED}good-update: the new container never ticked — fail{RESET}")
+        return "FAIL", extra
+    # The boot serving NOW (the latest tick's boot): the rollback takes its
+    # boot id from here -- read after this update and before the bad one is
+    # sent, because the bad update may stop this container and then no exec
+    # runs on it.
+    extra["serving_boot"] = ticks[-1][1]
+    print(f"  good-update: new marker served after {int(cutover)}s, files intact, tick gap {gap}s")
+    return "PASS", extra
+
+
+def _vp_bad_update(
+    dseq: str,
+    bad_sdl: str,
+    uri: str,
+    watch_s: float = VP_BAD_WATCH_S,
+    deadline: float | None = None,
+) -> tuple[str, dict]:
+    """The update to a container that cannot start. An OBSERVATION (RECORDED,
+    or UNKNOWN): status, events, and how long the LIVE marker kept serving.
+    The live marker is READ (fetched) just before the update is sent, not
+    inferred from the good update's outcome. A 502/503 from the ingress is an
+    ANSWER (the marker is not served): several in a row are an observed stop,
+    a single one is not. A timeout or a refused connection is not an answer:
+    only a run of those leaves the marker unread. A watch that never read the
+    ingress at all is unknown, never a recorded 0 s (an unread value is never
+    a pass)."""
+    t0 = time.monotonic()
+    # The marker the serving container is answering with right now: read it.
+    try:
+        body = _fetch(uri)
+    except (urllib.error.URLError, OSError, ValueError):
+        print(f"  {YELLOW}bad-update: the live marker could not be read — unknown{RESET}")
+        return "UNKNOWN", {"status": "unknown", "old_marker_serving_s": None}
+    if VP_UPDATED in body:
+        old_marker = VP_UPDATED
+    elif VP_BASELINE in body:
+        old_marker = VP_BASELINE
+    else:
+        print(f"  {YELLOW}bad-update: the serving marker is not a known one — unknown{RESET}")
+        return "UNKNOWN", {"status": "unknown", "old_marker_serving_s": None}
+    r = _run(
+        ["uv", "run", "just-akash", "update", "--dseq", dseq, "--sdl", bad_sdl],
+        timeout=120,
+    )
+    if r.returncode != 0:
+        print(f"  {YELLOW}bad-update: update command failed (rc={r.returncode}) — unknown{RESET}")
+        return "UNKNOWN", {"status": "unknown", "old_marker_serving_s": None}
+    # How long does the live marker keep serving after the bad update is sent?
+    # A successful read is definitive (the marker is there or gone); a run of
+    # consecutive 5xx is an observed stop. A single 5xx, a non-5xx answer, or
+    # a transport error proves nothing on its own and sets no serving time.
+    read_after = False
+    old_serving_s = 0.0
+    failed = 0  # consecutive transport errors (not an answer)
+    http_failed = 0  # consecutive 5xx answers ("the marker is not served")
+    end = t0 + watch_s
+    if deadline is not None:
+        end = min(end, deadline)
+    while time.monotonic() < end:
+        try:
+            body = _fetch(uri)
+        except urllib.error.HTTPError as e:
+            if 500 <= e.code <= 599:
+                # A 5xx is an ANSWER from the ingress: the marker is not
+                # served. A single one is not a stop and sets nothing; only
+                # a run of them is an observed stop (record the stop, never
+                # a pass).
+                http_failed += 1
+                failed = 0
+                if http_failed >= VP_BAD_FETCH_FAILURES:
+                    read_after = True
+                    # A real read, if any, already anchored the last time the
+                    # marker was seen serving: keep it, never advance it to a
+                    # failed fetch's time.
+                    if old_serving_s == 0.0:
+                        old_serving_s = time.monotonic() - t0
+                    break
+                time.sleep(5)
+                continue
+            # A non-5xx (a 401/404) is not an answer that the marker stopped
+            # serving: it proves nothing, so count it like a transport error
+            # (a run of non-answers leaves the marker unread -- unknown).
+            http_failed = 0
+            failed += 1
+            if failed >= VP_BAD_FETCH_FAILURES:
+                break
+            time.sleep(5)
+            continue
+        except (urllib.error.URLError, OSError, ValueError):
+            # A timeout / refused connection is NOT an answer: only a run of
+            # these leaves the marker unread (unknown, never a recorded 0 s).
+            http_failed = 0
+            failed += 1
+            if failed >= VP_BAD_FETCH_FAILURES:
+                break
+            time.sleep(5)
+            continue
+        # A successful read: a definitive answer (the marker is there or gone).
+        failed = 0
+        http_failed = 0
+        read_after = True
+        if old_marker in body:
+            old_serving_s = time.monotonic() - t0
+            time.sleep(5)
+            continue
+        break  # the marker stopped serving: a definitive answer
+    status = _vp_status(dseq)
+    ticks = _vp_read_ticks(dseq)
+    # No ticks read is unknown (the container may be stopped): never a crash.
+    last_tick = max((epoch for epoch, _ in ticks), default=None) if ticks else None
+    last_tick_age_s = max(0.0, time.time() - last_tick) if last_tick is not None else None
+    extra = {
+        "status": status,
+        "old_marker": old_marker,
+        "old_marker_serving_s": round(old_serving_s, 1) if read_after else None,
+        "watched_s": round(time.monotonic() - t0, 1),
+        "events": _vp_events(dseq),
+        "last_tick_age_s": round(last_tick_age_s, 1) if last_tick_age_s is not None else None,
+    }
+    if not read_after:
+        print(f"  {YELLOW}bad-update: the watch never read the live marker — unknown{RESET}")
+        return "UNKNOWN", extra
+    if status == "unknown":
+        print(f"  {YELLOW}bad-update: status unreadable — unknown{RESET}")
+        return "UNKNOWN", extra
+    print(
+        f"  bad-update: recorded status={status} old-marker-served={int(old_serving_s)}s "
+        f"events={len(extra['events'])} line(s)"
+    )
+    return "RECORDED", extra
+
+
+def _vp_rollback(
+    dseq: str,
+    baseline_sdl: str,
+    uri: str,
+    shas: dict,
+    old_boot: str | None,
+    cap_s: float = VP_ROLLBACK_CAP_S,
+    deadline: float | None = None,
+) -> tuple[str, dict]:
+    """Back to the good SDL: time to serving again, files still there (a lost
+    file is a FAIL), and the tick gap across THIS cutover (the new container
+    never ticking is a fail; an unreadable ticks file is an unknown; never a
+    pass). ``old_boot`` is the boot serving when the bad update was sent: read
+    after the good update and before the bad one (the bad update may have
+    stopped that container, so no later exec can read its boot id). Returns
+    (outcome, extra)."""
+    t0 = time.monotonic()
+    r = _run(
+        ["uv", "run", "just-akash", "update", "--dseq", dseq, "--sdl", baseline_sdl],
+        timeout=120,
+    )
+    if r.returncode != 0:
+        err = " ".join((r.stderr or r.stdout or "").split())
+        err = _SECRETISH.sub("<redacted>", err)
+        shown = err if len(err) <= 400 else f"…{err[-400:]}"
+        print(f"  rollback: update command failed (rc={r.returncode}): {shown}")
+        return "FAIL", {"rollback_s": None}
+    roll = _vp_wait_serving(uri, VP_BASELINE, t0, cap_s, deadline=deadline)
+    if roll is None:
+        print(f"  {RED}rollback: baseline not served within {int(cap_s)}s{RESET}")
+        return "FAIL", {"rollback_s": None}
+    new_shas = _vp_read_shas(dseq)
+    if new_shas is None:
+        print(f"  {RED}rollback: volume files unreadable after the rollback (unknown){RESET}")
+        return "UNKNOWN", {"rollback_s": round(roll, 1)}
+    lost = [k for k in ("marker", "payload") if new_shas[k] == _VP_MISSING]
+    intact = new_shas == shas
+    extra = {
+        "rollback_s": round(roll, 1),
+        "files_intact": intact,
+        "marker_sha256": new_shas["marker"],
+        "payload_sha256": new_shas["payload"],
+    }
+    if lost:
+        print(f"  {RED}rollback: volume files LOST after the rollback ({', '.join(lost)}){RESET}")
+        return "FAIL", extra
+    if not intact:
+        print(f"  {RED}rollback: volume files CHANGED after the rollback{RESET}")
+        return "FAIL", extra
+    if old_boot is None:
+        extra["tick_gap_s"] = None
+        print(f"  {YELLOW}rollback: the serving boot could not be read — unknown{RESET}")
+        return "UNKNOWN", extra
+    ticks = _vp_wait_new_boot(dseq, old_boot, VP_TICK_WAIT_S, deadline=deadline)
+    if ticks is None:
+        extra["tick_gap_s"] = None
+        print(f"  {YELLOW}rollback: the ticks file was never readable — unknown{RESET}")
+        return "UNKNOWN", extra
+    gap = _vp_tick_gap_across(ticks, old_boot)
+    extra["tick_gap_s"] = gap
+    if gap is None:
+        print(f"  {RED}rollback: the new container never ticked — fail{RESET}")
+        return "FAIL", extra
+    print(f"  rollback: baseline served after {int(roll)}s, files intact, tick gap {gap}s")
+    return "PASS", extra
+
+
+def _vp_close_on_chain(dseq: str) -> str:
+    """The hard end: 'closed' (the deployment's state read back closed),
+    'not-closed' (another readable state) or 'unknown' (unreadable). The close
+    is decided by the deployment state alone: a closed lease can coexist with
+    an active deployment (retained escrow), so lease states are not consulted.
+    Unknown is never a pass."""
+    try:
+        dep = _api().get_deployment(dseq)
+    except (AkashAPIError, TimeoutError, RuntimeError, OSError, http.client.HTTPException) as e:
+        # A read error (incl. a 404) is unknown, never a pass: log it, then the
+        # run fails loudly on the unverified close.
+        print(
+            f"  {YELLOW}volume-proof: close read failed: {type(e).__name__}: "
+            f"{error_text(e)[:120]} — unknown{RESET}"
+        )
+        return "unknown"
+    d = dep.get("deployment") if isinstance(dep, dict) else None
+    state = d.get("state") if isinstance(d, dict) else None
+    if not isinstance(state, str) or not state.strip():
+        return "unknown"
+    return "closed" if state.strip().lower() == "closed" else "not-closed"
+
+
+# The exact outcomes that make the proof PASSED (a whitelist, not a
+# blacklist): every phase reached with its expected result, and the close
+# verified.
+_VP_PASS_RESULTS = {
+    "deploy": "PASS",
+    "ready": "PASS",
+    "write-files": "PASS",
+    "good-update": "PASS",
+    "bad-update": "RECORDED",
+    "rollback": "PASS",
+    "close": "PASS",
+}
+
+
+def _vp_verdict(results: dict) -> str:
+    """PASSED: exactly the expected outcome on every phase. FAILED: any phase
+    (or the close) is FAIL. INCONCLUSIVE: everything else (skip / unknown /
+    never reached)."""
+    if any(v == "FAIL" for v in results.values()):
+        return "FAILED"
+    return "PASSED" if dict(results) == _VP_PASS_RESULTS else "INCONCLUSIVE"
+
+
+def _vp_write_sdl(base_dir: str, name: str, content: str) -> str:
+    path = os.path.join(base_dir, name)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return path
+
+
+def volume_proof(
+    provider: str, sdl_paths: dict, key_path: str, result_path: str | None = None
+) -> str:
+    """The opt-in persistent-volume update check against one provider (one
+    throwaway lease). ``sdl_paths`` maps 'baseline' / 'updated' / 'bad' to SDL
+    files (the same probe: baseline serves VP_BASELINE, 'updated' serves
+    VP_UPDATED, 'bad' cannot start). ``key_path`` is the ephemeral keypair the
+    probe's boot needs (deploy substitutes the pubkey); the check itself never
+    uses it. Returns the verdict; the JSON result is written to ``result_path``
+    when given."""
+    results: dict[str, str] = dict.fromkeys(VP_PHASES, "-")
+    timings: dict[str, float] = {}
+    extras: dict[str, dict] = {}
+    dseq_ref: dict = {"dseq": None}
+    install_signal_cleanup(dseq_ref)
+    run_start = time.monotonic()
+    deadline = run_start + VP_RUNTIME_LIMIT_S  # the in-tool 2 h wall budget
+    _hdr("volume-proof: persistent volume across in-place updates (--volume-proof)")
+    crashed = False  # a hard error: the verdict is FAILED whatever the phases scored
+    try:
+        t0 = time.monotonic()
+        dseq, note = _deploy(sdl_paths["baseline"], provider, dseq_ref)
+        timings["deploy"] = time.monotonic() - t0
+        if dseq:
+            results["deploy"] = "PASS"
+            print(f"  {GREEN}deployed{RESET} DSEQ={dseq}, waiting for lease...")
+        else:
+            results["deploy"] = _VP_DEPLOY_NOTES.get(note, "FAIL")
+            colour = RED if results["deploy"] in ("FAIL", "UNKNOWN") else YELLOW
+            print(f"  {colour}{note} — volume check not possible{RESET}")
+            dseq = None
+        shas: dict | None = None
+        uri: str | None = None
+        serving_boot: str | None = None  # the boot serving after the good update
+
+        def _phase(name: str, fn) -> str:
+            """Run one phase: record its outcome + seconds, print one line."""
+            if not _vp_within_budget(run_start):
+                print(f"  {RED}{name}: NOT STARTED — the 2 h runtime budget is exhausted{RESET}")
+                return "-"
+            t = time.monotonic()
+            try:
+                outcome, extra = fn()
+            except Exception as e:  # noqa: BLE001 — a broken phase must not abort the run
+                outcome, extra = "FAIL", {}
+                shown = _SECRETISH.sub("<redacted>", error_text(e))
+                print(f"  {name}: raised {type(e).__name__}: {shown}")
+            timings[name] = time.monotonic() - t
+            results[name] = outcome
+            extras[name] = extra
+            colour = (
+                GREEN
+                if outcome == "PASS"
+                else (YELLOW if outcome in ("RECORDED", "UNKNOWN") else RED)
+            )
+            print(f"  {colour}{name}: {outcome} ({timings[name]:.0f}s){RESET}")
+            return outcome
+
+        if dseq:
+            lease = dseq
+
+            def _do_ready() -> tuple[str, dict]:
+                nonlocal uri
+                if not _wait_ready(lease, cap_s=VP_READY_CAP_S, deadline=deadline):
+                    return "FAIL", {}
+                if not _wait_exec_ready(lease, deadline=deadline):
+                    print(
+                        f"  {YELLOW}container slow to accept exec — checks may reflect that{RESET}"
+                    )
+                uri = _ingress_uri(lease)
+                if not uri:
+                    print(f"  {RED}no ingress URI assigned{RESET}")
+                    return "FAIL", {}
+                if (
+                    _vp_wait_serving(
+                        uri, VP_BASELINE, time.monotonic(), VP_CUTOVER_CAP_S, deadline
+                    )
+                    is None
+                ):
+                    print(
+                        f"  {RED}baseline marker not served within {int(VP_CUTOVER_CAP_S)}s{RESET}"
+                    )
+                    return "FAIL", {}
+                return "PASS", {}
+
+            _phase("ready", _do_ready)
+            if results["ready"] == "PASS":
+                wf = _phase("write-files", lambda: _vp_write_files(lease))
+                e = extras["write-files"]
+                shas = (
+                    {"marker": e["marker_sha256"], "payload": e["payload_sha256"]}
+                    if wf == "PASS"
+                    else None
+                )
+                # Order, riskiest last: files + good update, then the bad update,
+                # then the rollback.
+                if shas and uri:
+                    marker_uri, marker_shas = uri, shas
+                    _phase(
+                        "good-update",
+                        lambda: _vp_good_update(
+                            lease, sdl_paths["updated"], marker_uri, marker_shas, deadline=deadline
+                        ),
+                    )
+                    # The boot serving now, read AFTER the good update and
+                    # BEFORE the bad one is sent: the bad update may stop it,
+                    # and an exec cannot run on a stopped container.
+                    serving_boot = extras["good-update"].get("serving_boot")
+                else:
+                    print(f"  {YELLOW}good-update: SKIPPED — write-files not PASS{RESET}")
+                if uri:
+                    live_uri = uri
+                    # The bad-update reads the live marker itself (fetched just
+                    # before the update is sent), whatever the good update did.
+                    _phase(
+                        "bad-update",
+                        lambda: _vp_bad_update(
+                            lease, sdl_paths["bad"], live_uri, deadline=deadline
+                        ),
+                    )
+                else:
+                    print(f"  {YELLOW}bad-update: SKIPPED — no ingress URI{RESET}")
+                if shas and uri:
+                    marker_uri, marker_shas = uri, shas
+                    _phase(
+                        "rollback",
+                        lambda: _vp_rollback(
+                            lease,
+                            sdl_paths["baseline"],
+                            marker_uri,
+                            marker_shas,
+                            serving_boot,
+                            deadline=deadline,
+                        ),
+                    )
+                else:
+                    print(f"  {YELLOW}rollback: SKIPPED — write-files not PASS{RESET}")
+    except BaseException:
+        crashed = True
+        raise
+    finally:
+        _dseq = dseq_ref["dseq"]
+        if _dseq:
+            print(f"  cleanup: destroying {_dseq}...")
+            # An unverified close is escrow we may still be paying for; it makes
+            # the close fail, whatever the phases scored.
+            cleanup_ok = verified_cleanup(dseq_ref)
+            if not cleanup_ok:
+                print(
+                    f"  {RED}cleanup: close of {_dseq} not verified{RESET} — the receipt stays "
+                    f"for the upload and the sweep"
+                )
+            # The hard end: only a deployment state read back CLOSED, with a
+            # verified destroy, passes. Any other or unread state, or an
+            # unverified destroy, fails loudly (the deployment may still hold
+            # escrow).
+            t0 = time.monotonic()
+            on_chain = _vp_close_on_chain(_dseq)
+            timings["close"] = time.monotonic() - t0
+            results["close"] = "PASS" if (cleanup_ok and on_chain == "closed") else "FAIL"
+            extras["close"] = {"on_chain": on_chain, "cleanup_verified": cleanup_ok}
+            colour = GREEN if results["close"] == "PASS" else RED
+            print(
+                f"  {colour}close: {results['close']} ({timings['close']:.0f}s) "
+                f"deployment-state={on_chain} cleanup-verified={cleanup_ok}{RESET}"
+            )
+            if results["close"] != "PASS":
+                print(
+                    f"  {RED}close NOT verified (deployment-state={on_chain}, "
+                    f"cleanup-verified={cleanup_ok}) — the deployment may still "
+                    f"hold escrow{RESET}"
+                )
+        verdict = "FAILED" if crashed else _vp_verdict(results)
+        result = {
+            "mode": "volume-proof",
+            "verdict": verdict,
+            "run_s": round(time.monotonic() - run_start, 1),
+            "budget_s": VP_RUNTIME_LIMIT_S,
+            "phases": [
+                {
+                    "feature": name,
+                    "outcome": results[name],
+                    "latency_s": round(timings[name], 1) if name in timings else None,
+                    **extras.get(name, {}),
+                }
+                for name in VP_PHASES
+            ],
+        }
+        if result_path:
+            try:
+                with open(result_path, "w", encoding="utf-8") as f:
+                    json.dump(result, f, indent=2)
+                    f.write("\n")
+                print("  volume-proof result: written")
+            except OSError as e:
+                print(f"  {YELLOW}volume-proof result write failed: {e}{RESET}")
+        if verdict == "PASSED":
+            print(
+                f"{GREEN}VOLUME-PROOF PASSED{RESET}: files survived every update, close "
+                f"verified, run {result['run_s']:.0f}s / {VP_RUNTIME_LIMIT_S}s budget"
+            )
+        else:
+            bad = [f"{k}={v}" for k, v in results.items() if v not in ("PASS", "RECORDED", "-")]
+            print(
+                f"{RED}VOLUME-PROOF {verdict}{RESET}: {', '.join(bad) or 'see phases above'} "
+                f"(run {result['run_s']:.0f}s)"
+            )
+    return verdict
+
+
+def _volume_proof_main(args: argparse.Namespace) -> int:
+    """The opt-in --volume-proof run: one persistent-volume update check per
+    provider, each a single throwaway lease (one provider at a time)."""
+    if not os.environ.get("AKASH_API_KEY"):
+        print("Error: AKASH_API_KEY not set.", file=sys.stderr)
+        return 1
+    if not args.providers:
+        print(
+            "Error: --volume-proof needs --provider (one lease per provider).",
+            file=sys.stderr,
+        )
+        return 1
+    if _startup_sweep(args):
+        return 0
+    providers = list(dict.fromkeys(args.providers))
+    print(
+        f"Volume-proof: {len(providers)} provider(s), one lease each "
+        f"(each run bounded by a 2 h wall budget in the tool)."
+    )
+    key_path = _generate_keypair()
+    base_dir = tempfile.mkdtemp(prefix="smoke-vp-")
+    try:
+        baseline_sdl = _probe_sdl(VP_BASELINE, volume_proof=True)
+        paths = {
+            "baseline": _vp_write_sdl(base_dir, "vp-baseline.yaml", baseline_sdl),
+            "updated": _vp_write_sdl(
+                base_dir, "vp-updated.yaml", _probe_sdl(VP_UPDATED, volume_proof=True)
+            ),
+            "bad": _vp_write_sdl(base_dir, "vp-bad.yaml", _vp_bad_sdl(baseline_sdl)),
+        }
+        codes: list[int] = []
+        for i, provider in enumerate(providers):
+            path = args.vp_result_file
+            if path and len(providers) > 1:
+                # One file per provider: a later PASSED run must not overwrite
+                # an earlier FAILED result.
+                path = f"{path}.{i + 1}"
+            try:
+                verdict = volume_proof(provider, paths, key_path, result_path=path)
+            except Exception as e:  # noqa: BLE001 — one provider's hard error must not abort the run
+                shown = _SECRETISH.sub("<redacted>", error_text(e))
+                print(f"  {RED}volume-proof aborted: {type(e).__name__}: {shown}{RESET}")
+                verdict = "FAILED"
+            codes.append(0 if verdict == "PASSED" else 1)
+    finally:
+        shutil.rmtree(base_dir, ignore_errors=True)
+        # Remove the ephemeral keypair — the unencrypted private key must not be
+        # left behind in the temp dir after the run.
+        shutil.rmtree(os.path.dirname(key_path), ignore_errors=True)
+    return max(codes) if codes else 1
+
+
 # ── orchestration ────────────────────────────────────────────────────
 
 
@@ -2446,7 +3520,7 @@ def _generate_keypair() -> str:
     return key_path
 
 
-def main() -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Provider capability smoke test.")
     ap.add_argument("--all", action="store_true", help="Test backup providers too")
     ap.add_argument(
@@ -2488,16 +3562,28 @@ def main() -> int:
         "(also settable via SMOKE_TELEMETRY_FILE). Foundation for percentile "
         "timeouts and latency-regression detection.",
     )
-    args = ap.parse_args()
+    ap.add_argument(
+        "--volume-proof",
+        action="store_true",
+        help="Opt-in: run the persistent-volume update check instead of the matrix "
+        "(one lease per provider: a 1Gi beta3 volume at /data must survive an "
+        "in-place update with a changed marker, an update to a container that "
+        "cannot start, and a rollback; the close is verified on chain). Default "
+        "off: the daily smoke is unchanged.",
+    )
+    ap.add_argument(
+        "--vp-result-file",
+        metavar="PATH",
+        default=os.environ.get("SMOKE_VP_RESULT_FILE"),
+        help="With --volume-proof: write the one JSON result (phase rows + timings) "
+        "here (also settable via SMOKE_VP_RESULT_FILE).",
+    )
+    return ap
 
-    if not os.environ.get("AKASH_API_KEY"):
-        print("Error: AKASH_API_KEY not set.", file=sys.stderr)
-        return 1
 
-    if not math.isfinite(args.min_age) or args.min_age < 0:
-        print("Error: --min-age must be a non-negative number of seconds.", file=sys.stderr)
-        return 1
-
+def _startup_sweep(args: argparse.Namespace) -> bool:
+    """The startup orphan-probe sweep. Returns True for a --sweep-only run, which
+    ends the command here."""
     # Sweep first (unless disabled): reap any probe a hard-killed earlier run
     # orphaned, before we deploy fresh ones. Self-healing across runs. The header
     # tracks dry-run so it can't read as "destruction happened" when it didn't.
@@ -2509,7 +3595,7 @@ def main() -> int:
     if args.sweep_only:
         _hdr(sweep_hdr)
         sweep_orphan_probes(dry_run=args.dry_run, min_age_seconds=args.min_age)
-        return 0
+        return True
 
     # Sweep before resolving providers, not after: the sweep scans all
     # deployments and does not depend on the provider list, so it must run even
@@ -2518,6 +3604,25 @@ def main() -> int:
     if not args.no_sweep:
         _hdr(sweep_hdr)
         sweep_orphan_probes(dry_run=args.dry_run, min_age_seconds=args.min_age)
+    return False
+
+
+def main() -> int:
+    args = _build_parser().parse_args()
+
+    if not os.environ.get("AKASH_API_KEY"):
+        print("Error: AKASH_API_KEY not set.", file=sys.stderr)
+        return 1
+
+    if not math.isfinite(args.min_age) or args.min_age < 0:
+        print("Error: --min-age must be a non-negative number of seconds.", file=sys.stderr)
+        return 1
+
+    if args.volume_proof:
+        return _volume_proof_main(args)
+
+    if _startup_sweep(args):
+        return 0
 
     if args.providers:
         providers = args.providers
