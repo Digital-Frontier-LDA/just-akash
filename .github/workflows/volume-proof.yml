@@ -135,9 +135,11 @@ jobs:
               if kind == "required_reviewers":
                   fields(rule, {"type": str, "reviewers": list},
                          identity | {"prevent_self_review": bool})
-                  require(rule["reviewers"])
+                  require(1 <= len(rule["reviewers"]) <= 6)
                   for reviewer in rule["reviewers"]:
                       check_reviewer(reviewer)
+                  seen = {(r["type"], r["reviewer"]["id"]) for r in rule["reviewers"]}
+                  require(len(seen) == len(rule["reviewers"]))
               elif kind == "wait_timer":
                   fields(rule, {"type": str, "wait_timer": int}, identity)
                   require(1 <= rule["wait_timer"] <= 43200)
