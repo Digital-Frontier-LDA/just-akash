@@ -1132,3 +1132,63 @@ def test_a_pull_failure_in_other_words_is_image_pull_failed(
     page = diagnose(capture)
     assert page["reason_code"] == "IMAGE_PULL_FAILED"
     _assert_wording(page, "events.jsonl")
+
+
+def _event(at: str, reason: str, note: str) -> str:
+    return json.dumps(
+        {"at": at, "type": "Warning", "reason": reason, "note": note, "object": "Pod", "service": "app"}
+    )
+
+
+def test_a_failure_after_a_recovered_pull_is_still_a_pull_failure(tmp_path: Path) -> None:
+    capture = _copy("image_missing", tmp_path)
+    events = capture / "events.jsonl"
+    lines = events.read_text().splitlines()[:2]
+    lines += [
+        _event("2026-01-01T00:02:00Z", "Failed", "Error: ImagePullBackOff"),
+        _event("2026-01-01T00:02:30Z", "Pulled", "Successfully pulled image example:first"),
+        _event("2026-01-01T00:03:00Z", "Failed", "Failed to pull image example:missing: not found"),
+    ]
+    events.write_text("\n".join(lines) + "\n")
+    page = diagnose(capture)
+    assert page["reason_code"] == "IMAGE_PULL_FAILED"
+    _assert_wording(page, "events.jsonl")
+
+
+def test_a_structured_failure_after_a_recovered_pull_still_wins(tmp_path: Path) -> None:
+    capture = _copy("image_missing", tmp_path)
+    events = capture / "events.jsonl"
+    lines = events.read_text().splitlines()[:2]
+    lines += [
+        _event("2026-01-01T00:02:00Z", "Failed", "Error: ImagePullBackOff"),
+        _event("2026-01-01T00:02:30Z", "Pulled", "Successfully pulled image example:first"),
+        _event("2026-01-01T00:03:00Z", "Failed", "Failed to pull image example:missing: not found"),
+        _event("2026-01-01T00:03:30Z", "ErrImagePull", "Unavailable"),
+    ]
+    events.write_text("\n".join(lines) + "\n")
+    page = diagnose(capture)
+    assert page["reason_code"] == "IMAGE_PULL_FAILED"
+    assert "(ErrImagePull)" in json.dumps(page)
+
+
+# Every memory line the matcher before this change recognised, except the two it was
+# shown to misread ("Layout of memory", a count of zero errors), is still recognised.
+@pytest.mark.parametrize(
+    "line",
+    [
+        "torch.OutOfMemoryError: CUDA out of memory.",
+        "Unhandled exception. System.OutOfMemoryException: Insufficient memory.",
+        "java.lang.OutOfMemoryError: Java heap space",
+        "RuntimeError: out of memory",
+        "fatal: Out Of Memory while allocating",
+        "kernel: Out of memory: Killed process 42 (engine)",
+        "OutOfMemory",
+        "allocator reported outofmemory",
+    ],
+)
+def test_nothing_the_earlier_matcher_found_is_missed(tmp_path: Path, line: str) -> None:
+    capture = _copy("memory_full", tmp_path)
+    (capture / "artifacts/engine.log").write_text(line + "\n")
+    page = diagnose(capture)
+    assert page["reason_code"] == "MEMORY_FULL"
+    _assert_wording(page, "artifacts/engine.log")
