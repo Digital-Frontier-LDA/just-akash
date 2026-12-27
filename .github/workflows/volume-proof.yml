@@ -51,41 +51,123 @@ jobs:
         run: |
           set -euo pipefail
           endpoint="repos/$GITHUB_REPOSITORY/environments/volume-proof"
-          gh api "$endpoint" | jq -es '
-            def positive_integer: type == "number" and . > 0 and . == floor;
-            def distinct_values(f): map(f | values) | length == (unique | length);
-            def valid_rule:
-              type == "object" and
-              ((has("id") | not) or (.id | positive_integer)) and
-              ((has("node_id") | not) or (.node_id | type == "string" and length > 0)) and
-              (if .type == "required_reviewers" then
-                (keys - ["id", "node_id", "type", "reviewers", "prevent_self_review"] == []) and
-                ((has("prevent_self_review") | not) or (.prevent_self_review | type == "boolean")) and
-                (.reviewers | type == "array" and length > 0 and
-                  all(.[]; (.type == "User" or .type == "Team") and
-                    (.reviewer.id | positive_integer)))
-              elif .type == "wait_timer" then
-                (keys - ["id", "node_id", "type", "wait_timer"] == []) and
-                (.wait_timer | positive_integer and . <= 43200)
-              elif .type == "branch_policy" then
-                keys == ["id", "node_id", "type"]
-              else false end);
-            length == 1 and (.[0] |
-              .name == "volume-proof" and
-              .deployment_branch_policy.custom_branch_policies == true and
-              .deployment_branch_policy.protected_branches == false and
-              (.protection_rules |
-                type == "array" and all(.[]; valid_rule) and
-                distinct_values(.type) and distinct_values(.id) and distinct_values(.node_id) and
-                any(.[]; .type == "required_reviewers")
-              )
-            )' >/dev/null
-          gh api "$endpoint/deployment-branch-policies" | jq -es --arg branch "$DEFAULT" '
-            length == 1 and ($branch | length > 0) and (.[0] |
-              .total_count == 1 and
-              (.branch_policies | type == "array" and length == 1 and
-                .[0].type == "branch" and .[0].name == $branch)
-            )' >/dev/null
+          # A literal NUL cannot occur in either JSON document.
+          {
+            gh api "$endpoint" &&
+            printf '\0' &&
+            gh api "$endpoint/deployment-branch-policies"
+          } | python3 -I -c '
+          import json
+          import os
+          import sys
+
+          def require(condition):
+              if not condition:
+                  raise SystemExit("Invalid environment protection")
+
+          def unique_object(pairs):
+              obj = dict(pairs)
+              require(len(obj) == len(pairs))
+              return obj
+
+          try:
+              raw_env, raw_policies = sys.stdin.buffer.read().decode("utf-8").split("\0")
+              env = json.loads(raw_env, object_pairs_hook=unique_object)
+              policies = json.loads(raw_policies, object_pairs_hook=unique_object)
+          except (ValueError, RecursionError):
+              raise SystemExit("Invalid protection response") from None
+
+          seen = {"id": set(), "node_id": set()}
+
+          def fields(obj, required, optional=None):
+              require(isinstance(obj, dict) and required.keys() <= obj.keys())
+              allowed = required | (optional or {})
+              for key, value in obj.items():
+                  require(key in allowed and isinstance(value, allowed[key]))
+                  if allowed[key] is int:
+                      require(type(value) is int)
+                  if key in seen:
+                      require(value > 0 if key == "id" else value.strip())
+                      require(value not in seen[key])
+                      seen[key].add(value)
+
+          identity = {"id": int, "node_id": str}
+          nullable_text = (str, type(None))
+          # Optional REST metadata for simple users and teams.
+          common = {"node_id": str, "type": str, "url": str, "html_url": str}
+          user = common | {
+              "login": str, "name": nullable_text, "email": nullable_text,
+              "avatar_url": str, "gravatar_id": nullable_text, "site_admin": bool,
+              "followers_url": str, "following_url": str, "gists_url": str,
+              "starred_url": str, "subscriptions_url": str, "organizations_url": str,
+              "repos_url": str, "events_url": str, "received_events_url": str,
+              "starred_at": str, "user_view_type": str,
+          }
+          team = common | {
+              "name": str, "slug": str, "description": nullable_text, "privacy": str,
+              "notification_setting": str, "permission": str, "members_url": str,
+              "repositories_url": str,
+          }
+
+          def check_reviewer(entry):
+              fields(entry, {"type": str, "reviewer": dict})
+              kind, reviewer = entry["type"], entry["reviewer"]
+              require(kind in ("User", "Team") and reviewer.get("type", kind) == kind)
+              if kind == "User":
+                  fields(reviewer, {"id": int}, user)
+              else:
+                  fields(reviewer, {"id": int}, team | {
+                      "parent": (dict, type(None)), "permissions": dict,
+                  })
+                  if reviewer.get("parent") is not None:
+                      parent = reviewer["parent"]
+                      fields(parent, {"id": int}, team | {"ldap_dn": nullable_text})
+                      require(parent.get("type", "Team") == "Team")
+                  if "permissions" in reviewer:
+                      fields(reviewer["permissions"], {
+                          "pull": bool, "triage": bool, "push": bool,
+                          "maintain": bool, "admin": bool,
+                      })
+
+          def check_rule(rule):
+              require(isinstance(rule, dict))
+              kind = rule.get("type")
+              if kind == "required_reviewers":
+                  fields(rule, {"type": str, "reviewers": list},
+                         identity | {"prevent_self_review": bool})
+                  require(rule["reviewers"])
+                  for reviewer in rule["reviewers"]:
+                      check_reviewer(reviewer)
+              elif kind == "wait_timer":
+                  fields(rule, {"type": str, "wait_timer": int}, identity)
+                  require(1 <= rule["wait_timer"] <= 43200)
+              else:
+                  require(kind == "branch_policy")
+                  fields(rule, {"type": str, **identity})
+
+          fields(env, {
+              "name": str, "protection_rules": list, "deployment_branch_policy": dict,
+          }, identity | {
+              "url": str, "html_url": str, "created_at": str, "updated_at": str,
+              "can_admins_bypass": bool,
+          })
+          require(env["name"] == "volume-proof")
+          policy = env["deployment_branch_policy"]
+          fields(policy, {"custom_branch_policies": bool, "protected_branches": bool})
+          require(policy["custom_branch_policies"] and not policy["protected_branches"])
+          rules = env["protection_rules"]
+          for rule in rules:
+              check_rule(rule)
+          kinds = {rule["type"] for rule in rules}
+          require(len(kinds) == len(rules) and "required_reviewers" in kinds)
+
+          fields(policies, {"total_count": int, "branch_policies": list})
+          require(policies["total_count"] == len(policies["branch_policies"]) == 1)
+          branch = policies["branch_policies"][0]
+          fields(branch, {"type": str, "name": str}, identity)
+          default = os.environ["DEFAULT"]
+          require(default and branch["type"] == "branch" and branch["name"] == default)
+          '
 
   proof:
     needs: preflight
@@ -258,11 +340,8 @@ jobs:
             exit 1
           fi
           read -r verdict duration <<< "$result"
-          if [[ "$CLOSE_OUTCOME" != success || "$SWEEP_OUTCOME" != success ]]; then
-            echo "FAILED (cleanup) $duration" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          if [[ "$PROOF_OUTCOME" != success ]]; then
+          if [[ "$PROOF_OUTCOME" != success || "$CLOSE_OUTCOME" != success ||
+                "$SWEEP_OUTCOME" != success ]]; then
             echo "FAIL $duration" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
