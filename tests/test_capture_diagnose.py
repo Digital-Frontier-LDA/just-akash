@@ -1136,7 +1136,14 @@ def test_a_pull_failure_in_other_words_is_image_pull_failed(
 
 def _event(at: str, reason: str, note: str) -> str:
     return json.dumps(
-        {"at": at, "type": "Warning", "reason": reason, "note": note, "object": "Pod", "service": "app"}
+        {
+            "at": at,
+            "type": "Warning",
+            "reason": reason,
+            "note": note,
+            "object": "Pod",
+            "service": "app",
+        }
     )
 
 
@@ -1147,7 +1154,9 @@ def test_a_failure_after_a_recovered_pull_is_still_a_pull_failure(tmp_path: Path
     lines += [
         _event("2026-01-01T00:02:00Z", "Failed", "Error: ImagePullBackOff"),
         _event("2026-01-01T00:02:30Z", "Pulled", "Successfully pulled image example:first"),
-        _event("2026-01-01T00:03:00Z", "Failed", "Failed to pull image example:missing: not found"),
+        _event(
+            "2026-01-01T00:03:00Z", "Failed", "Failed to pull image example:missing: not found"
+        ),
     ]
     events.write_text("\n".join(lines) + "\n")
     page = diagnose(capture)
@@ -1162,7 +1171,9 @@ def test_a_structured_failure_after_a_recovered_pull_still_wins(tmp_path: Path) 
     lines += [
         _event("2026-01-01T00:02:00Z", "Failed", "Error: ImagePullBackOff"),
         _event("2026-01-01T00:02:30Z", "Pulled", "Successfully pulled image example:first"),
-        _event("2026-01-01T00:03:00Z", "Failed", "Failed to pull image example:missing: not found"),
+        _event(
+            "2026-01-01T00:03:00Z", "Failed", "Failed to pull image example:missing: not found"
+        ),
         _event("2026-01-01T00:03:30Z", "ErrImagePull", "Unavailable"),
     ]
     events.write_text("\n".join(lines) + "\n")
