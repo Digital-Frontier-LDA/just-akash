@@ -583,6 +583,21 @@ def test_an_invalid_folder_gives_an_invalid_page(tmp_path: Path) -> None:
     assert page["problems"]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read directories with mode 000")
+def test_an_unreadable_directory_invalidates_the_capture(tmp_path: Path) -> None:
+    capture = _copy("healthy", tmp_path)
+    extra = capture / "extra"
+    extra.mkdir()
+    (extra / "unlisted.txt").write_text("hello\n")
+    extra.chmod(0)
+    try:
+        page = diagnose(capture)
+        assert page["verdict"] == "invalid"
+        assert page["problems"]
+    finally:
+        extra.chmod(0o700)
+
+
 # ── the two renderings ──────────────────────────────────────────────────────
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import pytest
@@ -125,6 +126,15 @@ def test_an_unredacted_value_is_refused_and_not_repeated(
     assert value not in "\n".join(problems)
 
 
+def test_repeated_key_prefixes_scan_quickly() -> None:
+    text = ("sk-" * 16_667)[:50_000]
+    start = perf_counter()
+    assert findings(text) == set()
+    assert perf_counter() - start < 0.5
+    assert findings(text + "1") == {"key"}
+    assert findings(text + " " + KEY) == {"key"}
+
+
 def test_a_key_behind_a_json_escape_is_refused(capture: Path) -> None:
     hidden = "\\u0073" + KEY[1:]
     numbers = f'{{"numbers": [{{"name": "x", "value": 1, "unit": "{hidden}"}}]}}'
@@ -143,6 +153,19 @@ def test_a_key_behind_a_json_escape_is_refused(capture: Path) -> None:
 def test_the_checksum_prefix_does_not_hide_a_key(text: str) -> None:
     # Only a complete 64-hex checksum after sha256: is exempt.
     assert findings(text) == {"key"}
+
+
+@pytest.mark.parametrize("block", ["ab12", "AB12"])
+@pytest.mark.parametrize("length", [60, 64, 68])
+def test_only_a_complete_sha256_checksum_is_exempt(block: str, length: int) -> None:
+    text = "sha256:" + block * (length // 4)
+    assert findings(text) == (set() if length == 64 else {"key"})
+
+
+def test_a_lone_surrogate_in_a_link_title_is_refused(capture: Path) -> None:
+    link = {"kind": "dashboard", "title": "\ud800", "path": "/dashboard"}
+    _edit(capture / "links.json", links=[link])
+    assert validate(capture) == ["links.json: invalid Unicode in JSON string"]
 
 
 def test_a_repeated_field_cannot_hide_a_value_from_the_scan(capture: Path) -> None:
