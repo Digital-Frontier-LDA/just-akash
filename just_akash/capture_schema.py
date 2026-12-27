@@ -291,7 +291,8 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "key",
         re.compile(
-            r"(?<!sha256:)(?<![A-Za-z0-9+])(?=[A-Za-z+]*[0-9])(?=[a-z0-9+]*[A-Z])(?=[A-Z0-9+]*[a-z])"
+            r"(?<![A-Za-z0-9+])(?!(?<=sha256:)[0-9A-Fa-f]{64}(?![A-Za-z0-9+]))"
+            r"(?=[A-Za-z+]*[0-9])(?=[a-z0-9+]*[A-Z])(?=[A-Z0-9+]*[a-z])"
             r"[A-Za-z0-9+]{32,}"
         ),
     ),
