@@ -1203,3 +1203,29 @@ def test_nothing_the_earlier_matcher_found_is_missed(tmp_path: Path, line: str) 
     page = diagnose(capture)
     assert page["reason_code"] == "MEMORY_FULL"
     _assert_wording(page, "artifacts/engine.log")
+
+
+def test_an_error_count_in_an_event_note_is_not_memory_full(tmp_path: Path) -> None:
+    capture = _copy("engine_not_started", tmp_path)
+    events = capture / "events.jsonl"
+    note = _event("2026-01-01T00:19:00Z", "Normal", "out of memory error count: 0")
+    events.write_text(events.read_text() + note + "\n")
+    assert diagnose(capture)["reason_code"] == "ENGINE_START_FAILED"
+
+
+def test_an_error_count_in_the_engine_log_is_not_memory_full(tmp_path: Path) -> None:
+    capture = _copy("engine_not_started", tmp_path)
+    log = capture / "artifacts" / "engine.log"
+    log.write_text("out of memory error count: 0\n" + log.read_text())
+    assert diagnose(capture)["reason_code"] == "ENGINE_START_FAILED"
+
+
+def test_an_image_name_with_restart_in_it_is_still_a_pull_failure(tmp_path: Path) -> None:
+    capture = _copy("image_missing", tmp_path)
+    events = capture / "events.jsonl"
+    lines = events.read_text().splitlines()[:2]
+    lines.append(
+        _event("2026-01-01T00:02:00Z", "Failed", "Failed to pull image restart-container:x: no")
+    )
+    events.write_text("\n".join(lines) + "\n")
+    assert diagnose(capture)["reason_code"] == "IMAGE_PULL_FAILED"
