@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "name": "trial-example",
+  "outcome": "ok",
+  "opened_at": "2026-01-01T00:00:00Z",
+  "captured_at": "2026-01-01T00:20:00Z",
+  "closed": {
+    "at": "2026-01-01T00:21:00Z",
+    "by": "trial",
+    "reason": "trial_finished"
+  },
+  "redaction": {
+    "self_test": "passed",
+    "rules": "v1"
+  },
+  "files": {
+    "create.json": {
+      "state": "ok"
+    },
+    "bids.json": {
+      "state": "ok"
+    },
+    "diag.jsonl": {
+      "state": "empty",
+      "reason": "no_events"
+    },
+    "status.json": {
+      "state": "ok"
+    },
+    "events.jsonl": {
+      "state": "ok"
+    },
+    "logs.txt": {
+      "state": "ok"
+    },
+    "artifacts/phases.jsonl": {
+      "state": "ok"
+    },
+    "artifacts/engine.log": {
+      "state": "ok"
+    },
+    "artifacts/numbers.json": {
+      "state": "ok"
+    },
+    "links.json": {
+      "state": "ok"
+    },
+    "live/001.json": {
+      "state": "ok"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "requested_at": "2026-01-01T00:00:00Z",
+  "window_s": 60,
+  "bids": [
+    {
+      "provider": "provider-a",
+      "owned": true
+    }
+  ],
+  "non_bidders": [
+    {
+      "provider": "provider-b",
+      "reason": "PROVIDER_NO_CAPACITY"
+    }
+  ]
+}

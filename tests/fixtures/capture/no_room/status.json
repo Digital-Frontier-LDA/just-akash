@@ -1,0 +1,11 @@
+{
+  "read_at": "2026-01-01T00:20:00Z",
+  "lease_state": "active",
+  "services": [
+    {
+      "name": "app",
+      "available": 0,
+      "total": 1
+    }
+  ]
+}

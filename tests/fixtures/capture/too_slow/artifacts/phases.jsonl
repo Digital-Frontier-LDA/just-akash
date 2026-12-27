@@ -1,0 +1,14 @@
+{"at":"2026-01-01T00:02:00Z","kind":"start","phase":"boot","budget_s":60,"elapsed_s":0}
+{"at":"2026-01-01T00:02:00Z","kind":"end","phase":"boot","budget_s":60,"elapsed_s":5,"result":"ok"}
+{"at":"2026-01-01T00:03:00Z","kind":"start","phase":"weights","budget_s":600,"elapsed_s":0}
+{"at":"2026-01-01T00:04:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":60}
+{"at":"2026-01-01T00:05:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":120}
+{"at":"2026-01-01T00:06:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":180}
+{"at":"2026-01-01T00:07:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":240}
+{"at":"2026-01-01T00:08:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":300}
+{"at":"2026-01-01T00:09:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":360}
+{"at":"2026-01-01T00:10:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":420}
+{"at":"2026-01-01T00:11:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":480}
+{"at":"2026-01-01T00:12:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":540}
+{"at":"2026-01-01T00:13:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":600}
+{"at":"2026-01-01T00:14:00Z","kind":"heartbeat","phase":"weights","budget_s":600,"elapsed_s":660}
