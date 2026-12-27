@@ -44,16 +44,34 @@ _SIGNAL_HANDLERS_INSTALLED = False
 _HANDLER_RUNNING = False
 
 
+def _best_effort_print(message: str) -> None:
+    """Keep cleanup moving even when the output pipe is full or closed."""
+    with suppress(Exception):
+        try:
+            fd = sys.stdout.fileno()
+        except (AttributeError, OSError):
+            print(message)
+            return
+        blocking = os.get_blocking(fd)
+        try:
+            os.set_blocking(fd, False)
+            sys.stdout.flush()
+            # A failed write must not stay buffered for another try at exit.
+            os.write(fd, (message + "\n").encode("utf-8"))
+        finally:
+            os.set_blocking(fd, blocking)
+
+
 def _info(msg: str) -> None:
-    print(f"  {YELLOW}INFO{RESET} {msg}")
+    _best_effort_print(f"  {YELLOW}INFO{RESET} {msg}")
 
 
 def _pass(msg: str) -> None:
-    print(f"  {GREEN}PASS{RESET} {msg}")
+    _best_effort_print(f"  {GREEN}PASS{RESET} {msg}")
 
 
 def _fail(msg: str) -> None:
-    print(f"  {RED}FAIL{RESET} {msg}")
+    _best_effort_print(f"  {RED}FAIL{RESET} {msg}")
 
 
 def resolve_tiers() -> tuple[list[str], list[str], list[str]]:
@@ -734,7 +752,7 @@ def _signal_handler(signum, _frame):
     _HANDLER_RUNNING = True
     try:
         sig_name = signal.Signals(signum).name
-        print(f"\n  {RED}INTERRUPTED{RESET} ({sig_name}) — running cleanup...")
+        _best_effort_print(f"\n  {RED}INTERRUPTED{RESET} ({sig_name}) — running cleanup...")
         cleaned_any = False
         for ref in list(_REGISTERED_DSEQ_REFS):
             dseq = (ref or {}).get("dseq") or ""

@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from just_akash import _e2e, chain
+from just_akash import _e2e, chain, paid_create
 
 OWNER = "akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"
 DSEQ = "1789233446929"
@@ -180,6 +180,26 @@ def test_audit_receives_the_captured_owner():
         assert _e2e.robust_destroy(DSEQ, owner=OWNER, group="group-one") is True
     assert "--expected-owner" in run.call_args.args[0]
     confirm.assert_called_once_with(DSEQ, OWNER)
+
+
+def test_broken_output_cannot_stop_close_retry_or_audit(capsys):
+    groups = [{"gseq": 1, "name": "group"}]
+    ref = {"dseq": DSEQ, "owner": OWNER, "groups": groups}
+    client = Mock()
+    client.close_deployment.side_effect = [OSError, None]
+    with (
+        patch.object(chain, "corroborated_deployment_group_population", return_value=groups),
+        patch("just_akash.wallet_pool.configured_api_keys", return_value=[]),
+        patch.object(_e2e, "_select_owner_credential", return_value=(client, None)),
+        patch.object(_e2e, "_confirm_settled", return_value=True) as audit,
+        patch.object(_e2e.time, "sleep"),
+        patch("builtins.print", side_effect=BrokenPipeError) as output,
+    ):
+        assert paid_create.verified_cleanup(ref)
+    assert client.close_deployment.call_count == 2
+    assert output.called
+    audit.assert_called_once_with(DSEQ, OWNER)
+    assert ref["dseq"] is None
 
 
 def _compiled_destroy(source: str):
