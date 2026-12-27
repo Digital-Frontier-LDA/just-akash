@@ -976,3 +976,34 @@ def test_the_cli_refuses_in_a_job_of_a_public_repository(
 def test_the_refusal_message_names_no_session() -> None:
     assert "trial-example" not in REFUSAL
     assert "events.jsonl" not in REFUSAL
+
+
+@pytest.mark.parametrize("line", ["Layout of memory pools", "cudaMemoryPool: about memory layout"])
+def test_a_log_line_that_only_mentions_memory_is_not_memory_full(tmp_path: Path, line: str) -> None:
+    capture = _copy("engine_not_started", tmp_path)
+    log = capture / "artifacts" / "engine.log"
+    log.write_text(f"{line}\n" + log.read_text())
+    assert diagnose(capture)["reason_code"] == "ENGINE_START_FAILED"
+
+
+def test_the_out_of_memory_fixture_stays_memory_full() -> None:
+    assert diagnose(FIXTURES / "memory_full")["reason_code"] == "MEMORY_FULL"
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "Failed to pull and unpack image example:missing",
+        "failed to pull image example:missing: not found",
+        "Back-off pulling image example:missing",
+    ],
+)
+def test_a_pull_failure_in_other_words_is_image_pull_failed(tmp_path: Path, note: str) -> None:
+    capture = _copy("image_missing", tmp_path)
+    events = capture / "events.jsonl"
+    lines = events.read_text().splitlines()[:2]
+    lines.append(json.dumps({"at": "2026-01-01T00:02:00Z", "type": "Warning", "reason": "Failed",
+                             "note": note, "object": "Pod", "service": "app"}))
+    events.write_text("\n".join(lines) + "\n")
+    assert diagnose(capture)["reason_code"] == "IMAGE_PULL_FAILED"
+
