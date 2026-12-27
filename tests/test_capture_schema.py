@@ -132,6 +132,17 @@ def test_a_key_behind_a_json_escape_is_refused(capture: Path) -> None:
     assert validate(capture) == ["artifacts/numbers.json: unredacted key"]
 
 
+def test_a_repeated_field_cannot_hide_a_value_from_the_scan(capture: Path) -> None:
+    # Parsing keeps only the last of two same-named members: the first must not
+    # escape the decoded scan, and the problem must not repeat the value.
+    hidden = "\\u0073" + KEY[1:]
+    numbers = f'{{"numbers": [], "extra": "{hidden}", "extra": "safe"}}'
+    (capture / "artifacts/numbers.json").write_text(numbers)
+    problems = validate(capture)
+    assert problems
+    assert all(KEY[1:] not in p for p in problems)
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -139,6 +150,7 @@ def test_a_key_behind_a_json_escape_is_refused(capture: Path) -> None:
         "listening on http://127.0.0.1:8000 and http://localhost:8000/health",
         "at 12:34:56 bound to 0.0.0.0:8000 and [::1]:8000",
         "weights sha256:" + "ab12" * 16,
+        "weights sha256:" + "Ab12" * 16,
         "max_new_tokens=4096 pad_token='<|endoftext|>' api_key=None password=None",
         "hf_hub_enable_hf_transfer std::vector threading.local engine.log",
     ],

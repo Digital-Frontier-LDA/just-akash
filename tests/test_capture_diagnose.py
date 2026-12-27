@@ -156,9 +156,10 @@ def test_a_pull_recovery_line_with_a_line_separator_cancels_the_fault(tmp_path: 
     capture = _copy("image_missing", tmp_path)
     events = capture / "events.jsonl"
     events.write_text(
-        events.read_text()
+        events.read_text(encoding="utf-8")
         + '{"at":"2026-01-01T00:04:00Z","type":"Normal","reason":"Pulled",'
-        + '"note":"Image is present\u2028ready","object":"Pod","service":"app"}\n'
+        + '"note":"Image is present\u2028ready","object":"Pod","service":"app"}\n',
+        encoding="utf-8",
     )
     assert validate(capture) == []
     page = diagnose(capture)
