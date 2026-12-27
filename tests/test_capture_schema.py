@@ -132,6 +132,19 @@ def test_a_key_behind_a_json_escape_is_refused(capture: Path) -> None:
     assert validate(capture) == ["artifacts/numbers.json: unredacted key"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sha256:" + "Zx9Q" * 10,
+        "sha256:" + "Ab12" * 16 + "Zx9Q",
+        "sha256:" + "Ab12" * 15,
+    ],
+)
+def test_the_checksum_prefix_does_not_hide_a_key(text: str) -> None:
+    # Only a complete 64-hex checksum after sha256: is exempt.
+    assert findings(text) == {"key"}
+
+
 def test_a_repeated_field_cannot_hide_a_value_from_the_scan(capture: Path) -> None:
     # Parsing keeps only the last of two same-named members: the first must not
     # escape the decoded scan, and the problem must not repeat the value.
