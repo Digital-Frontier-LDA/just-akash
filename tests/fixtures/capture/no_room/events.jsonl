@@ -1,0 +1,1 @@
+{"at":"2026-01-01T00:01:00Z","type":"Warning","reason":"FailedScheduling","note":"0/2 nodes are available: 2 Insufficient memory","object":"Pod","service":"app"}

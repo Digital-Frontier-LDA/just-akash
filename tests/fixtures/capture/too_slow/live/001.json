@@ -1,0 +1,37 @@
+{
+  "read_at": "2026-01-01T00:14:00Z",
+  "trigger": "over_budget",
+  "lease_state_after": "active",
+  "sections": {
+    "gpu": {
+      "state": "ok",
+      "text": "card 0: 10 of 100 units used"
+    },
+    "processes": {
+      "state": "ok",
+      "text": "1 example-engine"
+    },
+    "memory": {
+      "state": "ok",
+      "text": "used 10 of 100 units"
+    },
+    "disk": {
+      "state": "ok",
+      "text": "used 20 of 100 units"
+    },
+    "model_folders": {
+      "state": "ok",
+      "text": "example-model 5 units"
+    },
+    "trial_log": {
+      "state": "ok",
+      "text": "phase line seen"
+    },
+    "engine_log": {
+      "state": "unknown"
+    },
+    "health": {
+      "state": "unknown"
+    }
+  }
+}

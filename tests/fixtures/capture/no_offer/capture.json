@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "name": "trial-example",
+  "outcome": "failed",
+  "opened_at": "2026-01-01T00:00:00Z",
+  "captured_at": "2026-01-01T00:20:00Z",
+  "closed": {
+    "at": "2026-01-01T00:21:00Z",
+    "by": "create",
+    "reason": "no_bid"
+  },
+  "redaction": {
+    "self_test": "passed",
+    "rules": "v1"
+  },
+  "files": {
+    "create.json": {
+      "state": "ok"
+    },
+    "bids.json": {
+      "state": "ok"
+    },
+    "diag.jsonl": {
+      "state": "ok"
+    },
+    "status.json": {
+      "state": "failed",
+      "reason": "no_lease"
+    },
+    "events.jsonl": {
+      "state": "failed",
+      "reason": "no_lease"
+    },
+    "logs.txt": {
+      "state": "failed",
+      "reason": "no_lease"
+    },
+    "artifacts/phases.jsonl": {
+      "state": "failed",
+      "reason": "no_lease"
+    },
+    "artifacts/engine.log": {
+      "state": "failed",
+      "reason": "no_lease"
+    },
+    "artifacts/numbers.json": {
+      "state": "failed",
+      "reason": "no_lease"
+    },
+    "links.json": {
+      "state": "ok"
+    }
+  }
+}

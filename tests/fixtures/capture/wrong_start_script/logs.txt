@@ -1,0 +1,1 @@
+start.sh: line 3: example-tool: command not found
