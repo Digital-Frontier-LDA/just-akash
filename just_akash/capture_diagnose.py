@@ -37,13 +37,17 @@ _PULL_REASONS = ("ErrImagePull", "ImagePullBackOff")
 _IMAGE_PULL = re.compile(
     r"\bpull(?:ing|ed)?(?:[\s_-]+[^\W_]+){0,3}?[\s_-]+images?\b|imagepull", re.IGNORECASE
 )
-_RESTART = re.compile(r"\brestart(?:ing|ed)?\b.*\bcontainer\b", re.IGNORECASE)
+# A restart description opens the note ("Back-off restarting failed container ..."); the
+# same words later in the note, such as in an image name, are not one.
+_RESTART = re.compile(
+    r"^\W*(?:back-?off\s+)?restart(?:ing|ed)?\s+(?:failed\s+)?container\b", re.IGNORECASE
+)
 _OOM_KILL = re.compile(r"OOMKill(?:ed|ing)")
 # A plain substring, as before, with two exclusions found in review: "out of memory" must
 # not end a longer word ("Layout of memory"), and a count of errors is not an error.
 _OUT_OF_MEMORY = re.compile(
     r"(?:(?<![^\W\d_])out of memory|outofmemory|CUDA_ERROR_OUT_OF_MEMORY)"
-    r"(?!\w*\s+errors?\s*[:=]\s*\d)",
+    r"(?!\w*\s+errors?(?:\s+count)?\s*[:=]\s*\d)",
     re.IGNORECASE,
 )
 _UTC = "%Y-%m-%dT%H:%M:%SZ"
