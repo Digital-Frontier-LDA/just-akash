@@ -32,12 +32,18 @@ OK = "OK"
 UNKNOWN = "UNKNOWN"
 _OVER_BUDGET_WINDOW_S = 180  # the last heartbeat may be at most 3 minutes before captured_at
 
-# Whole words: "pull" a few words before "image" ("Failed to pull and unpack image"), or the
-# ImagePull reasons; "out of memory" as words, so "Layout of memory" is not a memory error.
+_PULL_REASONS = ("ErrImagePull", "ImagePullBackOff")
+# Allow a few intervening words, as in "Failed to pull and unpack image".
 _IMAGE_PULL = re.compile(
-    r"\bpull(?:ing|ed)?\b(?:[\s_-]+\w+){0,3}?[\s_-]+image\b|imagepull", re.IGNORECASE
+    r"\bpull(?:ing|ed)?(?:[\s_-]+[^\W_]+){0,3}?[\s_-]+images?\b|imagepull", re.IGNORECASE
 )
-_OUT_OF_MEMORY = re.compile(r"\bout of memory\b|outofmemory", re.IGNORECASE)
+_RESTART = re.compile(r"\brestart(?:ing|ed)?\b.*\bcontainer\b", re.IGNORECASE)
+_OOM_KILL = re.compile(r"OOMKill(?:ed|ing)")
+_OUT_OF_MEMORY = re.compile(
+    r"(?:\bout of memory|outofmemory(?:error)?|\bCUDA_ERROR_OUT_OF_MEMORY)\b"
+    r"(?!\s+errors?\s*[:=]\s*\d)",
+    re.IGNORECASE,
+)
 _UTC = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -95,6 +101,7 @@ class _Match(NamedTuple):
     step: str
     cause: str
     evidence: tuple[str, ...]
+    from_wording: bool = False
 
 
 def _ts(value: Any) -> datetime | None:
@@ -231,54 +238,72 @@ def _match_image_pull(cap: _Capture) -> _Match | None:
     if cap.state("events.jsonl") != "ok":
         return None
     events = cap.events()
-    last_pulled = max((i for i, e in enumerate(events) if e.get("reason") == "Pulled"), default=-1)
-    fails = [
-        e
-        for i, e in enumerate(events)
-        if e.get("reason") in ("Failed", "BackOff")
-        and _IMAGE_PULL.search(str(e.get("note", "")))
-        and i > last_pulled
-    ]
-    if not fails:
-        return None
-    note = str(fails[0].get("note", ""))
-    cause = f"pull image failed ({note})" if note else "pull image failed"
-    return _Match(ReasonCode.IMAGE_PULL_FAILED, "image", cause, ("events.jsonl",))
+    last_pulled = -1
+    failure = None
+    for i, event in enumerate(events):
+        reason = event.get("reason")
+        if reason == "Pulled":
+            last_pulled = i
+            continue
+        if reason not in _PULL_REASONS:
+            reason = str(event.get("note", "")).removeprefix("Error: ")
+        if reason in _PULL_REASONS:
+            failure = (i, reason)
+    if failure is not None:
+        index, reason = failure
+        if index < last_pulled:
+            return None
+        cause = f"pull image failed ({reason})"
+        return _Match(ReasonCode.IMAGE_PULL_FAILED, "image", cause, ("events.jsonl",))
 
-
-def _memory_signal(cap: _Capture) -> tuple[str, str, str] | None:
-    """A present out-of-memory signal: (detail, file, step) — or None.
-
-    A retained line can prove a memory failure even in an incomplete log.
-    """
-    if cap.usable("events.jsonl"):
-        for e in cap.events():
-            if "OOMKill" in f"{e.get('reason', '')} {e.get('note', '')}":
-                return (
-                    str(e.get("note") or e.get("reason") or "OOM"),
-                    "events.jsonl",
-                    "container",
-                )
-    status = cap.json("status.json")
-    if isinstance(status, dict):
-        for svc in status.get("services", []):
-            if isinstance(svc, dict) and "OOMKill" in str(svc.get("exit_reason", "")):
-                return (
-                    f"service {svc.get('name', '?')} exit_reason {svc['exit_reason']}",
-                    "status.json",
-                    "container",
-                )
-    if any(_OUT_OF_MEMORY.search(line.text) for line in cap.logs["artifacts/engine.log"]):
-        return ("out-of-memory error in the engine log", "artifacts/engine.log", "engine")
+    for event in events[last_pulled + 1 :]:
+        if event.get("reason") not in ("Failed", "BackOff"):
+            continue
+        note = str(event.get("note", ""))
+        if not _RESTART.search(note) and _IMAGE_PULL.search(note):
+            return _Match(
+                ReasonCode.IMAGE_PULL_FAILED,
+                "image",
+                f"pull image failed ({note})",
+                ("events.jsonl",),
+                from_wording=True,
+            )
     return None
 
 
 def _match_memory_full(cap: _Capture) -> _Match | None:
-    signal = _memory_signal(cap)
-    if signal is None:
-        return None
-    detail, source, step = signal
-    return _Match(ReasonCode.MEMORY_FULL, step, f"out of memory ({detail})", (source,))
+    code = ReasonCode.MEMORY_FULL
+    status = cap.json("status.json")
+    if isinstance(status, dict):
+        for svc in status.get("services", []):
+            if not isinstance(svc, dict):
+                continue
+            kill = _OOM_KILL.search(str(svc.get("exit_reason", "")))
+            if kill:
+                detail = f"service {svc.get('name', '?')} exit_reason {kill.group()}"
+                return _Match(code, "container", f"out of memory ({detail})", ("status.json",))
+    events = cap.events()
+    for event in events:
+        reason = event.get("reason")
+        if reason in ("OOMKilled", "OOMKilling"):
+            return _Match(code, "container", f"out of memory ({reason})", ("events.jsonl",))
+    for event in events:
+        note = str(event.get("note", ""))
+        if _OOM_KILL.search(note) or _OUT_OF_MEMORY.search(note):
+            return _Match(
+                code,
+                "container",
+                f"out of memory ({note})",
+                ("events.jsonl",),
+                from_wording=True,
+            )
+    engine = "artifacts/engine.log"
+    # Retained JSON log lines still contain escaped newlines.
+    if any(_OUT_OF_MEMORY.search(line.text.replace("\\n", " ")) for line in cap.logs[engine]):
+        return _Match(
+            code, "engine", "out of memory in the engine log", (engine,), from_wording=True
+        )
+    return None
 
 
 def _match_start_script(cap: _Capture) -> _Match | None:
@@ -363,7 +388,7 @@ def _match_engine_start(cap: _Capture) -> _Match | None:
         and cap.usable("artifacts/engine.log", negative=True)
     ):
         return None
-    if _memory_signal(cap) is not None:
+    if _match_memory_full(cap) is not None:
         return None
     line, origin = failure
     cause = f"phase engine_start ended failed ({line.get('cause', 'unknown')})"
@@ -455,7 +480,7 @@ def diagnose(folder: str | Path) -> dict[str, Any]:
     problems = validate(root)
     if problems:
         return {
-            "capture": root.name,
+            "capture": "(capture folder)",
             "valid": False,
             "verdict": "invalid",
             "reason_code": UNKNOWN,
@@ -494,11 +519,14 @@ def diagnose(folder: str | Path) -> dict[str, Any]:
     for matcher in _MATCHERS:
         match = matcher(cap)
         if match is not None:
+            evidence = [_file_item(cap, name) for name in match.evidence]
+            if match.from_wording:
+                evidence[0]["basis"] = "from the wording"
             page.update(
                 reason_code=match.code,
                 failed_step=match.step,
                 cause=match.cause,
-                evidence=[_file_item(cap, name) for name in match.evidence],
+                evidence=evidence,
             )
             return page
     # UNKNOWN names the missing signal: the file, its state and reason, and what
@@ -554,6 +582,7 @@ def page_markdown(page: dict[str, Any]) -> str:
     lines += [
         f"| {item['file']} | {item['state']}"
         + (f" ({item['reason']})" if "reason" in item else "")
+        + (f" ({item['basis']})" if "basis" in item else "")
         + " |"
         for item in page["evidence"]
     ]

@@ -120,12 +120,16 @@ The reader tries the codes in this order, and the first match wins.
 |---|---|---|
 | `NO_BIDS_RECEIVED` | no offer | `create.json` result `no_bid`, and no entry with `owned` true in `bids.json`; `non_bidders` says why |
 | `NO_ROOM` | no room | event `FailedScheduling`, with no later `Scheduled` |
-| `IMAGE_PULL_FAILED` | pull image failed | event `Failed` or `BackOff` whose note is about pulling the image, with no later `Pulled` |
-| `MEMORY_FULL` | memory full | host: event or `exit_reason` `OOMKilled` / `OOMKilling`; card: an out-of-memory error in `engine.log` |
+| `IMAGE_PULL_FAILED` | pull image failed | event reason `ErrImagePull` or `ImagePullBackOff`, or a note containing exactly that reason with an optional `Error: ` prefix. With no such signal, a `Failed` or `BackOff` note about pulling an image counts unless it describes a container restart. A later `Pulled` clears the failure. |
+| `MEMORY_FULL` | memory full | a service `exit_reason` containing `OOMKilled` or `OOMKilling`, then an event with either reason. With neither signal, an out-of-memory error in an event note or `engine.log` counts. An error count alone does not. |
 | `START_SCRIPT_FAILED` | wrong start script | the container exited (event `BackOff` after `Started`, or an `exit_code` above 0), and no phase line in `phases.jsonl` or `logs.txt`; the first log lines are the evidence |
 | `WEIGHTS_INVALID` | wrong weights | phase `weights` ended `failed` with `size_mismatch` or `checksum_mismatch` |
 | `ENGINE_START_FAILED` | engine does not start | phase `weights` ended `ok`, phase `engine_start` ended `failed`, no memory signal; the end of `engine.log` is the evidence |
 | `PHASE_OVER_BUDGET` | too slow | a phase without an end line has `elapsed_s` above `budget_s`, and its last heartbeat is at most 3 minutes before `captured_at` |
+
+For image pulls and memory failures, the reader uses wording only when the corresponding
+structured signal is absent. In that case the evidence row says `from the wording` and the
+JSON evidence item has `"basis": "from the wording"`.
 
 **Presence and absence.** A signal that is there counts from an `ok` or `cut` file. A signal that
 must *not* be there counts only from an `ok` or `empty` file: a missing or cut file proves nothing.
