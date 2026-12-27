@@ -39,9 +39,11 @@ _IMAGE_PULL = re.compile(
 )
 _RESTART = re.compile(r"\brestart(?:ing|ed)?\b.*\bcontainer\b", re.IGNORECASE)
 _OOM_KILL = re.compile(r"OOMKill(?:ed|ing)")
+# A plain substring, as before, with two exclusions found in review: "out of memory" must
+# not end a longer word ("Layout of memory"), and a count of errors is not an error.
 _OUT_OF_MEMORY = re.compile(
-    r"(?:\bout of memory|outofmemory(?:error)?|\bCUDA_ERROR_OUT_OF_MEMORY)\b"
-    r"(?!\s+errors?\s*[:=]\s*\d)",
+    r"(?:(?<![^\W\d_])out of memory|outofmemory|CUDA_ERROR_OUT_OF_MEMORY)"
+    r"(?!\w*\s+errors?\s*[:=]\s*\d)",
     re.IGNORECASE,
 )
 _UTC = "%Y-%m-%dT%H:%M:%SZ"
@@ -244,6 +246,7 @@ def _match_image_pull(cap: _Capture) -> _Match | None:
         reason = event.get("reason")
         if reason == "Pulled":
             last_pulled = i
+            failure = None  # A recovery ends the earlier failure; a later one counts anew.
             continue
         if reason not in _PULL_REASONS:
             reason = str(event.get("note", "")).removeprefix("Error: ")
