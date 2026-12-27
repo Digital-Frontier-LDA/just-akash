@@ -754,6 +754,18 @@ def test_a_directory_swapped_for_a_link_never_shows_names_from_outside(
 # ── the two renderings ──────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("name", ["node-1.example.net", "sample-run"])
+def test_invalid_pages_hide_the_folder_name(tmp_path: Path, name: str) -> None:
+    capture = tmp_path / name
+    capture.mkdir()
+    page = diagnose(capture)
+    assert page["verdict"] == "invalid"
+    assert page_markdown(page).startswith("# Diagnosis: (capture folder)\n")
+    assert json.loads(page_json(page))["capture"] == "(capture folder)"
+    assert name not in page_markdown(page)
+    assert name not in page_json(page)
+
+
 def test_the_page_renders_as_markdown_and_json() -> None:
     page = diagnose(FIXTURES / "no_room")
     md = page_markdown(page)
@@ -978,7 +990,14 @@ def test_the_refusal_message_names_no_session() -> None:
     assert "events.jsonl" not in REFUSAL
 
 
-@pytest.mark.parametrize("line", ["Layout of memory pools", "cudaMemoryPool: about memory layout"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Layout of memory pools",
+        "cudaMemoryPool: about memory layout",
+        "INFO: CUDA out of memory errors: 0",
+    ],
+)
 def test_a_log_line_that_only_mentions_memory_is_not_memory_full(
     tmp_path: Path, line: str
 ) -> None:
@@ -992,15 +1011,108 @@ def test_the_out_of_memory_fixture_stays_memory_full() -> None:
     assert diagnose(FIXTURES / "memory_full")["reason_code"] == "MEMORY_FULL"
 
 
+def _assert_wording(page: dict, source: str) -> None:
+    assert page["evidence"] == [{"file": source, "state": "ok", "basis": "from the wording"}]
+    assert f"| {source} | ok (from the wording) |" in page_markdown(page)
+
+
 @pytest.mark.parametrize(
-    "note",
+    "line",
     [
-        "Failed to pull and unpack image example:missing",
-        "failed to pull image example:missing: not found",
-        "Back-off pulling image example:missing",
+        r'{"message":"CUDA error:\nOut of memory"}',
+        "CUDA_ERROR_OUT_OF_MEMORY",
+        "torch.OutOfMemoryError",
+        "CUDA out of memory.",
     ],
 )
-def test_a_pull_failure_in_other_words_is_image_pull_failed(tmp_path: Path, note: str) -> None:
+def test_engine_memory_errors_are_wording(tmp_path: Path, line: str) -> None:
+    capture = _copy("memory_full", tmp_path)
+    (capture / "artifacts/engine.log").write_text(line + "\n")
+    page = diagnose(capture)
+    assert page["reason_code"] == "MEMORY_FULL"
+    _assert_wording(page, "artifacts/engine.log")
+
+
+def test_memory_exit_reason_takes_priority_over_wording(tmp_path: Path) -> None:
+    capture = _copy("engine_not_started", tmp_path)
+    status = capture / "status.json"
+    data = json.loads(status.read_text())
+    data["services"][0]["exit_reason"] = "Terminated (OOMKilled)"
+    status.write_text(json.dumps(data))
+    page = diagnose(capture)
+    assert page["reason_code"] == "MEMORY_FULL"
+    assert page["evidence"] == [{"file": "status.json", "state": "ok"}]
+
+    engine = capture / "artifacts/engine.log"
+    original = engine.read_text()
+    engine.write_text("CUDA out of memory.\n")
+    assert diagnose(capture) == page
+    engine.write_text(original)
+
+    events = capture / "events.jsonl"
+    events.write_text(
+        events.read_text()
+        + '{"at":"2026-01-01T00:03:00Z","reason":"Failed","note":"Container OOMKilled"}\n'
+    )
+    assert diagnose(capture) == page
+    data["services"][0].pop("exit_reason")
+    status.write_text(json.dumps(data))
+    wording = diagnose(capture)
+    assert wording["reason_code"] == "MEMORY_FULL"
+    _assert_wording(wording, "events.jsonl")
+
+
+@pytest.mark.parametrize(
+    ("reason", "note"),
+    [
+        ("ErrImagePull", "Unavailable"),
+        ("ImagePullBackOff", "Retry pending"),
+        ("Failed", "ErrImagePull"),
+        ("Failed", "ImagePullBackOff"),
+        ("Failed", "Error: ImagePullBackOff"),
+    ],
+)
+def test_pull_reason_takes_priority_over_wording(tmp_path: Path, reason: str, note: str) -> None:
+    capture = _copy("image_missing", tmp_path)
+    events = capture / "events.jsonl"
+    failure = {"at": "2026-01-01T00:02:00Z", "reason": reason, "note": note}
+    events.write_text(json.dumps(failure) + "\n")
+    page = diagnose(capture)
+    assert page["reason_code"] == "IMAGE_PULL_FAILED"
+    assert page["evidence"] == [{"file": "events.jsonl", "state": "ok"}]
+
+    if reason != "Failed":
+        failure["note"] = "Image already present"
+    wording = {**failure, "reason": "Failed", "note": "Failed to pull image"}
+    events.write_text(json.dumps(wording) + "\n" + json.dumps(failure) + "\n")
+    assert diagnose(capture) == page
+
+
+def test_restart_note_with_pull_in_the_pod_name_is_not_a_pull_failure(tmp_path: Path) -> None:
+    capture = _copy("wrong_start_script", tmp_path)
+    events = capture / "events.jsonl"
+    lines = events.read_text().splitlines()
+    restart = json.loads(lines[-1])
+    restart["note"] = "Back-off restarting failed container app in pod pull-image-cache"
+    lines[-1] = json.dumps(restart)
+    events.write_text("\n".join(lines) + "\n")
+    assert diagnose(capture)["reason_code"] == "START_SCRIPT_FAILED"
+
+
+@pytest.mark.parametrize(
+    ("reason", "note"),
+    [
+        ("Failed", "Failed to pull and unpack image example:missing"),
+        ("Failed", "failed to pull image example:missing: not found"),
+        ("Failed", "Failed to pull_image example:missing: not found"),
+        ("Failed", "Failed pulling_image example:missing"),
+        ("Failed", "Failed to pull images: registry unavailable"),
+        ("BackOff", "Back-off pulling image example:missing"),
+    ],
+)
+def test_a_pull_failure_in_other_words_is_image_pull_failed(
+    tmp_path: Path, reason: str, note: str
+) -> None:
     capture = _copy("image_missing", tmp_path)
     events = capture / "events.jsonl"
     lines = events.read_text().splitlines()[:2]
@@ -1009,7 +1121,7 @@ def test_a_pull_failure_in_other_words_is_image_pull_failed(tmp_path: Path, note
             {
                 "at": "2026-01-01T00:02:00Z",
                 "type": "Warning",
-                "reason": "Failed",
+                "reason": reason,
                 "note": note,
                 "object": "Pod",
                 "service": "app",
@@ -1017,4 +1129,6 @@ def test_a_pull_failure_in_other_words_is_image_pull_failed(tmp_path: Path, note
         )
     )
     events.write_text("\n".join(lines) + "\n")
-    assert diagnose(capture)["reason_code"] == "IMAGE_PULL_FAILED"
+    page = diagnose(capture)
+    assert page["reason_code"] == "IMAGE_PULL_FAILED"
+    _assert_wording(page, "events.jsonl")
