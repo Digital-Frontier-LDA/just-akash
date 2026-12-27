@@ -53,6 +53,7 @@ jobs:
           endpoint="repos/$GITHUB_REPOSITORY/environments/volume-proof"
           gh api "$endpoint" | jq -es '
             def positive_integer: type == "number" and . > 0 and . == floor;
+            def distinct_values(f): map(f | values) | length == (unique | length);
             def valid_rule:
               type == "object" and
               ((has("id") | not) or (.id | positive_integer)) and
@@ -75,7 +76,8 @@ jobs:
               .deployment_branch_policy.protected_branches == false and
               (.protection_rules |
                 type == "array" and all(.[]; valid_rule) and
-                ([.[] | select(.type == "required_reviewers")] | length == 1)
+                distinct_values(.type) and distinct_values(.id) and distinct_values(.node_id) and
+                any(.[]; .type == "required_reviewers")
               )
             )' >/dev/null
           gh api "$endpoint/deployment-branch-policies" | jq -es --arg branch "$DEFAULT" '
@@ -149,6 +151,7 @@ jobs:
       # Assign aliases before filtering so a change in the primary list can
       # only disable a choice. The CLI enforces its two-hour budget internally.
       - name: Run one volume proof
+        id: proof_run
         timeout-minutes: 125
         env:
           # Only fixed aliases can appear in the runner's environment header.
@@ -180,6 +183,7 @@ jobs:
       # A stopped service may be invisible to the sweep. Give this run's
       # receipt its own window for verified_cleanup to destroy and audit on chain.
       - name: Close and verify the proof deployment
+        id: close
         if: always()
         timeout-minutes: 20
         run: |
@@ -214,6 +218,7 @@ jobs:
       # Sweep even if the receipt was unresolved or the close timed out.
       # The sweep can report failure with a zero exit.
       - name: Reap any leaked probe
+        id: sweep
         if: always()
         timeout-minutes: 20
         run: |
@@ -237,11 +242,28 @@ jobs:
       - name: Report result
         if: always()
         timeout-minutes: 1
+        env:
+          PROOF_OUTCOME: ${{ steps.proof_run.outcome }}
+          CLOSE_OUTCOME: ${{ steps.close.outcome }}
+          SWEEP_OUTCOME: ${{ steps.sweep.outcome }}
         run: |
           set -euo pipefail
           [ -f "$RUNNER_TEMP/proof-started" ] || [ -f "$RUNNER_TEMP/result.json" ] || exit 0
-          jq -ers '
+          if ! result=$(jq -ers '
             if length == 1 and (.[0].run_s | type == "number" and . >= 0) then
               .[0] | (if .verdict == "PASSED" then "PASS" else "FAIL" end) + " \(.run_s)s"
             else error("Invalid result") end
-          ' "$RUNNER_TEMP/result.json" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+          ' "$RUNNER_TEMP/result.json" 2>/dev/null); then
+            echo "FAIL" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          read -r verdict duration <<< "$result"
+          if [[ "$CLOSE_OUTCOME" != success || "$SWEEP_OUTCOME" != success ]]; then
+            echo "FAILED (cleanup) $duration" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [[ "$PROOF_OUTCOME" != success ]]; then
+            echo "FAIL $duration" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "$verdict $duration" >> "$GITHUB_STEP_SUMMARY"
