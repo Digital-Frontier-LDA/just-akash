@@ -570,7 +570,7 @@ class TestRealGuardsBehave:
 
     def test_the_guards_are_found(self):
         jobs = {(w, j) for w, j, _, _ in _real_guards()}
-        # The two pre-existing guards plus the seven jobs openmix-17uy guarded.
+        # Include both jobs of the manual proof, even before the environment gate.
         for want in [
             ("auto-topup-audit.yml", "audit"),
             ("reseal-akash-key.yml", "reseal"),
@@ -581,6 +581,8 @@ class TestRealGuardsBehave:
             ("provider-canary.yml", "canary"),
             ("provider-smoke.yml", "smoke"),
             ("provider-smoke.yml", "report"),
+            ("volume-proof.yml", "preflight"),
+            ("volume-proof.yml", "proof"),
         ]:
             assert want in jobs, (want, sorted(jobs))
 

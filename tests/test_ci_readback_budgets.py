@@ -125,6 +125,7 @@ WALLET_GROUP_WORKFLOWS = (
     "close-orphans.yml",
     "provider-canary.yml",
     "provider-smoke.yml",
+    "volume-proof.yml",
 )
 
 
