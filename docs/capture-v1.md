@@ -4,6 +4,7 @@ A capture is what is kept of one trial deployment after its lease is closed. It 
 name the step that failed, and why, without the lease and without a server login.
 
 - Checked by: `just_akash/capture_schema.py`, `validate(folder)`. An empty list means valid.
+- Scope: `validate` and `just-akash diagnose` check a folder that nobody writes to while the command runs. The walk never follows a link, but each file is read again by path afterwards, so a folder changed during the run can be read differently from what was checked. A result of "valid" holds only for such a folder.
 - Examples: `tests/fixtures/capture/`, one healthy and one per fault, all synthetic.
 - This repository is public: no real capture is ever committed here.
 

@@ -560,7 +560,14 @@ def _check_state(
 
 
 def validate(folder: str | Path) -> list[str]:
-    """Every problem found in a capture folder; an empty list means it follows version 1."""
+    """Every problem found in a capture folder; an empty list means it follows version 1.
+
+    Scope: this checks a folder that nobody writes to while the command runs. The walk opens
+    every directory through its parent's handle and never follows a link, but the files are
+    then read again by path, here and in diagnose; a folder changed during the run can be read
+    differently from what was checked. Reading every file once through its directory handle is
+    tracked as follow-up work.
+    """
     root = Path(folder)
     if root.is_symlink() or not root.is_dir():
         return ["capture: not a folder"]
