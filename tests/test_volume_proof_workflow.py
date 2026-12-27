@@ -158,7 +158,7 @@ def test_fixed_owned_choices_and_single_proof(tmp_path):
     inputs = ON["workflow_dispatch"]["inputs"]
     assert list(inputs) == ["provider"]
     assert inputs["provider"]["type"] == "choice" and inputs["provider"]["required"] is True
-    assert OPTIONS == [f"p{i}" for i in range(1, len(OWNED_PROVIDERS) + 1)]
+    assert [f"p{i}" for i in range(1, len(OWNED_PROVIDERS) + 1)] == OPTIONS
     assert STEPS[7]["env"] == {"CHOICE": "${{ inputs.provider }}"}
     stub = """
     uv() {
