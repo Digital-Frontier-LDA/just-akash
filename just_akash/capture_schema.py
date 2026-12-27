@@ -567,15 +567,27 @@ def validate(folder: str | Path) -> list[str]:
     problems: list[str] = []
     paths: dict[str, Path] = {}
 
-    def scan_error(_error: OSError) -> None:
-        problems.append("capture: cannot read a directory")
+    def walk(directory: Path) -> Iterator[Path]:
+        # By hand, not os.walk: os.walk files an entry it cannot classify as a plain file and
+        # never looks inside it, so its files would be missing without any problem recorded.
+        try:
+            with os.scandir(directory) as entries:
+                children = list(entries)
+        except OSError:
+            problems.append("capture: cannot read a directory")
+            return
+        for child in children:
+            path = directory / child.name
+            yield path
+            try:
+                inside = child.is_dir(follow_symlinks=False)
+            except OSError:
+                problems.append("capture: cannot read a directory")
+                continue
+            if inside:
+                yield from walk(path)
 
-    contents = (
-        Path(directory) / child
-        for directory, dirs, files in os.walk(root, onerror=scan_error)
-        for child in dirs + files
-    )
-    for path in sorted(contents):
+    for path in sorted(walk(root)):
         name = path.relative_to(root).as_posix()
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             shown = "(a name that is withheld)" if findings(name) else name
