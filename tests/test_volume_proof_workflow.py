@@ -258,7 +258,7 @@ def test_receipt_close_and_audit_before_slow_sweep(tmp_path, monkeypatch, case):
         *prepare_receipt(
             str(path),
             operation_id=operation,
-            owner=OWNED_PROVIDERS[0],
+            owner="akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee",
             sdl_content="profiles: {placement: {probe: {}}}\ndeployment: {app: {probe: {}}}",
         )
     )
@@ -314,7 +314,7 @@ exec(sys.stdin.read())
         run = _shell(
             stub + step["run"],
             CHOICE=OPTIONS[0],
-            AKASH_PROVIDERS=OWNED_PROVIDERS[0],
+            AKASH_PROVIDERS=f"other, {next(iter(OWNED_PROVIDERS))}",
             RUNNER_TEMP=str(tmp_path),
             PYTHON=sys.executable,
             HARNESS=harness,
