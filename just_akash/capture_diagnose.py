@@ -34,7 +34,9 @@ _OVER_BUDGET_WINDOW_S = 180  # the last heartbeat may be at most 3 minutes befor
 
 # Whole words: "pull" a few words before "image" ("Failed to pull and unpack image"), or the
 # ImagePull reasons; "out of memory" as words, so "Layout of memory" is not a memory error.
-_IMAGE_PULL = re.compile(r"\bpull(?:ing|ed)?\b(?:[\s_-]+\w+){0,3}?[\s_-]+image\b|imagepull", re.IGNORECASE)
+_IMAGE_PULL = re.compile(
+    r"\bpull(?:ing|ed)?\b(?:[\s_-]+\w+){0,3}?[\s_-]+image\b|imagepull", re.IGNORECASE
+)
 _OUT_OF_MEMORY = re.compile(r"\bout of memory\b|outofmemory", re.IGNORECASE)
 _UTC = "%Y-%m-%dT%H:%M:%SZ"
 

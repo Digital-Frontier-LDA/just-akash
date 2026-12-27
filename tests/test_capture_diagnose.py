@@ -979,7 +979,9 @@ def test_the_refusal_message_names_no_session() -> None:
 
 
 @pytest.mark.parametrize("line", ["Layout of memory pools", "cudaMemoryPool: about memory layout"])
-def test_a_log_line_that_only_mentions_memory_is_not_memory_full(tmp_path: Path, line: str) -> None:
+def test_a_log_line_that_only_mentions_memory_is_not_memory_full(
+    tmp_path: Path, line: str
+) -> None:
     capture = _copy("engine_not_started", tmp_path)
     log = capture / "artifacts" / "engine.log"
     log.write_text(f"{line}\n" + log.read_text())
@@ -1002,8 +1004,17 @@ def test_a_pull_failure_in_other_words_is_image_pull_failed(tmp_path: Path, note
     capture = _copy("image_missing", tmp_path)
     events = capture / "events.jsonl"
     lines = events.read_text().splitlines()[:2]
-    lines.append(json.dumps({"at": "2026-01-01T00:02:00Z", "type": "Warning", "reason": "Failed",
-                             "note": note, "object": "Pod", "service": "app"}))
+    lines.append(
+        json.dumps(
+            {
+                "at": "2026-01-01T00:02:00Z",
+                "type": "Warning",
+                "reason": "Failed",
+                "note": note,
+                "object": "Pod",
+                "service": "app",
+            }
+        )
+    )
     events.write_text("\n".join(lines) + "\n")
     assert diagnose(capture)["reason_code"] == "IMAGE_PULL_FAILED"
-
