@@ -1,0 +1,217 @@
+name: Volume proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Owned provider alias (in registry order)"
+        type: choice
+        required: true
+        options: [p1, p2, p3, p4, p5]
+
+# Share the wallet lock with smoke and canary. Concurrent transactions race
+# on the account sequence, and cancellation can strand a live deployment.
+concurrency:
+  group: akash-wallet
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 5
+    steps:
+      # Dispatch can target any branch or tag. Compare the full ref so a tag
+      # named after the default branch cannot pass. Reject before requesting
+      # approval, and repeat before checkout in the job with wallet access.
+      - name: Refuse to run from a non-default ref
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/$DEFAULT" ]; then
+            echo "::error::Only the default branch can run this workflow."
+            exit 1
+          fi
+
+      # Referencing a missing environment can create it without protection.
+      # Verify it from a job that never enters it or checks out the repository.
+      - name: Require reviewers and a single default branch policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/environments/volume-proof"
+          gh api "$endpoint" | jq -es '
+            length == 1 and (.[0] |
+              .name == "volume-proof" and
+              .deployment_branch_policy.custom_branch_policies == true and
+              .deployment_branch_policy.protected_branches == false and
+              (.protection_rules |
+                type == "array" and all(.[]; .type | type == "string") and
+                ([.[] | select(.type == "required_reviewers")] |
+                  length == 1 and (.[0].reviewers |
+                    type == "array" and length > 0 and
+                    all(.[];
+                      (.type == "User" or .type == "Team") and
+                      (.reviewer.id | type == "number" and . > 0 and . == floor)
+                    )
+                  )
+                )
+              )
+            )' >/dev/null
+          gh api "$endpoint/deployment-branch-policies" | jq -es --arg branch "$DEFAULT" '
+            length == 1 and ($branch | length > 0) and (.[0] |
+              .total_count == 1 and
+              (.branch_policies | type == "array" and length == 1 and
+                .[0].type == "branch" and .[0].name == $branch)
+            )' >/dev/null
+
+  proof:
+    needs: preflight
+    environment: volume-proof
+    runs-on: ubuntu-latest
+    # A job timeout cancels even the always() cleanup. A step timeout fails
+    # just the proof and leaves time for the sweep. Allow 31 minutes for setup,
+    # 125 for the proof, 20 for cleanup and 1 for the summary, plus headroom.
+    timeout-minutes: 190
+    steps:
+      # A writer can dispatch a branch or tag whose checkout would run its own
+      # local action and CLI with wallet access. Check the full ref before
+      # checkout so even a tag named after the default branch is refused.
+      - name: Refuse to run from a non-default ref
+        timeout-minutes: 1
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/$DEFAULT" ]; then
+            echo "::error::Only the default branch can run this workflow."
+            exit 1
+          fi
+
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        timeout-minutes: 5
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        timeout-minutes: 5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        timeout-minutes: 5
+        run: uv sync --dev
+
+      - name: Install just
+        timeout-minutes: 5
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: just
+
+      - name: Load SOPS secrets
+        timeout-minutes: 5
+        uses: ./.github/actions/sops-env
+        with:
+          age-key: ${{ secrets.SOPS_AGE_KEY }}
+
+      # Assign aliases before filtering so a change in the primary list can
+      # only disable a choice. The CLI enforces its two-hour budget internally.
+      - name: Run one volume proof
+        timeout-minutes: 125
+        env:
+          CHOICE: ${{ inputs.provider }}
+        run: |
+          set -euo pipefail
+          export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 125 * 60 - 240 ))
+          address=$(python3 - <<'PY'
+          import os
+          from just_akash.owned_providers import OWNED_PROVIDERS
+
+          choices = dict(zip(("p1", "p2", "p3", "p4", "p5"), OWNED_PROVIDERS, strict=True))
+          selected = choices.get(os.environ["CHOICE"])
+          primary = {item.strip() for item in os.environ.get("AKASH_PROVIDERS", "").split(",")}
+          if not selected or selected not in primary:
+              raise SystemExit(1)
+          print(selected)
+          PY
+          )
+          touch "$RUNNER_TEMP/proof-started"
+          uv run python -m just_akash.smoke_providers --volume-proof --provider "$address" \
+            --vp-result-file "$RUNNER_TEMP/result.json" >/dev/null 2>&1
+
+      # The proof checks closure on chain in its finally block. After a step
+      # timeout, reap fresh probes under the shared lock with the same audited
+      # destroy path as smoke. The sweep can report failure with a zero exit.
+      - name: Reap any leaked probe
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/proof-started" ] || exit 0
+          export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 20 * 60 - 240 ))
+          failed=0
+          report=$(uv run python -m just_akash.smoke_providers --sweep-only --min-age 0 2>&1) || failed=1
+          case "$report" in
+            *"orphan sweep skipped"*|*"orphan sweep INCOMPLETE"*|*"could NOT be destroyed"*) failed=1 ;;
+            *"orphan sweep: no leaked probes found"*) ;;
+            *)
+              if [[ "$report" =~ orphan\ sweep:\ reaped\ ([0-9]+)/([0-9]+) ]]; then
+                [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] || failed=1
+              else
+                failed=1
+              fi ;;
+          esac
+
+          # A stopped service may be invisible to the sweep. Retry any known
+          # deployment using this job's receipt and the same settlement audit.
+          shopt -s nullglob
+          for receipt in "$RUNNER_TEMP"/just-akash-deployment-receipts/provider-smoke-*.json; do
+            uv run python - "$receipt" >/dev/null 2>&1 <<'PY'
+          import sys
+          from pathlib import Path
+          from just_akash.deployment_receipt import decode_receipt
+          from just_akash.paid_create import verified_cleanup
+
+          path = Path(sys.argv[1])
+          receipt = decode_receipt(path.read_bytes())
+          if receipt["state"] != "create_response_received":
+              raise SystemExit(1)
+          if not verified_cleanup({
+              "receipt_path": path,
+              "dseq": receipt["dseq"],
+              "owner": receipt["expected_owner"],
+              "groups": receipt["group_population"],
+              "credential": receipt.get("credential_binding"),
+          }):
+              raise SystemExit(1)
+          PY
+          done
+          exit "$failed"
+
+      - name: Report result
+        if: always()
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/proof-started" ] || [ -f "$RUNNER_TEMP/result.json" ] || exit 0
+          jq -ers '
+            if length == 1 and (.[0].run_s | type == "number" and . >= 0) then
+              .[0] | (if .verdict == "PASSED" then "PASS" else "FAIL" end) + " \(.run_s)s"
+            else error("Invalid result") end
+          ' "$RUNNER_TEMP/result.json" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
