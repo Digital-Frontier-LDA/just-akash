@@ -5,12 +5,19 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import yaml
 
+from just_akash.deployment_receipt import (
+    mark_create_response_received,
+    mark_submitting,
+    prepare_receipt,
+)
 from just_akash.owned_providers import OWNED_PROVIDERS
+from just_akash.paid_create import receipt_environment
 from just_akash.smoke_providers import VP_RUNTIME_LIMIT_S
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +27,7 @@ ON = DOC.get("on", DOC.get(True))
 PREFLIGHT = DOC["jobs"]["preflight"]
 PROOF = DOC["jobs"]["proof"]
 STEPS = PROOF["steps"]
+PROOF_INDEX = next(i for i, step in enumerate(STEPS) if step["name"] == "Run one volume proof")
 OPTIONS = ON["workflow_dispatch"]["inputs"]["provider"]["options"]
 DEFAULT = "${{ github.event.repository.default_branch }}"
 
@@ -32,7 +40,7 @@ def test_manual_only_with_owner_gate_and_wallet_lock():
     assert PROOF["environment"] == "volume-proof"
     assert DOC["concurrency"] == {"group": "akash-wallet", "cancel-in-progress": False}
     assert DOC["permissions"] == {"contents": "read"}
-    assert "permissions" not in PROOF
+    assert PROOF["permissions"] == PREFLIGHT["permissions"]
     assert "strategy" not in PROOF
 
 
@@ -58,6 +66,12 @@ def test_preflight_has_only_read_token():
     assert check["env"] == {"GH_TOKEN": "${{ github.token }}", "DEFAULT": DEFAULT}
 
 
+def test_paid_job_rechecks_protection_before_checkout_or_secrets():
+    assert STEPS[1] == PREFLIGHT["steps"][1]
+    assert "secrets" not in str(STEPS[:2])
+    assert "if" not in STEPS[2] and "if" not in STEPS[7]
+
+
 def _shell(script, **env):
     return subprocess.run(
         ["bash", "-e", "-c", script],
@@ -68,10 +82,19 @@ def _shell(script, **env):
     )
 
 
+@pytest.mark.parametrize("job", ["preflight", "proof"])
 @pytest.mark.parametrize(
     "case",
     [
         "valid",
+        "mixed-valid",
+        "empty-rule",
+        "empty-type",
+        "unknown-type",
+        "missing-timer",
+        "fractional-timer",
+        "bad-branch-rule",
+        "bad-reviewer-rule",
         "absent",
         "no-rule",
         "no-reviewers",
@@ -88,7 +111,7 @@ def _shell(script, **env):
         "bad-json",
     ],
 )
-def test_preflight_refuses_unverified_environment(case):
+def test_preflight_refuses_unverified_environment(job, case):
     reviewer = {"type": "User", "reviewer": {"id": 1}}
     rule = {"type": "required_reviewers", "reviewers": [reviewer]}
     policy = {"protected_branches": False, "custom_branch_policies": True}
@@ -99,7 +122,22 @@ def test_preflight_refuses_unverified_environment(case):
     }
     branch = {"type": "branch", "name": "trunk"}
     policies = {"total_count": 1, "branch_policies": [branch]}
-    if case == "no-rule":
+    mixed = {
+        "mixed-valid": [
+            {"type": "wait_timer", "wait_timer": 5},
+            {"type": "branch_policy", "id": 2, "node_id": "node"},
+        ],
+        "empty-rule": [{}],
+        "empty-type": [{"type": ""}],
+        "unknown-type": [{"type": "other"}],
+        "missing-timer": [{"type": "wait_timer"}],
+        "fractional-timer": [{"type": "wait_timer", "wait_timer": 1.5}],
+        "bad-branch-rule": [{"type": "branch_policy", "id": False, "node_id": "node"}],
+        "bad-reviewer-rule": [{"type": "required_reviewers", "reviewers": [None]}],
+    }
+    if case in mixed:
+        environment["protection_rules"].extend(mixed[case])
+    elif case == "no-rule":
         environment["protection_rules"] = []
     elif case == "no-reviewers":
         rule["reviewers"] = []
@@ -135,23 +173,31 @@ def test_preflight_refuses_unverified_environment(case):
     }
     """
     result = _shell(
-        stub + PREFLIGHT["steps"][1]["run"],
+        stub + DOC["jobs"][job]["steps"][1]["run"],
         GITHUB_REPOSITORY="test/repo",
         DEFAULT="trunk",
         CASE=case,
         ENVIRONMENT=json.dumps(environment),
         POLICIES="{" if case == "bad-json" else json.dumps(policies),
     )
-    assert (result.returncode == 0) == (case == "valid"), result.stderr
+    assert (result.returncode == 0) == (case in {"valid", "mixed-valid"}), result.stderr
 
 
 def test_smoke_action_pins_and_sops_before_proof():
     smoke = yaml.safe_load((WORKFLOWS / "provider-smoke.yml").read_text(encoding="utf-8"))
     setup = smoke["jobs"]["smoke"]["steps"][1:7]
-    assert [s.get("uses") for s in STEPS[1:7]] == [s.get("uses") for s in setup]
-    assert STEPS[6]["uses"] == "./.github/actions/sops-env"
-    assert STEPS[6]["with"] == setup[-1]["with"]
-    assert all("uses" not in step for step in STEPS[7:])
+    assert [s.get("uses") for s in STEPS[2:8]] == [s.get("uses") for s in setup]
+    assert STEPS[7]["uses"] == "./.github/actions/sops-env"
+    assert STEPS[7]["with"] == setup[-1]["with"]
+    assert all("uses" not in step for step in STEPS[8:])
+
+
+def test_provider_env_only_emits_fixed_aliases():
+    # Runner headers include env values before the shell starts.
+    mapping = " || ".join(f"inputs.provider == '{alias}' && '{alias}'" for alias in OPTIONS)
+    assert STEPS[PROOF_INDEX]["env"] == {"CHOICE": "${{ " + mapping + " || '' }}"}
+    assert str(DOC).count("inputs.provider") == len(OPTIONS)
+    assert "github.event.inputs" not in str(DOC)
 
 
 def test_fixed_owned_choices_and_single_proof(tmp_path):
@@ -159,7 +205,6 @@ def test_fixed_owned_choices_and_single_proof(tmp_path):
     assert list(inputs) == ["provider"]
     assert inputs["provider"]["type"] == "choice" and inputs["provider"]["required"] is True
     assert [f"p{i}" for i in range(1, len(OWNED_PROVIDERS) + 1)] == OPTIONS
-    assert STEPS[7]["env"] == {"CHOICE": "${{ inputs.provider }}"}
     stub = """
     uv() {
       command="run python -m just_akash.smoke_providers --volume-proof"
@@ -176,12 +221,13 @@ def test_fixed_owned_choices_and_single_proof(tmp_path):
             (alias, f"other, {address} ", True),
             (alias, "other", False),
             (alias, "", False),
+            ("", address, False),
             (address, address, False),
             ("p0", address, False),
         ]:
             calls.write_text("")
             result = _shell(
-                stub + STEPS[7]["run"],
+                stub + STEPS[PROOF_INDEX]["run"],
                 CHOICE=choice,
                 AKASH_PROVIDERS=configured,
                 AKASH_PROVIDERS_BACKUP=address,
@@ -194,16 +240,95 @@ def test_fixed_owned_choices_and_single_proof(tmp_path):
 
 
 def test_step_budgets_and_unconditional_verified_sweep():
-    proof, cleanup, summary = STEPS[7:]
+    proof, receipt, sweep, summary = STEPS[PROOF_INDEX:]
     assert "if" not in proof
     assert VP_RUNTIME_LIMIT_S == 7200 and proof["timeout-minutes"] == 125
     assert PROOF["timeout-minutes"] >= sum(s["timeout-minutes"] for s in STEPS) + 5
-    assert cleanup["if"] == summary["if"] == "always()"
-    assert cleanup["timeout-minutes"] == 20
-    assert "just_akash.smoke_providers --sweep-only --min-age 0" in cleanup["run"]
-    assert "verified_cleanup(" in cleanup["run"]
-    for step in (proof, cleanup):
+    assert receipt["if"] == sweep["if"] == summary["if"] == "always()"
+    assert receipt["timeout-minutes"] == sweep["timeout-minutes"] == 20
+    for step in (proof, receipt, sweep):
         assert f"+ {step['timeout-minutes']} * 60 - 240" in step["run"]
+
+
+@pytest.mark.parametrize("case", ["stopped", "failed-audit", "submitting"])
+def test_receipt_close_and_audit_before_slow_sweep(tmp_path, monkeypatch, case):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    path, operation, _ = receipt_environment("provider-smoke", unique=True)
+    submitting = mark_submitting(
+        *prepare_receipt(
+            str(path),
+            operation_id=operation,
+            owner=OWNED_PROVIDERS[0],
+            sdl_content="profiles: {placement: {probe: {}}}\ndeployment: {app: {probe: {}}}",
+        )
+    )
+    if case != "submitting":
+        mark_create_response_received(*submitting, dseq="42", deployment_response={})
+
+    # Run the workflow's stdin script with the real receipt decoder, verified_cleanup
+    # and robust_destroy. Replace the external readers, credential lookup and close.
+    harness = """
+import os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+from just_akash import _e2e, chain, wallet_pool
+
+root = Path(os.environ["RUNNER_TEMP"])
+time.time = lambda: int((root / "now").read_text())
+time.sleep = lambda seconds: None
+def record(action, dseq):
+    with (root / "calls").open("a") as log:
+        print(action, dseq, os.environ["OWNER_LOOKUP_STEP_DEADLINE_AT"], file=log)
+    print(action, dseq)
+def audit(dseq, owner, *args, **kwargs):
+    record("audit", dseq)
+    (root / "now").write_text("1100")
+    return {"closed": os.environ["CASE"] == "stopped"}
+client = SimpleNamespace(close_deployment=lambda dseq: record("destroy", dseq))
+chain.corroborated_deployment_group_population = lambda owner, dseq, groups: groups
+wallet_pool.configured_api_keys = lambda: []
+_e2e._select_owner_credential = lambda *args, **kwargs: (client, None)
+_e2e.closure_verdict = audit
+exec(sys.stdin.read())
+"""
+    # A stopped deployment is invisible even after a 17-minute scan.
+    stub = """
+    date() { cat "$RUNNER_TEMP/now"; }
+    uv() {
+      if [ "$3" = "-" ]; then
+        "$PYTHON" -c "$HARNESS" "$4"
+      elif [ "$5" = "--volume-proof" ]; then
+        [ -f "$RUNNER_TEMP/proof-started" ] && echo started >> "$RUNNER_TEMP/calls"
+        return 1
+      else
+        [ "$*" = "run python -m just_akash.smoke_providers --sweep-only --min-age 0" ] || return 1
+        echo $(( $(date +%s) + 17 * 60 )) > "$RUNNER_TEMP/now"
+        echo "sweep $OWNER_LOOKUP_STEP_DEADLINE_AT" >> "$RUNNER_TEMP/calls"
+        echo "orphan sweep: no leaked probes found"
+      fi
+    }
+    """
+    (tmp_path / "now").write_text("1000")
+    results = []
+    for step in STEPS[PROOF_INDEX:-1]:
+        run = _shell(
+            stub + step["run"],
+            CHOICE=OPTIONS[0],
+            AKASH_PROVIDERS=OWNED_PROVIDERS[0],
+            RUNNER_TEMP=str(tmp_path),
+            PYTHON=sys.executable,
+            HARNESS=harness,
+            CASE=case,
+        )
+        assert not (run.stdout or run.stderr)
+        results.append(run.returncode == 0)
+    expected = ["started"]
+    if case != "submitting":
+        expected.extend(["destroy 42 1960", "audit 42 1960"])
+    expected.append("sweep 1960" if case == "submitting" else "sweep 2060")
+    assert (tmp_path / "calls").read_text().splitlines() == expected
+    assert results == [False, case == "stopped", True]
+    assert path.exists() == (case != "stopped")
 
 
 @pytest.mark.parametrize(
@@ -224,7 +349,7 @@ def test_sweep_cannot_hide_a_failed_audit(tmp_path, message, ok):
       echo "$MESSAGE"
     }
     """
-    result = _shell(stub + STEPS[8]["run"], RUNNER_TEMP=str(tmp_path), MESSAGE=message)
+    result = _shell(stub + STEPS[-2]["run"], RUNNER_TEMP=str(tmp_path), MESSAGE=message)
     assert (result.returncode == 0) == ok
     assert message not in result.stdout + result.stderr
 
