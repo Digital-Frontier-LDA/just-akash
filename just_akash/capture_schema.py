@@ -291,7 +291,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "key",
         re.compile(
-            r"(?<![A-Za-z0-9+])(?=[A-Za-z+]*[0-9])(?=[a-z0-9+]*[A-Z])(?=[A-Z0-9+]*[a-z])"
+            r"(?<!sha256:)(?<![A-Za-z0-9+])(?=[A-Za-z+]*[0-9])(?=[a-z0-9+]*[A-Z])(?=[A-Z0-9+]*[a-z])"
             r"[A-Za-z0-9+]{32,}"
         ),
     ),
@@ -397,7 +397,10 @@ def _every_pair(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _parse(text: str, where: str, problems: list[str]) -> Any:
     """The JSON value, or None after noting the problem."""
     try:
-        value = json.loads(text, parse_constant=_refuse_constant)
+        value = json.loads(text, parse_constant=_refuse_constant, object_pairs_hook=_every_pair)
+    except _RepeatedName:
+        problems.append(f"{where}: a JSON member name is repeated")
+        return None
     except (ValueError, RecursionError):
         problems.append(f"{where}: not valid JSON")
         return None
