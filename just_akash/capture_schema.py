@@ -14,6 +14,7 @@ and the rule, never the value.
 import ipaddress
 import json
 import math
+import os
 import re
 from collections.abc import Iterator
 from datetime import datetime
@@ -261,18 +262,16 @@ SIGNAL_FILES: dict[str, tuple[str, ...]] = {
 # ── the scan ────────────────────────────────────────────────────────────────
 # A match may start after a JSON escape: in `\nsk-...` the letter n is not part of the word.
 _START = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))"
+_PREFIXED_KEY = re.compile(
+    _START
+    + r"(?:sk|pk|rk|gh[opsur]|github_pat|hf|glpat|xox[abeprs]|nvapi)"
+    + r"[-_]([A-Za-z0-9_-]{16,})"
+)
+_NOT_CHECKSUM = r"(?!(?<=sha256:)[0-9A-Fa-f]{64}(?![A-Za-z0-9+]))"
 _LOCAL = r"(?!\[redacted:|localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|\[::1?\])"
 _TLD = "com|net|org|io|dev|ai|app|cloud|co|eu|pt|xyz|internal|network|lan|cluster\\.local"
 _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY")),
-    (
-        "key",
-        re.compile(
-            _START
-            + r"(?:sk|pk|rk|gh[opsur]|github_pat|hf|glpat|xox[abeprs]|nvapi)"
-            + r"[-_](?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{16,}"
-        ),
-    ),
     ("key", re.compile(r"AKIA[0-9A-Z]{16}|AGE-SECRET-KEY-1[0-9A-Z]{10,}")),
     ("key", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     ("key", re.compile(r"(?i)bearer\s+[A-Za-z0-9+/_.=-]{16,}")),
@@ -291,12 +290,13 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "key",
         re.compile(
-            r"(?<![A-Za-z0-9+])(?!(?<=sha256:)[0-9A-Fa-f]{64}(?![A-Za-z0-9+]))"
-            r"(?=[A-Za-z+]*[0-9])(?=[a-z0-9+]*[A-Z])(?=[A-Z0-9+]*[a-z])"
+            r"(?<![A-Za-z0-9+])"
+            + _NOT_CHECKSUM
+            + r"(?=[A-Za-z+]*[0-9])(?=[a-z0-9+]*[A-Z])(?=[A-Z0-9+]*[a-z])"
             r"[A-Za-z0-9+]{32,}"
         ),
     ),
-    ("key", re.compile(r"(?<!sha256:)(?<![A-Za-z0-9])[0-9A-Fa-f]{48,}")),
+    ("key", re.compile(r"(?<![A-Za-z0-9])" + _NOT_CHECKSUM + r"[0-9A-Fa-f]{48,}")),
     ("address", re.compile(r"akash(?:valoper|pub)?1[0-9a-z]{20,}")),
     ("host", re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]+://" + _LOCAL + r"[^\s/\"']+")),
     (
@@ -327,6 +327,9 @@ def _is_ip(text: str) -> bool:
 def findings(text: str) -> set[str]:
     """The kinds of unredacted value in ``text``: key, address, host, ip."""
     found = {kind for kind, pattern in _PATTERNS if pattern.search(text)}
+    # Consume the whole run before checking for a digit so nested prefixes never rescan it.
+    if any(re.search(r"[0-9]", match[1]) for match in _PREFIXED_KEY.finditer(text)):
+        found.add("key")
     if any(_is_ip(match.group()) for match in _IP_LIKE.finditer(text)):
         found.add("ip")
     return found
@@ -404,6 +407,9 @@ def _parse(text: str, where: str, problems: list[str]) -> Any:
         return None
     except (ValueError, RecursionError):
         problems.append(f"{where}: not valid JSON")
+        return None
+    if any(re.search(r"[\ud800-\udfff]", string) for string in _strings(value)):
+        problems.append(f"{where}: invalid Unicode in JSON string")
         return None
     if value is None:
         problems.append(f"{where}: must be an object")
@@ -560,7 +566,16 @@ def validate(folder: str | Path) -> list[str]:
         return ["capture: not a folder"]
     problems: list[str] = []
     paths: dict[str, Path] = {}
-    for path in sorted(root.rglob("*")):
+
+    def scan_error(_error: OSError) -> None:
+        problems.append("capture: cannot read a directory")
+
+    contents = (
+        Path(directory) / child
+        for directory, dirs, files in os.walk(root, onerror=scan_error)
+        for child in dirs + files
+    )
+    for path in sorted(contents):
         name = path.relative_to(root).as_posix()
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             shown = "(a name that is withheld)" if findings(name) else name
