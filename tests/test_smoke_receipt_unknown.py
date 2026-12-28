@@ -7,6 +7,8 @@ nothing here can create, fund or close a deployment.
 
 from __future__ import annotations
 
+import json
+import signal
 import subprocess
 import sys
 import time
@@ -16,7 +18,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from just_akash import _confidential
+from just_akash import _confidential, _e2e
 from just_akash import smoke_providers as sp
 
 OWNER = "akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"
@@ -151,6 +153,49 @@ def test_an_interrupted_deploy_reports_a_failed_cleanup_and_still_raises(receipt
     assert "interrupted deploy: RuntimeError: census unavailable" in out and OPERATION in out
 
 
+def test_exception_during_guard_entry_restores_signal_handling(monkeypatch):
+    monkeypatch.setattr(_e2e, "_HANDLER_RUNNING", False)
+    monkeypatch.setattr(_e2e, "_REGISTERED_DSEQ_REFS", [])
+    guard = _e2e.guard_repeated_signals
+
+    def interrupt_after_assignment(frame, event, arg):
+        if frame.f_code is not guard.__wrapped__.__code__:
+            return None
+        if event == "line" and _e2e._HANDLER_RUNNING:
+            raise RuntimeError("guard entry interrupted")
+        return interrupt_after_assignment
+
+    previous = sys.gettrace()
+    try:
+        sys.settrace(interrupt_after_assignment)
+        with pytest.raises(RuntimeError, match="guard entry"), guard(KeyboardInterrupt()):
+            pytest.fail("the interruption must precede entry")
+    finally:
+        sys.settrace(previous)
+    with pytest.raises(SystemExit) as stopped:
+        _e2e._signal_handler(signal.SIGINT, None)
+    assert stopped.value.code == 130
+
+
+def test_second_signal_during_failed_reconciliation_keeps_receipt(receipt, capsys, monkeypatch):
+    monkeypatch.setattr(_e2e, "_REGISTERED_DSEQ_REFS", [])
+
+    def fail_reconciliation(*args, **kwargs):
+        _e2e._signal_handler(signal.SIGTERM, None)
+        raise RuntimeError("reconciliation failed")
+
+    _interrupted(
+        receipt,
+        receipt_identity={"return_value": _submitting()},
+        reconcile_receipt={"side_effect": fail_reconciliation},
+    )
+    assert receipt.exists()
+    assert "interrupted deploy: RuntimeError: reconciliation failed" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as stopped:
+        _e2e._signal_handler(signal.SIGINT, None)
+    assert stopped.value.code == 130
+
+
 def test_an_interrupted_cleanup_missing_a_file_is_reported(receipt, capsys):
     known = ({"expected_owner": OWNER, "group_population": [], "state": "x"}, "123")
     _interrupted(
@@ -192,6 +237,164 @@ deployment:
 """
 NO_BID_LINE = "NO BID FROM 1 allowlisted provider(s)"
 AUTH = "API Error (401): Invalid API key"
+
+
+@pytest.fixture
+def interrupted_proof(tmp_path, monkeypatch):
+    from just_akash import paid_create
+    from just_akash.deployment_receipt import (
+        mark_create_response_received,
+        mark_submitting,
+        prepare_receipt,
+    )
+
+    dseq = str(time.time_ns())
+    result = tmp_path / "result.json"
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setattr(_e2e, "_REGISTERED_DSEQ_REFS", [])
+    monkeypatch.setattr(_e2e, "_SIGNAL_HANDLERS_INSTALLED", True)
+    monkeypatch.setattr(sp, "_vp_close_on_chain", lambda _: "closed")
+    monkeypatch.setattr(sp, "_wait_ready", lambda *a, **kw: False)
+    destroy = Mock(return_value=True)
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+    monkeypatch.setattr(_e2e, "robust_destroy", destroy)
+
+    def create(command, **kwargs):
+        args = dict(zip(command, command[1:], strict=False))
+        prepared = prepare_receipt(
+            args["--receipt-path"],
+            operation_id=args["--receipt-operation-id"],
+            owner=OWNER,
+            sdl_content=STAMPED_SDL,
+        )
+        submitting = mark_submitting(*prepared)
+        mark_create_response_received(*submitting, dseq=dseq, deployment_response={})
+        return _completed(returncode=0)
+
+    child = Mock(side_effect=create)
+    monkeypatch.setattr(sp, "_run", child)
+
+    def run():
+        child.reset_mock()
+        destroy.reset_mock()
+        with pytest.raises(SystemExit) as stopped:
+            sp.volume_proof("target", {"baseline": "sdl"}, "", str(result))
+        assert stopped.value.code == 130
+        assert not _e2e._HANDLER_RUNNING
+        child.assert_called_once()
+        destroy.assert_called_once()
+        assert destroy.call_args.args == (dseq,)
+        assert destroy.call_args.kwargs["owner"] == OWNER
+        assert destroy.call_args.kwargs["groups"]
+        assert json.loads(result.read_text())["verdict"] == "FAILED"
+
+    return run, child
+
+
+def test_interrupt_during_receipt_read_closes_created_deployment(interrupted_proof, monkeypatch):
+    from just_akash import paid_create
+
+    run, _ = interrupted_proof
+    decode = paid_create.decode_receipt
+
+    def interrupt_once(payload):
+        monkeypatch.setattr(paid_create, "decode_receipt", decode)
+        _e2e._signal_handler(signal.SIGTERM, None)
+
+    monkeypatch.setattr(paid_create, "decode_receipt", interrupt_once)
+    run()
+
+
+@pytest.mark.parametrize(
+    "step", ["guard_repeated_signals", "receipt_identity", "verified_cleanup"]
+)
+def test_second_signal_during_recovery_closes_deployment(interrupted_proof, monkeypatch, step):
+    run, child = interrupted_proof
+    create = child.side_effect
+    recover = getattr(sp, step)
+    completed = False
+
+    def interrupt_after_create(*args, **kwargs):
+        create(*args, **kwargs)
+        _e2e._signal_handler(signal.SIGINT, None)
+
+    def interrupt_during_recovery(*args, **kwargs):
+        # At guard_repeated_signals the first handler has already unwound,
+        # but the recovery context manager has not even been constructed.
+        nonlocal completed
+        # A retry in the caller's finally must not count as finishing recovery.
+        monkeypatch.setattr(sp, step, recover)
+        _e2e._signal_handler(signal.SIGTERM, None)
+        result = recover(*args, **kwargs)
+        completed = True
+        return result
+
+    child.side_effect = interrupt_after_create
+    monkeypatch.setattr(sp, step, interrupt_during_recovery)
+    run()
+    assert completed
+
+
+def test_pending_alarm_during_interrupt_recovery_closes_deployment(interrupted_proof, monkeypatch):
+    run, child = interrupted_proof
+    create = child.side_effect
+    identity = sp.receipt_identity
+    recovered = False
+
+    def interrupt_after_create(*args, **kwargs):
+        create(*args, **kwargs)
+        assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+        _e2e._signal_handler(signal.SIGINT, None)
+
+    def read_receipt(*args, **kwargs):
+        nonlocal recovered
+        # Deliver the proof deadline at the read only if it is still armed.
+        if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+            handler = signal.getsignal(signal.SIGALRM)
+            assert callable(handler)
+            handler(signal.SIGALRM, None)
+        receipt = identity(*args, **kwargs)
+        recovered = True
+        return receipt
+
+    child.side_effect = interrupt_after_create
+    monkeypatch.setattr(sp, "receipt_identity", read_receipt)
+    run()
+    assert recovered
+
+
+def test_interrupt_at_each_step_before_registration_closes_created_deployment(interrupted_proof):
+    # Record the executed steps without pinning line numbers. Replay each interruption
+    # separately, including the last line before cleanup can see the DSEQ.
+    run, child = interrupted_proof
+
+    def trace_steps(steps, target=None):
+        def trace(frame, event, arg):
+            if frame.f_code is not sp._deploy.__code__:
+                return None
+            if event == "line" and child.called and not frame.f_locals["dseq_ref"]["dseq"]:
+                steps.append(frame.f_lineno)
+                if len(steps) == target:
+                    _e2e._signal_handler(signal.SIGINT, None)
+            return trace
+
+        return trace
+
+    previous = sys.gettrace()
+    try:
+        steps = []
+        sys.settrace(trace_steps(steps))
+        ref = {"dseq": None}
+        assert sp._deploy("sdl", "target", ref)[1] == "ok"
+        assert sp.verified_cleanup(ref)
+        assert steps
+        for target in range(1, len(steps) + 1):
+            replay = []
+            sys.settrace(trace_steps(replay, target))
+            run()
+            assert replay == steps[:target]
+    finally:
+        sys.settrace(previous)
 
 
 def _refused(operation_id: str, error: str) -> str:
