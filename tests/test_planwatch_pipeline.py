@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from http.client import HTTPMessage
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -33,8 +34,8 @@ def listing(*names):
     return [{"type": "dir", "name": name} for name in names]
 
 
-class Fetch(unittest.TestCase):
-    def fetch(self, entries, replies=None, previous=None, token="fixture"):
+class FetchHarness(unittest.TestCase):
+    def fetch(self, entries, replies=None, previous=None, token: str | None = "fixture"):
         responses = {LIST: entries, **(replies or {})}
         self.calls = []
 
@@ -53,9 +54,9 @@ class Fetch(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             args = [str(FETCH)]
-            if previous:
+            if previous is not None:
                 feed = Path(tmp) / "previous.prom"
-                feed.write_text(planwatch.render_exposition(previous, 1, 2))
+                feed.write_text(previous)
                 args.extend(["--previous", str(feed)])
             with (
                 patch.dict(os.environ, env, clear=True),
@@ -69,6 +70,8 @@ class Fetch(unittest.TestCase):
                 runpy.run_path(str(FETCH), run_name="__main__")
         self.rc, self.out, self.err = result.exception.code, out.getvalue(), err.getvalue()
 
+
+class Fetch(FetchHarness):
     def assert_failed(self):
         self.assertNotEqual(self.rc, 0, self.out)
         self.assertEqual(self.out, "")
@@ -83,10 +86,10 @@ class Fetch(unittest.TestCase):
     def test_rate_limit_must_not_publish_the_older_prefix(self):
         older = [f"v0.{minor}.0" for minor in range(24, 31)]
         newer = ["v0.32.0", "v1.0.0", "v2.2.0", "v2.3.0", "v2.4.0", "v2.4.1"]
-        replies = {lookup(name): COMMIT for name in older}
+        replies: dict[str, list | HTTPError] = {lookup(name): COMMIT for name in older}
         for name in newer:
             url = lookup(name)
-            replies[url] = HTTPError(url, 403, "rate limit exceeded", {}, None)
+            replies[url] = HTTPError(url, 403, "rate limit exceeded", HTTPMessage(), None)
         self.fetch(listing(*older, *newer), replies)
         self.assertIn(lookup("v0.32.0"), self.calls)
         self.assert_failed()
@@ -121,7 +124,7 @@ class Fetch(unittest.TestCase):
     def test_previous_feed_limits_mainnet_lookups_in_numeric_order(self):
         entries = listing("v0.32.0", "v2.8.0", "v2.9.0", "v2.10.0")
         replies = {lookup(entry["name"]): COMMIT for entry in entries}
-        self.fetch(entries, replies, previous="v2.9.0")
+        self.fetch(entries, replies, previous=planwatch.render_exposition("v2.9.0", 1, 2))
         self.assertEqual(self.rc, 0, self.err)
         self.assertEqual(self.calls, [LIST, lookup("v2.9.0"), lookup("v2.10.0")])
         self.assertEqual(set(json.loads(self.out)), {"v2.9.0", "v2.10.0"})
@@ -152,7 +155,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("if-no-files-found: error", WORKFLOW)
 
 
-class Publish(unittest.TestCase):
+class Publish(FetchHarness):
     def setUp(self):
         self.current = planwatch.render_exposition("v2.10.0", 1, 2)
 
@@ -198,6 +201,31 @@ class Publish(unittest.TestCase):
             self.writes = re.findall(r"^-C \S+ (add|commit|push) ", log.read_text(), re.M)
             self.current = current.read_text()
             return result
+
+    def test_previous_no_plan_feed_recovers_after_a_good_fetch(self):
+        self.current = planwatch.render_exposition(None, None, 2)
+        replies = {lookup("v2.9.0"): COMMIT, lookup("v2.10.0"): COMMIT}
+        self.fetch(listing("v2.9.0", "v2.10.0"), replies, previous=self.current)
+        self.assertEqual(self.rc, 0, self.err)
+        self.assertEqual(self.calls, [LIST, *replies])
+
+        plans = json.loads(self.out)
+        name = planwatch.newest_plan(plans)
+        self.assertEqual(name, "v2.10.0")
+        candidate = planwatch.render_exposition(name, plans[name], 3)
+        result = self.publish(candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.writes, ["add", "commit", "push"])
+        self.assertEqual(self.current, candidate)
+
+    def test_malformed_previous_feed_blocks_publication(self):
+        candidate = self.current
+        no_plan = planwatch.render_exposition(None, None, 2)
+        for broken in ("", "akashnet_upgrade_plan_watch_up 0\n", no_plan + "garbage\n"):
+            with self.subTest(previous=broken):
+                self.current = broken
+                self.assertNotEqual(self.publish(candidate).returncode, 0)
+                self.assertEqual(self.writes, [])
 
     def test_missing_or_empty_is_a_failure(self):
         for candidate in (None, ""):
