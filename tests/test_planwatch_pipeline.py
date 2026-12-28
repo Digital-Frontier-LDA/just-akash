@@ -153,12 +153,14 @@ class Workflow(unittest.TestCase):
 
 
 class Publish(unittest.TestCase):
+    def setUp(self):
+        self.current = planwatch.render_exposition("v2.10.0", 1, 2)
+
     def test_pure_numeric_comparison(self):
         self.assertTrue(planwatch.should_publish(None, "v2.9.0"))
         self.assertTrue(planwatch.should_publish("v2.9.0", "v2.10.0"))
-        self.assertFalse(planwatch.should_publish("v2.10.0", "v2.10.0"))
-        with self.assertRaises(ValueError):
-            planwatch.should_publish("v2.10.0", "v2.9.0")
+        self.assertTrue(planwatch.should_publish("v2.10.0", "v2.10.0"))
+        self.assertFalse(planwatch.should_publish("v2.10.0", "v2.9.0"))
 
     def publish(self, candidate):
         # Supply the current branch at worktree creation and intercept every Git command.
@@ -168,7 +170,11 @@ class Publish(unittest.TestCase):
           case "$1 $2" in
             "ls-remote --heads") echo telemetry ;;
             "worktree add") cp "$TMPDIR/current" "$4/upgrade-plan-metrics.prom" ;;
-            "-C "*) if [ "$3" = diff ]; then return 1; fi ;;
+            "-C "*)
+              case "$3" in
+                diff) cmp -s "$TMPDIR/current" "$2/upgrade-plan-metrics.prom" ;;
+                push) cp "$2/upgrade-plan-metrics.prom" "$TMPDIR/current" ;;
+              esac ;;
           esac
         }
         source "$1"
@@ -177,7 +183,8 @@ class Publish(unittest.TestCase):
             src = Path(tmp) / "candidate"
             if candidate is not None:
                 src.write_text(candidate)
-            (Path(tmp) / "current").write_text(planwatch.render_exposition("v2.10.0", 1, 2))
+            current = Path(tmp) / "current"
+            current.write_text(self.current)
             log = Path(tmp) / "calls"
             log.touch()
             result = subprocess.run(
@@ -189,6 +196,7 @@ class Publish(unittest.TestCase):
                 timeout=15,
             )
             self.writes = re.findall(r"^-C \S+ (add|commit|push) ", log.read_text(), re.M)
+            self.current = current.read_text()
             return result
 
     def test_missing_or_empty_is_a_failure(self):
@@ -204,10 +212,18 @@ class Publish(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.writes, [])
 
-    def test_same_plan_new_timestamp_is_success_without_commit(self):
-        result = self.publish(planwatch.render_exposition("v2.10.0", 1, 3))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.writes, [])
+    def test_two_successful_runs_publish_fresh_timestamps_for_the_same_plan(self):
+        published = []
+        for now in (1800000000, 1800001800):
+            candidate = planwatch.render_exposition("v2.11.0", 1, now)
+            result = self.publish(candidate)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.writes, ["add", "commit", "push"])
+            self.assertEqual(self.current, candidate)
+            metric = "akashnet_upgrade_plan_watch_published_at_seconds "
+            line = next(s for s in self.current.splitlines() if s.startswith(metric))
+            published.append(int(line.removeprefix(metric)))
+        self.assertGreater(published[1], published[0])
 
     def test_newer_plan_reaches_publication(self):
         result = self.publish(planwatch.render_exposition("v2.11.0", 1, 3))
