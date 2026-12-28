@@ -555,6 +555,82 @@ def _diagnose_exec_failure(dseq: str) -> None:
             log_info(f"DIAG {name} probe raised ({type(e).__name__}: {e}) — continuing")
 
 
+# Step 6's SSH cross-check reaches the lease's OWN sshd, which the SDL
+# (sdl/cpu-backtest-ssh.yaml) starts only after `apt-get install openssh-server`
+# has finished. The readiness gate proves the LEASE is ready, not that sshd is.
+# On a fast provider the single 15 s attempt landed while the install was still
+# running: the provider's port answered and dropped the connection ("Connection
+# closed by <host> port <port>", rc=255; just-akash#580 on onidc, 2026-12-28),
+# and the step failed with a working lease.
+#
+# ⛔ ONLY THE CONNECTION STAGE IS RETRIED, and only for a bounded time. An answer
+# is judged on the first try: an auth refusal ("Permission denied"), a non-255
+# exit, or the wrong file content fails the step at once. The exec budget of
+# #391 is untouched. This waits for a daemon to start; it does not retry a
+# verdict.
+SSH_READY_DEADLINE_S = 120.0
+SSH_READY_INTERVAL_S = 5.0
+SSH_ATTEMPT_TIMEOUT_S = 15
+
+#: ssh's messages for "nothing is answering on that port yet".
+_SSH_NOT_LISTENING = re.compile(
+    r"Connection (?:closed|refused|reset)|kex_exchange_identification"
+    r"|Connection timed out|No route to host"
+)
+
+
+def _ssh_not_listening_yet(returncode: int, stderr: str | None) -> bool:
+    """Whether an ssh failure is the connection stage (sshd not up yet), not an answer."""
+    text = stderr or ""
+    return (
+        returncode == 255
+        and "Permission denied" not in text
+        and _SSH_NOT_LISTENING.search(text) is not None
+    )
+
+
+def _ssh_until_listening(
+    cmd: list[str],
+    *,
+    deadline_s: float = SSH_READY_DEADLINE_S,
+    interval_s: float = SSH_READY_INTERVAL_S,
+    attempt_timeout_s: float = SSH_ATTEMPT_TIMEOUT_S,
+    _run=subprocess.run,
+    _sleep=time.sleep,
+    _clock=time.monotonic,
+) -> tuple[subprocess.CompletedProcess | None, int, float]:
+    """Run ``cmd`` until sshd answers, or until ``deadline_s`` has passed.
+
+    Returns ``(result, attempts, elapsed_s)``. ``result`` is the last completed
+    attempt, or None when the last attempt timed out. The loop stops at the first
+    attempt that is not a connection-stage failure (see ``_ssh_not_listening_yet``),
+    so a refusal or a wrong answer is returned for judging without a retry. A
+    per-attempt timeout is retried like a dropped connection. The last attempt
+    starts no later than ``deadline_s`` after the first.
+    """
+    start = _clock()
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            result = _run(cmd, capture_output=True, text=True, timeout=attempt_timeout_s)
+        except subprocess.TimeoutExpired:
+            result = None
+            reason = f"attempt timed out after {attempt_timeout_s}s"
+        else:
+            if not _ssh_not_listening_yet(result.returncode, result.stderr):
+                return result, attempts, _clock() - start
+            reason = ((result.stderr or "").strip().splitlines() or ["(no stderr)"])[-1][:160]
+        elapsed = _clock() - start
+        if elapsed + interval_s > deadline_s:
+            return result, attempts, elapsed
+        log_info(
+            f"SSH not answering yet (attempt {attempts}, {elapsed:.1f}s of "
+            f"{deadline_s:.0f}s): {reason} — retrying in {interval_s:.0f}s"
+        )
+        _sleep(interval_s)
+
+
 def main():
     failures = []
     dseq_ref: dict = {"dseq": None}
@@ -1043,33 +1119,31 @@ def main():
                     f"root@{ssh_host}",
                     f"cat {remote_path}",
                 ]
-                try:
-                    xr = subprocess.run(
-                        verify_cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=15,
-                    )
-                    if (
-                        xr.returncode == 0
-                        and "injected_value" in xr.stdout
-                        and "second_value" in xr.stdout
-                    ):
-                        log_pass(
-                            "SSH cross-check: file content matches — lease-shell inject is real"
-                        )
-                    else:
-                        # stdout folded INTO the failure, not a following log_info:
-                        # one line carries the whole verdict, and a truncating helper
-                        # cannot drop the evidence separately from the message.
-                        log_fail(
-                            f"SSH cross-check failed (rc={xr.returncode}):"
-                            f"\nstdout: {xr.stdout[:200]!r}\nstderr: {xr.stderr!r}"
-                        )
-                        failures.append("ssh_crosscheck_failed")
-                except subprocess.TimeoutExpired:
-                    log_fail("SSH cross-check timed out")
+                # Waits for the lease's sshd to start listening, never retries an
+                # answer (see _ssh_until_listening).
+                xr, ssh_attempts, ssh_waited = _ssh_until_listening(verify_cmd)
+                ssh_tries = f"attempts={ssh_attempts} waited={ssh_waited:.1f}s"
+                if xr is None:
+                    log_fail(f"SSH cross-check timed out ({ssh_tries})")
                     failures.append("ssh_crosscheck_timeout")
+                elif (
+                    xr.returncode == 0
+                    and "injected_value" in xr.stdout
+                    and "second_value" in xr.stdout
+                ):
+                    log_pass(
+                        "SSH cross-check: file content matches — lease-shell inject is real"
+                        f" ({ssh_tries})"
+                    )
+                else:
+                    # stdout folded INTO the failure, not a following log_info:
+                    # one line carries the whole verdict, and a truncating helper
+                    # cannot drop the evidence separately from the message.
+                    log_fail(
+                        f"SSH cross-check failed (rc={xr.returncode}, {ssh_tries}):"
+                        f"\nstdout: {xr.stdout[:200]!r}\nstderr: {xr.stderr!r}"
+                    )
+                    failures.append("ssh_crosscheck_failed")
 
     except ProviderLatencyTimeout as e:
         # #391 / D-20261223-099: a spent budget is a MEASURED OUTCOME — the provider
