@@ -153,6 +153,25 @@ def test_an_interrupted_deploy_reports_a_failed_cleanup_and_still_raises(receipt
     assert "interrupted deploy: RuntimeError: census unavailable" in out and OPERATION in out
 
 
+def test_second_signal_during_failed_reconciliation_keeps_receipt(receipt, capsys, monkeypatch):
+    monkeypatch.setattr(_e2e, "_REGISTERED_DSEQ_REFS", [])
+
+    def fail_reconciliation(*args, **kwargs):
+        _e2e._signal_handler(signal.SIGTERM, None)
+        raise RuntimeError("reconciliation failed")
+
+    _interrupted(
+        receipt,
+        receipt_identity={"return_value": _submitting()},
+        reconcile_receipt={"side_effect": fail_reconciliation},
+    )
+    assert receipt.exists()
+    assert "interrupted deploy: RuntimeError: reconciliation failed" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as stopped:
+        _e2e._signal_handler(signal.SIGINT, None)
+    assert stopped.value.code == 130
+
+
 def test_an_interrupted_cleanup_missing_a_file_is_reported(receipt, capsys):
     known = ({"expected_owner": OWNER, "group_population": [], "state": "x"}, "123")
     _interrupted(
@@ -259,6 +278,32 @@ def test_interrupt_during_receipt_read_closes_created_deployment(interrupted_pro
 
     monkeypatch.setattr(paid_create, "decode_receipt", interrupt_once)
     run()
+
+
+@pytest.mark.parametrize("step", ["receipt_identity", "verified_cleanup"])
+def test_second_signal_during_recovery_closes_deployment(interrupted_proof, monkeypatch, step):
+    run, child = interrupted_proof
+    create = child.side_effect
+    recover = getattr(sp, step)
+    completed = False
+
+    def interrupt_after_create(*args, **kwargs):
+        create(*args, **kwargs)
+        _e2e._signal_handler(signal.SIGINT, None)
+
+    def interrupt_during_recovery(*args, **kwargs):
+        nonlocal completed
+        # A retry in the caller's finally must not count as finishing recovery.
+        monkeypatch.setattr(sp, step, recover)
+        _e2e._signal_handler(signal.SIGTERM, None)
+        result = recover(*args, **kwargs)
+        completed = True
+        return result
+
+    child.side_effect = interrupt_after_create
+    monkeypatch.setattr(sp, step, interrupt_during_recovery)
+    run()
+    assert completed
 
 
 def test_interrupt_at_each_step_before_registration_closes_created_deployment(interrupted_proof):
