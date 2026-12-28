@@ -17,7 +17,8 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from urllib import request as urllib_request
 
 from ._lease_verification import DEFAULT_ENDPOINTS
@@ -731,6 +732,22 @@ def destroy_owned_deployment(
     return robust_destroy(
         dseq, owner=owner, group=group, retries=retries, audit=audit, ceiling_at=ceiling_at
     )
+
+
+@contextmanager
+def guard_repeated_signals(cause: BaseException) -> Iterator[None]:
+    """Keep the first interrupt in charge while its caller finishes cleanup."""
+    global _HANDLER_RUNNING
+    if not isinstance(cause, (SystemExit, KeyboardInterrupt)):
+        # Recovery after an ordinary error must still honor a first interrupt.
+        yield
+        return
+    previous = _HANDLER_RUNNING
+    _HANDLER_RUNNING = True
+    try:
+        yield
+    finally:
+        _HANDLER_RUNNING = previous
 
 
 def _signal_handler(signum, _frame):

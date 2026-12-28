@@ -91,6 +91,7 @@ from ._e2e import (
     YELLOW,
     _best_effort_print,
     _run,
+    guard_repeated_signals,
     install_signal_cleanup,
     resolve_tiers,
 )
@@ -1270,24 +1271,28 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
                 raise
             _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
             return None, RECEIPT_UNKNOWN
-    except BaseException:
-        if dseq_ref.get("dseq") or not receipt_path.exists():
-            raise
-        try:
-            receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
-            dseq_ref.update(
-                dseq=receipt_dseq,
-                owner=receipt["expected_owner"],
-                groups=receipt["group_population"],
-                credential=receipt.get("credential_binding"),
-            )
-            if receipt_dseq:
-                verified_cleanup(dseq_ref)
-            elif receipt["state"] == "submitting":
-                # Interrupted: the outcome is unavailable, so the receipt stays pending.
-                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=None)
-        except Exception as exc:
-            _report_receipt_failure("interrupted deploy", receipt_path, operation_id, exc)
+    except BaseException as cause:
+        # The signal handler has already reset its guard and may have seen no DSEQ.
+        with guard_repeated_signals(cause):
+            if dseq_ref.get("dseq") or not receipt_path.exists():
+                raise
+            try:
+                receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
+                dseq_ref.update(
+                    dseq=receipt_dseq,
+                    owner=receipt["expected_owner"],
+                    groups=receipt["group_population"],
+                    credential=receipt.get("credential_binding"),
+                )
+                if receipt_dseq:
+                    verified_cleanup(dseq_ref)
+                elif receipt["state"] == "submitting":
+                    # The outcome is unavailable, so the receipt stays pending.
+                    reconcile_receipt(
+                        receipt_path, operation_id, started_at, dseq_ref, output=None
+                    )
+            except Exception as exc:
+                _report_receipt_failure("interrupted deploy", receipt_path, operation_id, exc)
         raise
     if (
         receipt is not None
