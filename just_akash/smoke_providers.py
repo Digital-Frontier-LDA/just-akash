@@ -1242,12 +1242,32 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         operation_id,
     ]
     started_at = time.time()
+    # Keep interruption recovery active until cleanup can see the receipt's DSEQ.
     try:
         r = _run(command, env={**os.environ, **receipt_env}, timeout=PAID_CREATE_TIMEOUT_S)
         timed_out = False
+        out = (r.stdout or "") + (r.stderr or "")
+        receipt, receipt_dseq = None, None
+        # A missing receipt means no submit. A missing file during reconciliation
+        # is a receipt failure and must never turn into a skip.
+        if receipt_path.exists():
+            try:
+                receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
+                dseq_ref.update(
+                    owner=receipt["expected_owner"],
+                    groups=receipt["group_population"],
+                    credential=receipt.get("credential_binding"),
+                )
+                dseq_ref["dseq"] = receipt_dseq
+                dseq_ref.pop(RECEIPT_OUTCOME_KEY, None)
+                if receipt_dseq is None:
+                    reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
+            except Exception as exc:
+                _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
+                return None, RECEIPT_UNKNOWN
     except BaseException:
-        if not receipt_path.exists():
-            raise  # deploy writes the receipt before it submits anything: nothing to clean
+        if dseq_ref.get("dseq") or not receipt_path.exists():
+            raise
         try:
             receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
             dseq_ref.update(
@@ -1264,28 +1284,11 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         except Exception as exc:
             _report_receipt_failure("interrupted deploy", receipt_path, operation_id, exc)
         raise
-    out = (r.stdout or "") + (r.stderr or "")
-    receipt, receipt_dseq = None, None
-    # deploy writes the receipt ("prepared", then "submitting") before it sends the
-    # create, so no receipt means nothing was submitted: classify the output below.
-    # Checked on its own: a FileNotFoundError from reconciliation or cleanup is not this.
-    if receipt_path.exists():
-        try:
-            receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
-            dseq_ref.update(
-                owner=receipt["expected_owner"],
-                groups=receipt["group_population"],
-                credential=receipt.get("credential_binding"),
-            )
-            dseq_ref["dseq"] = receipt_dseq
-            dseq_ref.pop(RECEIPT_OUTCOME_KEY, None)
-            if receipt_dseq is None:
-                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
-        except Exception as exc:
-            # The receipt exists but could not be read, or reconciliation failed. A paid
-            # deployment may exist, so this is never a market or credential skip (#376).
-            _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
-            return None, RECEIPT_UNKNOWN
+    if (
+        receipt is not None
+        and receipt_dseq is None
+        and dseq_ref.get(RECEIPT_OUTCOME_KEY) not in SETTLED
+    ):
         # just-akash-xoo and its review: no exception, but unless settle_receipt
         # positively settled the receipt (never sent, nothing active since the run
         # started, or the one match verified closed), a deployment may exist. Nothing in
@@ -1294,9 +1297,8 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         # conflict), and not a no-bid line. create_unresolved, the conflict marker, a
         # missing completion line, an unreadable census, several matches or a failed
         # close all land here.
-        if receipt_dseq is None and dseq_ref.get(RECEIPT_OUTCOME_KEY) not in SETTLED:
-            _report_receipt_unresolved(receipt["state"], receipt_path, operation_id)
-            return None, RECEIPT_UNKNOWN
+        _report_receipt_unresolved(receipt["state"], receipt_path, operation_id)
+        return None, RECEIPT_UNKNOWN
     # findall + [-1], never search: on the stale-bid path (issue #19) deploy closes
     # the original order and re-creates a fresh one, printing BOTH dseqs. The LAST
     # is the live lease; the first is already closed. Taking the first would test a
