@@ -153,6 +153,30 @@ def test_an_interrupted_deploy_reports_a_failed_cleanup_and_still_raises(receipt
     assert "interrupted deploy: RuntimeError: census unavailable" in out and OPERATION in out
 
 
+def test_exception_during_guard_entry_restores_signal_handling(monkeypatch):
+    monkeypatch.setattr(_e2e, "_HANDLER_RUNNING", False)
+    monkeypatch.setattr(_e2e, "_REGISTERED_DSEQ_REFS", [])
+    guard = _e2e.guard_repeated_signals
+
+    def interrupt_after_assignment(frame, event, arg):
+        if frame.f_code is not guard.__wrapped__.__code__:
+            return None
+        if event == "line" and _e2e._HANDLER_RUNNING:
+            raise RuntimeError("guard entry interrupted")
+        return interrupt_after_assignment
+
+    previous = sys.gettrace()
+    try:
+        sys.settrace(interrupt_after_assignment)
+        with pytest.raises(RuntimeError, match="guard entry"), guard(KeyboardInterrupt()):
+            pytest.fail("the interruption must precede entry")
+    finally:
+        sys.settrace(previous)
+    with pytest.raises(SystemExit) as stopped:
+        _e2e._signal_handler(signal.SIGINT, None)
+    assert stopped.value.code == 130
+
+
 def test_second_signal_during_failed_reconciliation_keeps_receipt(receipt, capsys, monkeypatch):
     monkeypatch.setattr(_e2e, "_REGISTERED_DSEQ_REFS", [])
 
@@ -256,6 +280,7 @@ def interrupted_proof(tmp_path, monkeypatch):
         with pytest.raises(SystemExit) as stopped:
             sp.volume_proof("target", {"baseline": "sdl"}, "", str(result))
         assert stopped.value.code == 130
+        assert not _e2e._HANDLER_RUNNING
         child.assert_called_once()
         destroy.assert_called_once()
         assert destroy.call_args.args == (dseq,)
@@ -280,7 +305,9 @@ def test_interrupt_during_receipt_read_closes_created_deployment(interrupted_pro
     run()
 
 
-@pytest.mark.parametrize("step", ["receipt_identity", "verified_cleanup"])
+@pytest.mark.parametrize(
+    "step", ["guard_repeated_signals", "receipt_identity", "verified_cleanup"]
+)
 def test_second_signal_during_recovery_closes_deployment(interrupted_proof, monkeypatch, step):
     run, child = interrupted_proof
     create = child.side_effect
@@ -292,6 +319,8 @@ def test_second_signal_during_recovery_closes_deployment(interrupted_proof, monk
         _e2e._signal_handler(signal.SIGINT, None)
 
     def interrupt_during_recovery(*args, **kwargs):
+        # At guard_repeated_signals the first handler has already unwound,
+        # but the recovery context manager has not even been constructed.
         nonlocal completed
         # A retry in the caller's finally must not count as finishing recovery.
         monkeypatch.setattr(sp, step, recover)
@@ -304,6 +333,34 @@ def test_second_signal_during_recovery_closes_deployment(interrupted_proof, monk
     monkeypatch.setattr(sp, step, interrupt_during_recovery)
     run()
     assert completed
+
+
+def test_pending_alarm_during_interrupt_recovery_closes_deployment(interrupted_proof, monkeypatch):
+    run, child = interrupted_proof
+    create = child.side_effect
+    identity = sp.receipt_identity
+    recovered = False
+
+    def interrupt_after_create(*args, **kwargs):
+        create(*args, **kwargs)
+        assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+        _e2e._signal_handler(signal.SIGINT, None)
+
+    def read_receipt(*args, **kwargs):
+        nonlocal recovered
+        # Deliver the proof deadline at the read only if it is still armed.
+        if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+            handler = signal.getsignal(signal.SIGALRM)
+            assert callable(handler)
+            handler(signal.SIGALRM, None)
+        receipt = identity(*args, **kwargs)
+        recovered = True
+        return receipt
+
+    child.side_effect = interrupt_after_create
+    monkeypatch.setattr(sp, "receipt_identity", read_receipt)
+    run()
+    assert recovered
 
 
 def test_interrupt_at_each_step_before_registration_closes_created_deployment(interrupted_proof):
