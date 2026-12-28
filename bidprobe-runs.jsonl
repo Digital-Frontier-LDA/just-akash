@@ -1086,3 +1086,4 @@
 {"run_id":"52291788043","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-28T12:09:02Z","attempt":"1","accrued_at":"2026-12-28T12:21:52Z","published":true}
 {"run_id":"52321992093","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-28T15:06:04Z","attempt":"1","accrued_at":"2026-12-28T15:16:30Z","published":true}
 {"run_id":"52354492685","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-28T18:07:23Z","attempt":"1","accrued_at":"2026-12-28T18:19:03Z","published":true}
+{"run_id":"52385398489","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-28T21:05:27Z","attempt":"1","accrued_at":"2026-12-28T21:16:47Z","published":true}
