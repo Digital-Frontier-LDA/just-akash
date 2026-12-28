@@ -834,29 +834,36 @@ class AkashConsoleAPI:
             return first if isinstance(first, dict) else response
         return response
 
-    def create_deployment(self, sdl_content: str, deposit: float = 5.0) -> dict[str, Any]:
-        response = self._request(
-            "POST",
-            "/v1/deployments",
-            {"data": {"sdl": sdl_content, "deposit": deposit}},
-        )
+    def create_deployment(
+        self, sdl_content: str, deposit: float = 5.0, sealed_secrets: str | None = None
+    ) -> dict[str, Any]:
+        """Create a deployment. ``sealed_secrets`` is as in update_deployment."""
+        body: dict[str, Any] = {"sdl": sdl_content, "deposit": deposit}
+        if sealed_secrets is not None:
+            body["sealedSecrets"] = sealed_secrets
+        response = self._request("POST", "/v1/deployments", {"data": body})
         if not isinstance(response, dict):
             return response if isinstance(response, dict) else {}
         data = response.get("data", response)
         return data if isinstance(data, dict) else response
 
-    def update_deployment(self, dseq: str, sdl_content: str) -> dict[str, Any]:
+    def update_deployment(
+        self, dseq: str, sdl_content: str, sealed_secrets: str | None = None
+    ) -> dict[str, Any]:
         """Update an active deployment in place with a revised SDL.
 
         PUTs to /v1/deployments/{dseq}. The on-chain deployment keeps its DSEQ
         and existing lease — no re-bid or new lease is required. Returns the
         full deployment object (same shape as get_deployment).
+
+        ``sealed_secrets`` is the compact JWE of the values the SDL references as
+        ``ac-secret://NAME``, sent unchanged. It must cover every reference in the SDL: an
+        update replaces all the values the deployment stored.
         """
-        response = self._request(
-            "PUT",
-            f"/v1/deployments/{dseq}",
-            {"data": {"sdl": sdl_content}},
-        )
+        body = {"sdl": sdl_content}
+        if sealed_secrets is not None:
+            body["sealedSecrets"] = sealed_secrets
+        response = self._request("PUT", f"/v1/deployments/{dseq}", {"data": body})
         return _unwrap_data(response)
 
     def deposit_deployment(self, dseq: str, deposit: float) -> dict[str, Any]:

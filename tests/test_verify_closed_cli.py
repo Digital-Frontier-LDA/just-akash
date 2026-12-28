@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import pathlib
 import socket
 import ssl
@@ -261,6 +262,22 @@ def _driver_source(owner_resolve: bool = False) -> str:
     )
 
 
+def _cli_subprocess_env() -> dict[str, str]:
+    """Environment for the CLI subprocess: PYTHONPATH carries the checkout root.
+
+    The interpreter the suite runs under is not guaranteed to have just-akash
+    installed as a distribution (editable or otherwise) — only as the source
+    tree this suite tests. Publishing the checkout root on PYTHONPATH makes the
+    driver's `from just_akash import cli` resolve to the code under test on any
+    machine, regardless of how (or whether) the interpreter's environment
+    installed the project.
+    """
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing if existing else "")
+    return env
+
+
 def _run_cli(argv: list[str]) -> subprocess.CompletedProcess:
     """Drive `python -m just_akash.cli <argv>` as a real subprocess.
 
@@ -274,6 +291,7 @@ def _run_cli(argv: list[str]) -> subprocess.CompletedProcess:
         return subprocess.run(
             [PYTHON, str(driver), *argv],
             cwd=str(ROOT),
+            env=_cli_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=30,
@@ -687,6 +705,7 @@ def test_cli_subprocess_resolves_owner_via_wallet_pool_when_omitted():
                 "2",
             ],
             cwd=str(ROOT),
+            env=_cli_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=30,
@@ -723,6 +742,7 @@ def test_cli_subprocess_resolve_owner_emits_documented_shape():
             # kind of drift this subprocess test is supposed to catch.
             [PYTHON, str(driver), "resolve-owner", "--dseq", DSEQ, "--json"],
             cwd=str(ROOT),
+            env=_cli_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=30,
@@ -759,6 +779,7 @@ def test_cli_subprocess_resolve_owner_exits_nonzero_when_wallet_pool_returns_non
         result = subprocess.run(
             [PYTHON, str(driver), "resolve-owner", "--dseq", DSEQ],
             cwd=str(ROOT),
+            env=_cli_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=30,

@@ -417,6 +417,43 @@ def test_live_canary_without_ingress_yet_keeps_previous_uri():
     assert targets[ALPHA] == {"uri": "old.example.com", "dseq": "100", "live": True}
 
 
+def test_plan_carries_the_recorded_intent_id_alongside_the_dseq():
+    """just-akash-v1x: the bound intent id is durable canary state -- the ledger has no
+    read-by-dseq, so renew can only raise the intent it is told about. A live canary
+    keeps the intent recorded for ITS dseq, next to it, through every run."""
+    prev = {
+        ALPHA: {
+            "uri": "a.example.com",
+            "dseq": "100",
+            "live": True,
+            "intent_id": "intent-for-100",
+            "intent_max_hours": 720.0,
+        }
+    }
+    targets, _, _ = plan([_dep(ADDR_ALPHAVPS, "100", "a.example.com")], ALPHA_ONLY, prev)
+    assert targets[ALPHA]["intent_id"] == "intent-for-100"
+    assert targets[ALPHA]["intent_max_hours"] == 720.0
+
+
+def test_plan_drops_a_recorded_intent_id_when_the_lease_was_replaced():
+    """The id belongs to one lease. A replaced canary (a new dseq) gets its own intent
+    at its deploy; carrying the old one over would point renew at a closed intent for
+    the whole life of the new lease."""
+    prev = {
+        ALPHA: {
+            "uri": "old.example.com",
+            "dseq": "50",
+            "live": True,
+            "intent_id": "intent-for-50",
+            "intent_max_hours": 720.0,
+        }
+    }
+    targets, _, _ = plan([_dep(ADDR_ALPHAVPS, "100")], ALPHA_ONLY, prev)
+    assert targets[ALPHA]["dseq"] == "100"
+    assert "intent_id" not in targets[ALPHA]
+    assert "intent_max_hours" not in targets[ALPHA]
+
+
 def test_plan_accepts_a_wrapped_details_object():
     details = {"deployments": [_dep(ADDR_ONIDC, "7", "z.example.com")]}
     targets, _, _ = plan(details, [("onidc", ADDR_ONIDC)])

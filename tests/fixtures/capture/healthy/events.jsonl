@@ -1,0 +1,3 @@
+{"at":"2026-01-01T00:01:00Z","type":"Normal","reason":"Scheduled","note":"Assigned to a node","object":"Pod","service":"app"}
+{"at":"2026-01-01T00:01:00Z","type":"Normal","reason":"Pulled","note":"Image is present","object":"Pod","service":"app"}
+{"at":"2026-01-01T00:02:00Z","type":"Normal","reason":"Started","note":"Started container app","object":"Pod","service":"app"}

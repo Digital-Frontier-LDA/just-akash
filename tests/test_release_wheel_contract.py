@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,43 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC is not None and SPEC.loader is not None
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+
+_PROJECT_VERSION = re.compile(r'(?m)^version\s*=\s*"([^"]+)"')
+
+
+def _checkout_sdk_version() -> str:
+    """The version the checkout's pyproject.toml declares for just-akash."""
+    match = _PROJECT_VERSION.search(
+        (Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert match is not None, "could not read the project version from pyproject.toml"
+    return match.group(1)
+
+
+@pytest.fixture(autouse=True)
+def _sdk_version_falls_back_to_the_checkout(monkeypatch):
+    """The test interpreter's environment may hold just-akash's dependencies without
+    the project's own distribution (no dist-info), in which case importlib.metadata
+    cannot read its version and every verify() call dies before it checks anything.
+
+    The release contract under test is the installed CORE and the execution adapter;
+    the SDK's own version is read from the checkout being tested rather than from the
+    environment, so these checks stay independent of how (or whether) the
+    interpreter's environment installed the project. Where just-akash IS installed
+    (local venvs, the release workflow's fresh wheel venv) the real metadata is used
+    and this fallback never triggers.
+    """
+    real_version = m.metadata.version
+
+    def version(package: str) -> str:
+        try:
+            return real_version(package)
+        except m.metadata.PackageNotFoundError:
+            if package == "just-akash":
+                return _checkout_sdk_version()
+            raise
+
+    monkeypatch.setattr(m.metadata, "version", version)
 
 
 def test_actual_installed_dependency_financial_data_contract():

@@ -12,6 +12,8 @@ Workflow:
 5. Return deployment DSEQ and lease details.
 """
 
+import base64
+import hashlib
 import json
 import logging
 import math
@@ -20,9 +22,10 @@ import re
 import sys
 import time
 import uuid
+from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from typing import Any, NoReturn, TypedDict, cast
 
 import yaml
 from akash_lease_core import Auction, AuctionPolicy, AuctionStatus, BidObservation
@@ -34,6 +37,11 @@ from . import charter as charter_mod
 from ._confidential import (
     CREATE_ALREADY_EXISTS_UNRESOLVED,
     RECEIPT_CREATE_ALREADY_EXISTS,
+    SEALED_ENV_CONFLICT,
+    SEALED_FOR_OTHER_SDL,
+    SEALED_NAME_UNLISTED,
+    SEALED_NAMES_REQUIRED,
+    SEALED_NOT_A_JWE,
     WithheldError,
     active,
     canonical_dseq,
@@ -76,6 +84,7 @@ from .provenance import (
     OURS_PREFIXES,
     PLACEMENT_PREFIX,
     SIBLING_REAPED_PREFIX,
+    canonical_json_document,
     placement_keys,
     run_id_of,
     stamp_charter,
@@ -102,6 +111,13 @@ READ_BACK_MAX_WAIT_S = 180
 # A DSEQ comes from the Console's clock, not ours. A deployment dated this much before the
 # request is still looked at, so a slow Console clock cannot hide a create that landed.
 READ_BACK_CLOCK_SKEW_S = 300
+# A chain source counts as CURRENT for the absence decision only when its latest block is
+# newer than the END of the read-back wait, less this grace. Blocks come every few seconds,
+# and an LCD can still be serving an older one at the end of the wait: a source inside the
+# grace may not have seen a commit yet, so it cannot help prove absence. A source whose
+# latest block time cannot be read never counts; with fewer than MIN_CONFIRMATIONS
+# current sources the decision fails closed and nothing is re-sent.
+READ_BACK_BLOCK_GRACE_S = 15
 
 
 def emit(code, level, message, **context):
@@ -624,11 +640,11 @@ def _read_back_timed_out_create(
 
     Seeing nothing is weaker than seeing something: a chain source can lag, and the Console
     can answer an empty page or another account's listing. So None also needs MIN_CONFIRMATIONS
-    chain sources whose latest block is newer than the end of the timed-out request, and a
-    Console that lists exactly the deployments they list. With AKASH_REST_URL pinned there is
-    one source, so absence cannot be proven.
+    chain sources whose latest block is newer than the end of the read-back wait, less a
+    small block-time grace (a source whose block time cannot be read never counts, and the
+    decision fails closed without one), and a Console that lists exactly the deployments
+    they list. With AKASH_REST_URL pinned there is one source, so absence cannot be proven.
     """
-    timed_out_at = time.time()
     expected = sorted(str(group["name"]) for group in artifact_identity(sdl_content)[0])
     wait = min(max(error.retry_after or 0, READ_BACK_DEFAULT_WAIT_S), READ_BACK_MAX_WAIT_S)
     _log(
@@ -637,6 +653,10 @@ def _read_back_timed_out_create(
         f"reading back in {wait}s, before anything else is sent.",
     )
     time.sleep(wait)
+    # The absence decision is made at the END of the wait, not at the timeout: a listing
+    # whose latest block is older than that, less the block-time grace, may not show a
+    # commit the origin made while we waited.
+    fresh_from = time.time() - READ_BACK_BLOCK_GRACE_S
 
     owner = receipt["expected_owner"] if receipt is not None else client.account_address()
     if not is_canonical_akash_address(owner):
@@ -683,7 +703,7 @@ def _read_back_timed_out_create(
         current = [
             dseqs
             for dseqs, block_time in on_chain
-            if block_time is not None and block_time.timestamp() > timed_out_at
+            if block_time is not None and block_time.timestamp() > fresh_from
         ]
         if len(current) < MIN_CONFIRMATIONS:
             raise RuntimeError(
@@ -1204,6 +1224,7 @@ def _prepare_sdl_content(
     image: str | None = None,
     env_vars: list[str] | None = None,
     run_id: str | None = _RUN_ID,
+    read_into: list[str] | None = None,
 ) -> str:
     """Read, validate, and apply image/SSH-key/env overrides to an SDL file.
 
@@ -1214,6 +1235,9 @@ def _prepare_sdl_content(
     update() passes None: the run that matters is the one already on chain, which
     ``_restamp_run_for_update`` reads back. Stamping THIS process's fresh id there named a
     group the chain never had (openmix-me5w).
+
+    ``read_into``, if given, is filled with the text as read from the file, before any
+    transform, so the caller can check it against the text that gets submitted.
     """
     _log(logging.INFO, f"Reading SDL from {sdl_path}")
     sdl_path_obj = Path(sdl_path)
@@ -1222,6 +1246,8 @@ def _prepare_sdl_content(
 
     with open(sdl_path_obj) as f:
         sdl_content = f.read()
+    if read_into is not None:
+        read_into.append(sdl_content)
     protect_content(sdl_content)
     _log(logging.DEBUG, f"SDL content length: {len(sdl_content)} bytes")
 
@@ -1260,8 +1286,6 @@ def _prepare_sdl_content(
             _log(logging.WARNING, f"--image {image} set but no 'image:' key found to override")
 
     if "PLACEHOLDER_SSH_PUBKEY_B64" in sdl_content:
-        import base64
-
         ssh_pubkey = os.environ.get("SSH_PUBKEY", "")
         if not ssh_pubkey:
             raise RuntimeError(
@@ -1286,6 +1310,341 @@ def _prepare_sdl_content(
         _log(logging.INFO, f"Injected {len(env_vars)} env var(s) into SDL (provider-visible)")
 
     return sdl_content
+
+
+# ── The canonical-form boundary (CodeRabbit #583; GA D-757) ─────────────────
+# Every malformed input — unparseable, unsafe to parse, over a limit, or past the
+# walk's node budget — is refused by _refuse_unparsed_sdl: one emit, one message, and
+# no quote of the document, which can carry secrets. The limits below are checked on
+# the RAW TEXT, before yaml.safe_load is even called, so a bad document never reaches
+# a parser or a serialiser.
+
+# The byte cap for one SDL text, checked on the raw text before anything is parsed.
+# The largest SDL in this repo is 5.5KB (sdl/github-runner-probe.yaml); a real-world
+# SDL is a few KB even with many services. 1_000_000 is ~200x the largest in this repo:
+# parsing 1MB of YAML takes milliseconds, and the cap bounds the canonical text's
+# memory (a document's JSON is O(n) in its text for any sane document). Beyond it is
+# not an SDL this tool should canonicalise — and the refusal is the cheapest possible:
+# a length check, no parse.
+MAX_CANONICAL_SDL_BYTES = 1_000_000
+
+# The nesting-depth cap for one SDL text, measured on the raw text without parsing
+# (_max_sdl_depth). Real SDLs are ≤ ~10 levels (version/profiles/compute/<name>/
+# resources/<kind>/<field>); 100 is 10x that. Its real job: stay far below the nesting
+# at which PyYAML's own constructor overflows a default-limit interpreter (~300-450
+# levels) — a text that PASSES the tripwire is guaranteed to parse without a
+# RecursionError at the default limit; the parse-boundary catch below is only the
+# backstop for non-default limits.
+MAX_CANONICAL_SDL_DEPTH = 100
+
+# The traversal budget of the document walk: every node of the parsed document's
+# LOGICAL tree is billed — each alias expansion counted as a fresh visit — and the
+# walk's own depth is billed against the same number. 10_000 is ~100x the largest SDL
+# in this repo and ~500x any real one: a document that needs more visits to walk is
+# already megabytes of YAML, and its alias-expanded canonical JSON is far larger
+# still. The 12-level anchor bomb (~340B of YAML, ~24.5K logical nodes, 21MB of JSON
+# at 16 levels) is refused on the 10_000th visit — microseconds, before json.dumps
+# has materialised a byte of it. The depth half refuses what the visit count cannot:
+# a shallow alias CHAIN (a16 wraps a15 wraps ...), whose visit count is small but
+# whose depth would overflow any recursive consumer (the encoder, the read-back).
+CANONICAL_NODE_BUDGET = 10_000
+
+# The serialisation boundary's overflow set (GA D-757): a depth or an encode failure
+# past what the interpreter can carry is the one fixed refusal, never a raw traceback.
+_BOUNDARY_OVERRUNS = (RecursionError, OverflowError, UnicodeEncodeError)
+
+# What yaml.safe_load can raise on bad TEXT (the parse boundary, GA D-757): YAMLError,
+# and the built-ins PyYAML's scalar constructors raise raw (UnicodeDecodeError is a
+# ValueError; AttributeError is `!!timestamp nope`, whose regex match is None).
+_PARSE_FAILURES = (
+    yaml.YAMLError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    KeyError,
+    IndexError,
+    RecursionError,
+    OverflowError,
+)
+
+
+class _NodeBudgetExceeded(ValueError):
+    """The document walk exceeded CANONICAL_NODE_BUDGET (visits or depth): alias
+    expansion would materialise far more JSON than an SDL before json.dumps could."""
+
+
+def _refuse_unparsed_sdl() -> NoReturn:
+    """The ONE fixed refusal for any SDL the canonical form cannot process: a document
+    that does not parse (or does not parse safely — a bad explicit scalar raises raw
+    ValueError, deep nesting a RecursionError), that is not UTF-8 encodable, that
+    overflows the byte/depth tripwire or the walk's node budget, or whose
+    serialisation/read-back overflows the interpreter's recursion. Every site emits
+    the same SDL_ERROR and raises the same message: none may quote the document, and
+    a caller never has to tell which refusal fired.
+    """
+    emit(
+        Code.SDL_ERROR,
+        "error",
+        "the SDL could not be parsed for the canonical opt-out submission",
+    )
+    raise RuntimeError(
+        "the SDL could not be parsed for the canonical opt-out submission ("
+        "--allow-third-party-providers); nothing was created"
+    ) from None
+
+
+def _max_sdl_depth(text: str) -> int:
+    """A cheap raw-text nesting estimate — no parsing. The deepest block indent (every
+    space is at most one nesting level: YAML allows 1-space indents, so the max indent
+    is an UPPER bound on block depth) plus the peak flow-bracket balance carried across
+    lines (counted naively: a bracket inside a quoted string or a comment can only
+    inflate the estimate, which is the safe direction for a tripwire). Blank and
+    comment-only lines carry no structure and are skipped.
+    """
+    max_indent = 0
+    max_flow = 0
+    flow = 0
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > max_indent:
+            max_indent = indent
+        for ch in stripped:
+            if ch in "[{":
+                flow += 1
+                if flow > max_flow:
+                    max_flow = flow
+            elif ch in "]}":
+                flow -= 1
+    return max_indent + max_flow
+
+
+def _has_proto_key(node: object) -> bool:
+    """True when a `__proto__` key sits anywhere in the parsed document, at any depth.
+
+    An ITERATIVE walk — its recursive predecessor raised RecursionError on a deep
+    alias chain instead of finishing — that bills every node it enters, each alias
+    expansion included, against CANONICAL_NODE_BUDGET (in visits) and the budget
+    again in the walk's own depth, so a document whose logical tree is far larger or
+    far deeper than its text is refused before json.dumps would materialise it. A
+    container met a second time on the CURRENT path (a self-referencing anchor,
+    ``a: &a [*a]``) is a cycle and raises ValueError; one met in a different branch
+    (``p: &s {x: 1}`` with ``q: *s``) is an ordinary repeated alias and stays
+    allowed, just billed twice.
+    """
+    on_path: set[int] = set()
+    visits = 0
+
+    # A frame is [node, child_iterator] — the iterator is empty for a scalar.
+    # Entering a container puts its id on the path; leaving it drops the id, so an
+    # alias shared by sibling branches is not a cycle.
+    def enter(n: object) -> list:
+        nonlocal visits
+        visits += 1
+        # Depth = the ancestors already on the stack + the node being entered.
+        if visits > CANONICAL_NODE_BUDGET or len(stack) + 1 > CANONICAL_NODE_BUDGET:
+            raise _NodeBudgetExceeded(
+                f"the parsed SDL exceeds the canonical node budget ({CANONICAL_NODE_BUDGET})"
+            )
+        if isinstance(n, (dict, list)):
+            if id(n) in on_path:
+                raise ValueError("the parsed SDL contains a cyclic structure")
+            on_path.add(id(n))
+            return [n, iter(n.values()) if isinstance(n, dict) else iter(n)]
+        return [n, iter(())]
+
+    stack: list = []
+    frame = enter(node)
+    while True:
+        n = frame[0]
+        if isinstance(n, dict) and "__proto__" in n:
+            return True
+        try:
+            child = next(frame[1])
+        except StopIteration:
+            if isinstance(n, (dict, list)):
+                on_path.discard(id(n))
+            if not stack:
+                return False
+            frame = stack.pop()
+            continue
+        stack.append(frame)
+        frame = enter(child)
+
+
+def _canonical_sdl_text(sdl_content: str) -> str:
+    """The canonical submission form of an SDL for the opt-out (just-akash-at3, GA
+    D-20261222-233, option b): one parse decides both.
+
+    Parse the run-stamped SDL exactly once, count the GPUs from that parsed document, and return
+    the ASCII-escaped JSON of the same document — valid YAML with none of the ambiguity PyYAML
+    and the Console's js-yaml disagree on (duplicate keys, merge keys, anchors/aliases, tags,
+    a second document). The Console would deploy exactly what was counted. The placement-key
+    line scanners do not read the canonical form: it is not reachable through deploy()
+    (GA D-20261225-521), so they never see it, and a JSON SDL is not special-cased for them.
+
+    In place for the opt-out, not reachable through deploy(): GA D-20261225-521 keeps the
+    third-party flag refusing, so this function and its direct tests
+    (tests/test_deploy_canonical_sdl.py) stand alone until the opt-out is restored.
+    An SDL whose GPU count cannot be read (DerivedProfiles.unavailable_reason set) is NOT
+    refused here: it is only logged, and the log does not carry the reason, which can quote
+    SDL values. Whoever wires the opt-out must refuse on unavailable_reason.
+    Fails closed, before anything is created: a
+    document that is not UTF-8 encodable, that overflows the raw-text byte or depth
+    limit (checked BEFORE parsing), that does not parse — or does not parse safely, a
+    bad explicit scalar (`!!int nope`) raising raw ValueError and deep nesting a
+    RecursionError — that is not a mapping, that carries a `__proto__` key at any
+    depth, whose logical tree overflows the walk's node budget (alias expansion, the
+    anchor bomb, or a deep alias chain), or whose values no JSON can carry (a
+    timestamp, binary, NaN) — or whose re-serialisation would not read back as exactly
+    the counted document — is refused. Every one of these is the ONE fixed refusal
+    (the parse message, SDL_ERROR): none quotes the document, and a RecursionError or
+    a raw ValueError never reaches a caller.
+    """
+    # A leading BOM is not structure the two parsers read the same: strip it. The canonical
+    # form (JSON) never carries one back, so the Console never sees one.
+    text = sdl_content.lstrip("\ufeff")
+    # GA D-757(b): the size and depth limits are checked on the RAW TEXT, before
+    # yaml.safe_load is even called: text that is not UTF-8 encodable (a lone
+    # surrogate — the only in-process shape of non-UTF-8 bytes) cannot round-trip
+    # through the Console, and text over the byte or depth limit is not an SDL. The
+    # one fixed refusal — and the cheapest possible: no parser is involved.
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeError:
+        _refuse_unparsed_sdl()
+    if size > MAX_CANONICAL_SDL_BYTES:
+        _refuse_unparsed_sdl()
+    if _max_sdl_depth(text) > MAX_CANONICAL_SDL_DEPTH:
+        _refuse_unparsed_sdl()
+    try:
+        doc = yaml.safe_load(text)
+    except _PARSE_FAILURES:
+        # PyYAML's constructors raise assorted built-ins for bad input, not only YAMLError:
+        # ValueError for `v: !!int nope` or a bad !!float, AttributeError for
+        # `!!timestamp nope`, RecursionError for nesting past the interpreter's budget.
+        # Each means "could not be parsed": the one fixed refusal, never the raw error
+        # (GA D-757). Named, not a broad except: the unmeasured-green ratchet (R1) and the
+        # rule that a bug of ours must not read as bad input.
+        _refuse_unparsed_sdl()
+    if not isinstance(doc, dict):
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL root is not a mapping for the canonical opt-out submission",
+        )
+        raise RuntimeError(
+            "the SDL root must be a mapping for the canonical opt-out submission "
+            "(--allow-third-party-providers); nothing was created"
+        )
+    # A `__proto__` key at any depth: a YAML reader that assigns keys plainly (the Console's
+    # js-yaml) would set the containing object's prototype instead of a value, and the GPUs
+    # would not be counted as submitted. PyYAML reads it as an ordinary key, so the round
+    # trip below cannot see it: the refusal walks the document itself.
+    try:
+        has_proto_key = _has_proto_key(doc)
+    except _NodeBudgetExceeded:
+        # Alias expansion past the node budget (the anchor bomb) or a logical depth
+        # past it (a deep alias chain): the canonical JSON would be far larger than
+        # an SDL. Refused before json.dumps has materialised a byte of it — the one
+        # fixed refusal.
+        _refuse_unparsed_sdl()
+    except ValueError:
+        # A self-referencing anchor (a: &a [*a]) is a cycle: the walk raises ValueError
+        # when it meets the container twice on the current path — refuse it as the
+        # typed SDL_ERROR.
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL carries a cyclic structure the canonical opt-out submission refuses",
+        )
+        raise RuntimeError(
+            "the SDL carries a cyclic structure: the canonical opt-out submission's "
+            "walk cannot finish it (--allow-third-party-providers); nothing was created"
+        ) from None
+    if has_proto_key:
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL carries a __proto__ key the canonical opt-out submission refuses",
+        )
+        raise RuntimeError(
+            "the SDL carries a __proto__ key: the Console's YAML reader may set an "
+            "object's prototype instead of the value, so the GPUs would not be counted "
+            "as submitted (--allow-third-party-providers); nothing was created"
+        )
+    try:
+        canonical = canonical_json_document(doc)
+    except (TypeError, ValueError):
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL carries a value no JSON can hold for the canonical opt-out submission",
+        )
+        raise RuntimeError(
+            "the SDL carries a value no JSON can hold (a timestamp, binary or non-finite "
+            "number) for the canonical opt-out submission (--allow-third-party-providers); "
+            "nothing was created"
+        ) from None
+    except _BOUNDARY_OVERRUNS:
+        # A logical depth (a shallow alias chain) that overflowed the recursive encoder
+        # rather than a value: the one fixed refusal, never a raw traceback.
+        _refuse_unparsed_sdl()
+    # The text must read back as EXACTLY the document counted: a re-serialisation that changes
+    # a key's type or a float's class is not the same document, and would re-open the
+    # PyYAML-vs-js-yaml disagreement this exists to close. A read-back that does not even
+    # parse is the same refusal, not a raw YAMLError.
+    try:
+        read_back = yaml.safe_load(canonical)
+    except yaml.YAMLError:
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL's canonical re-serialisation cannot be read back as the counted document",
+        )
+        raise RuntimeError(
+            "the SDL's canonical re-serialisation cannot be read back as the counted document "
+            "(--allow-third-party-providers); nothing was created"
+        ) from None
+    except _BOUNDARY_OVERRUNS:
+        _refuse_unparsed_sdl()
+    try:
+        same_document = read_back == doc
+    except _BOUNDARY_OVERRUNS:
+        _refuse_unparsed_sdl()
+    if not same_document:
+        emit(
+            Code.SDL_ERROR,
+            "error",
+            "the SDL's canonical re-serialisation would not read back as the counted document",
+        )
+        raise RuntimeError(
+            "the SDL's canonical re-serialisation would not read back as the counted document "
+            "(--allow-third-party-providers); nothing was created"
+        )
+    # The GPUs counted, from the very document that is submitted: the round-trip above proves
+    # this text parses to exactly `doc`, so the count and the submission cannot diverge.
+    try:
+        profiles = derive_resource_profiles(canonical)
+    except _BOUNDARY_OVERRUNS:
+        _refuse_unparsed_sdl()
+    if profiles.unavailable_reason is not None:
+        # The reason can quote SDL values into a log, so it is not logged: an uncountable
+        # SDL is only logged here, and whoever wires the opt-out must refuse on
+        # unavailable_reason (see the docstring).
+        detail = (
+            "GPU count unavailable (reason not logged; the opt-out wiring must refuse "
+            "on unavailable_reason)"
+        )
+    else:
+        detail = profiles.describe()
+    _log(
+        logging.INFO,
+        "OPT_OUT canonical SDL (one parse decides the count and the submission): " + detail,
+    )
+    return canonical
 
 
 def _check_wallet_credit(client: AkashConsoleAPI, deposit: float) -> None:
@@ -3307,6 +3666,86 @@ def _restamp_run_for_update(client, dseq: str, sdl_content: str) -> str:
     return sdl_content
 
 
+_SEALED_REFERENCE = "ac-secret://"
+#: The --env rule's test: the whole value is a reference, a name, and nothing after it.
+_SEALED_REFERENCE_RE = re.compile(r"ac-secret://\S+")
+
+
+def _sealed_references(sdl_content: str) -> tuple[set[str], set[str]]:
+    """The names an SDL's env and registry credentials reference as ``ac-secret://NAME``, and
+    the env variables set to such a reference."""
+    names: set[str] = set()
+    variables: set[str] = set()
+    doc = yaml.safe_load(sdl_content)
+    services = doc.get("services") if isinstance(doc, dict) else None
+    for service in services.values() if isinstance(services, dict) else ():
+        if not isinstance(service, dict):
+            continue
+        env = service.get("env")
+        for entry in env if isinstance(env, list) else ():
+            variable, _, value = str(entry).partition("=")
+            if value.startswith(_SEALED_REFERENCE):
+                names.add(value.removeprefix(_SEALED_REFERENCE))
+                variables.add(variable)
+        credentials = service.get("credentials")
+        for value in credentials.values() if isinstance(credentials, dict) else ():
+            if isinstance(value, str) and value.startswith(_SEALED_REFERENCE):
+                names.add(value.removeprefix(_SEALED_REFERENCE))
+    return names, variables
+
+
+_B64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+
+def _decode_seal_part(part: str) -> bytes:
+    """Decode one part of a compact JWE as unpadded base64url, raising ValueError for a
+    character outside the alphabet or a length the unpadded rules do not carry.
+
+    The caller turns a decode failure into the fixed refusal: the Console unseals, so
+    nothing here is decrypted."""
+    if any(c not in _B64URL_ALPHABET for c in part):
+        raise ValueError
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def _check_seal(seal: object, sdl_content: str) -> str:
+    """Return ``seal`` if it is a compact JWE that is not bound to another SDL text.
+
+    The whole contract, nothing more: the value is a string; it splits on the dot into
+    exactly five parts; each part decodes as unpadded base64url through the one helper
+    above, and a decode failure (ValueError, RecursionError) is the fixed not-a-JWE
+    refusal and never another exception; every part is non-empty except the second, the
+    encrypted key, which may be empty for any algorithm; the first part decodes to a
+    JSON object with a non-empty string alg and a non-empty string enc; and a header
+    sdlHash, if present, equals the base64url SHA-256 of the text that is sent. Nothing
+    else is checked: the Console unseals and judges the rest.
+    """
+    if not isinstance(seal, str):
+        raise RuntimeError(SEALED_NOT_A_JWE)
+    parts = seal.split(".")
+    if len(parts) != 5:
+        raise RuntimeError(SEALED_NOT_A_JWE)
+    try:
+        decoded = [_decode_seal_part(part) for part in parts]
+        header = json.loads(decoded[0])
+    except (ValueError, RecursionError):
+        raise RuntimeError(SEALED_NOT_A_JWE) from None
+    if any(not part for i, part in enumerate(decoded) if i != 1):
+        raise RuntimeError(SEALED_NOT_A_JWE)
+    if (
+        not isinstance(header, dict)
+        or not isinstance(header.get("alg"), str)
+        or not header["alg"]
+        or not isinstance(header.get("enc"), str)
+        or not header["enc"]
+    ):
+        raise RuntimeError(SEALED_NOT_A_JWE)
+    digest = base64.urlsafe_b64encode(hashlib.sha256(sdl_content.encode()).digest())
+    if "sdlHash" in header and header["sdlHash"] != digest.rstrip(b"=").decode():
+        raise RuntimeError(SEALED_FOR_OTHER_SDL)
+    return seal
+
+
 @sdl_operation
 def update(
     dseq: str,
@@ -3315,6 +3754,8 @@ def update(
     env_vars: list[str] | None = None,
     api_key: str | None = None,
     charter_id: str | None = None,
+    sealed_secrets: str | Callable[[str], str] | None = None,
+    sealed_names: Collection[str] | None = None,
 ) -> dict:
     """Update an active deployment in place with a revised SDL.
 
@@ -3326,12 +3767,26 @@ def update(
     SDL file no longer matches it: the charter id (``charter_id``, else read back from the
     deployment's group names) is stamped again before the PUT. A ``just-akash-*`` group is
     ``<key>.<run>`` on chain, and its run id is read back and stamped again the same way.
+
+    ``sealed_secrets`` is the compact JWE of the values the SDL references as
+    ``ac-secret://NAME``, passed on unchanged; ``sealed_names`` lists the names it covers,
+    which cannot be read from it. The steps above can change the SDL text, so a seal bound to
+    the text is best given as a function: it is called once with the exact text submitted and
+    returns the seal. The SDL file is read once. Refused before submitting, on the prepared
+    text that is sent: a reference ``sealed_names`` does not list. And one rule for
+    ``env_vars``: an entry is refused when its value is not a whole ``ac-secret://NAME``
+    reference and its variable is set to a reference in the SDL as read, or is itself one
+    of the sealed names; a value that is a reference is allowed, and the name it names is
+    then checked by the coverage rule above. A seal is refused when it is not a compact JWE
+    by the rules of ``_check_seal``, or when it is bound to another text.
     """
     api_key = api_key or os.environ.get("AKASH_API_KEY")
     if not api_key:
         raise RuntimeError(
             "AKASH_API_KEY environment variable not set. Set AKASH_API_KEY before calling update."
         )
+    if (sealed_secrets is None) != (not sealed_names):
+        raise RuntimeError(SEALED_NAMES_REQUIRED)
 
     if active() and not canonical_dseq(dseq):
         raise RuntimeError("Private update identity was not verified; no update submitted")
@@ -3344,10 +3799,31 @@ def update(
 
     # Step 1: Read + validate + transform SDL (identical to deploy).
     _log(logging.INFO, "STEP 1: Preparing SDL")
-    sdl_content = _prepare_sdl_content(sdl_path, image=image, env_vars=env_vars, run_id=None)
+    read: list[str] = []
+    sdl_content = _prepare_sdl_content(
+        sdl_path, image=image, env_vars=env_vars, run_id=None, read_into=read
+    )
+    names = set(sealed_names or ())
+    if sealed_secrets is not None:
+        # One read of the file serves both checks: the conflict check takes its variables
+        # from the text as read, before any --env value replaced a reference in it, and
+        # the coverage check takes its references from the prepared text, the text that
+        # gets submitted.
+        _, variables = _sealed_references(read[0])
+        for entry in env_vars or ():
+            variable, _, value = str(entry).partition("=")
+            if not _SEALED_REFERENCE_RE.fullmatch(value) and variable in (names | variables):
+                raise RuntimeError(SEALED_ENV_CONFLICT)
+        references, _ = _sealed_references(sdl_content)
+        if not references <= names:
+            raise RuntimeError(SEALED_NAME_UNLISTED)
     sdl_content = _restamp_charter_for_update(client, str(dseq), sdl_content, charter_id)
     sdl_content = _restamp_run_for_update(client, str(dseq), sdl_content)
     protect_content(sdl_content)
+    sealed: dict[str, str] = {}
+    if sealed_secrets is not None:
+        seal = sealed_secrets(sdl_content) if callable(sealed_secrets) else sealed_secrets
+        sealed["sealed_secrets"] = _check_seal(seal, sdl_content)
 
     # Step 2: Submit the in-place update.
     _log(
@@ -3355,7 +3831,7 @@ def update(
         f"STEP 2: Submitting in-place update for deployment {display(dseq, 'dseq')}...",
     )
     try:
-        result = client.update_deployment(str(dseq), sdl_content)
+        result = client.update_deployment(str(dseq), sdl_content, **sealed)
     except RuntimeError as e:
         _log(logging.ERROR, f"Update FAILED: {error_text(e)}")
         raise RuntimeError(

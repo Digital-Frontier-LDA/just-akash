@@ -52,6 +52,7 @@ reference under ``deployment.<service>.<KEY>`` carry this marker.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import textwrap
 from pathlib import Path
@@ -100,6 +101,18 @@ _KEY_RE = re.compile(
 _BLOCK_OPEN_RE = re.compile(r":\s*[|>][0-9+-]*\s*$|^\s*-\s*[|>][0-9+-]*\s*$")
 
 
+def canonical_json_document(doc: dict) -> str:
+    """The canonical submission form of one parsed SDL (just-akash-at3, GA D-20261222-233, b).
+
+    ASCII-escaped JSON — which is valid YAML — with none of the ambiguity PyYAML and the
+    Console's js-yaml disagree on: no duplicate keys, no merge keys, no anchors or aliases,
+    no tags, one document, no BOM. Key order is the document's, so gseq order and the
+    receipt's group population are exactly what the operator wrote. `allow_nan=False` keeps
+    the text strict JSON: a value no JSON can carry is a refusal, never a guess.
+    """
+    return json.dumps(doc, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+
+
 def is_templated(key: str) -> bool:
     """True if `key` is a shell template rather than a literal placement key.
 
@@ -135,6 +148,9 @@ def placement_keys(text: str) -> list[str]:
     Still a line scanner rather than yaml.safe_load: sdl/github-runner-probe.yaml is
     templated and does not parse, and a guard that silently skips the files it cannot read
     is not a guard.
+
+    A JSON document (valid YAML) gets no special case: GA D-20261225-521 keeps the
+    canonical form out of deploy(), so the line walk reads a JSON SDL exactly as on main.
     """
     keys: list[str] = []
     lines = text.split("\n")
@@ -285,6 +301,10 @@ def _rewrite_keys(sdl_text: str, targets: dict[str, str]) -> str:
     alias). Any other line whose key merely shares the name (``params: {just-akash-x: 1}``)
     is data a workload reads and stays as it is. A service written as one flow mapping
     (``web: {just-akash-runner: {...}}``) has its reference renamed inside the mapping.
+
+    No JSON branch (GA D-20261225-521): the canonical form is not reachable through
+    deploy(), and a JSON SDL is rewritten by the line walk like any other text — which
+    finds no key in it, exactly as on main — never re-serialised.
     """
     # A LINE WALK, not a regex over the document, and for the same reason
     # `placement_keys` is one: an SDL may embed a whole YAML document inside a block

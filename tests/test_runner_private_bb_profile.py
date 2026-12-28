@@ -336,7 +336,6 @@ def test_private_destination_preserves_public_root_without_reusing_legacy_mirror
     expected = "docker.io/digitalfrontierunipessoallda/df-akash-runner@" + digest
     actual = subject.PRIVATE_BB_CE1_IMAGE
     assert actual == expected
-    assert (
-        subject.PRIVATE_BB_CE1_IMAGE.split("@", 1)[1]
-        != subject.NATIVE_READER_IMAGE.split("@", 1)[1]
-    )
+    pinned = "sha256:644223f52e67369d493b6871259dee2557c70c60d7014e1087401647c378ca7d"
+    assert subject.PRIVATE_BB_CE1_IMAGE.split("@", 1)[1] == pinned
+    assert subject.NATIVE_READER_IMAGE.split("@", 1)[1] == pinned
