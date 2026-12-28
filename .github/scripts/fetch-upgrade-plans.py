@@ -11,25 +11,31 @@ This is the I/O boundary of the plan watch: it touches the network and the GitHu
 only. The pure decisions (which plan is the newest, what to render) live in
 planwatch.planwatch and are unit-tested; this file just assembles the input.
 
-Stdlib only (urllib). Uses GITHUB_TOKEN when present for API rate headroom; an unauthenticated
-runner IP is shared, and 25 calls/hour would crowd the 60/h anonymous limit.
+Stdlib only (urllib). Actions must provide GITHUB_TOKEN. The previous telemetry feed
+limits commit lookups to the published version and newer versions.
 """
 
 from __future__ import annotations
 
+import argparse
 import calendar
 import json
 import os
 import sys
 import time
 import urllib.request
+from pathlib import Path
+
+# Running this script directly puts .github/scripts on the import path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from planwatch.planwatch import read_previous, version_key
 
 NET_REPO = "akash-network/net"
 UPGRADES_PATH = "mainnet/upgrades"
 API = "https://api.github.com"
 
 
-def _get(path: str) -> dict | list:
+def _get(path: str) -> list:
     # S310 is satisfied by construction: the base is the constant API (https), and `path`
     # is always a /repos/... API route built in this file, never caller-controlled. The
     # noqa marks both the Request and the urlopen that consume it.
@@ -46,16 +52,15 @@ def _get(path: str) -> dict | list:
         },
     )
     with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - see above
-        return json.load(resp)
+        data = json.load(resp)
+    if not isinstance(data, list):
+        raise ValueError("Expected a JSON array from GitHub")
+    return data
 
 
 def _last_commit_date(path: str) -> int | None:
-    """Unix time of the newest commit touching `path`, or None if it does not exist."""
-    try:
-        commits = _get(f"/repos/{NET_REPO}/commits?path={path}&per_page=1")
-    except Exception as exc:  # noqa: BLE001 - any API error means "not announced", reported below
-        print(f"warning: no commit date for {path}: {exc}", file=sys.stderr)
-        return None
+    """Return None only for a successful, empty commit history."""
+    commits = _get(f"/repos/{NET_REPO}/commits?path={path}&per_page=1")
     if not commits:
         return None
     # calendar.timegm treats the struct as UTC. The committer date is UTC; time.mktime would
@@ -65,17 +70,41 @@ def _last_commit_date(path: str) -> int | None:
 
 
 def main() -> int:
-    entries = _get(f"/repos/{NET_REPO}/contents/{UPGRADES_PATH}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--previous", type=Path, help="Last published telemetry .prom file")
+    args = parser.parse_args()
+    if os.getenv("GITHUB_ACTIONS") == "true" and not os.getenv("GITHUB_TOKEN", "").strip():
+        print("GITHUB_TOKEN is required in Actions", file=sys.stderr)
+        return 1
+
     plans: dict[str, int] = {}
-    for entry in entries:
-        if entry.get("type") != "dir":
-            continue
-        name = entry["name"]
-        ts = _last_commit_date(f"{UPGRADES_PATH}/{name}/info.json")
-        if ts is not None:
-            plans[name] = ts
-        else:
-            print(f"note: {name} has no info.json (not announced); skipping", file=sys.stderr)
+    path = UPGRADES_PATH
+    try:
+        previous = read_previous(args.previous) if args.previous else None
+        floor = version_key(previous) if previous else None
+        entries = _get(f"/repos/{NET_REPO}/contents/{UPGRADES_PATH}")
+        for entry in entries:
+            path = UPGRADES_PATH
+            if entry["type"] != "dir":
+                continue
+            name = entry["name"]
+            key = version_key(name)
+            if key is None:
+                print(f"WARNING: skipping non-version directory {name}", file=sys.stderr)
+                continue
+            if floor is not None and key < floor:
+                continue
+            path = f"{UPGRADES_PATH}/{name}/info.json"
+            ts = _last_commit_date(path)
+            if ts is None:
+                print(f"note: {name} has no info.json (not announced)", file=sys.stderr)
+            else:
+                plans[name] = ts
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"Failed to fetch {path}: {exc}", file=sys.stderr)
+        return 1
+
+    # Keep stdout empty until the entire set of required lookups has succeeded.
     json.dump(plans, sys.stdout, sort_keys=True)
     sys.stdout.write("\n")
     return 0
