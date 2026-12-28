@@ -595,7 +595,6 @@ def _ssh_until_listening(
     deadline_s: float = SSH_READY_DEADLINE_S,
     interval_s: float = SSH_READY_INTERVAL_S,
     attempt_timeout_s: float = SSH_ATTEMPT_TIMEOUT_S,
-    _run=subprocess.run,
     _sleep=time.sleep,
     _clock=time.monotonic,
 ) -> tuple[subprocess.CompletedProcess | None, int, float]:
@@ -613,7 +612,9 @@ def _ssh_until_listening(
     while True:
         attempts += 1
         try:
-            result = _run(cmd, capture_output=True, text=True, timeout=attempt_timeout_s)
+            # Called here, not injected: tests/test_no_shell_subprocess.py judges every
+            # subprocess.run at its call site, and tests patch it instead.
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=attempt_timeout_s)
         except subprocess.TimeoutExpired:
             result = None
             reason = f"attempt timed out after {attempt_timeout_s}s"

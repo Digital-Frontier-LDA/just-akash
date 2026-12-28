@@ -66,7 +66,11 @@ def scripted(ft: FakeTime, outcomes):
 
 
 def wait(ft: FakeTime, run, **kw):
-    return e2e._ssh_until_listening(CMD, _run=run, _sleep=ft.sleep, _clock=ft.clock, **kw)
+    # Patched, not injected: the wait calls subprocess.run at its own call site so the
+    # no-shell ratchet (tests/test_no_shell_subprocess.py) can judge it.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(e2e.subprocess, "run", run)
+        return e2e._ssh_until_listening(CMD, _sleep=ft.sleep, _clock=ft.clock, **kw)
 
 
 def test_a_dropped_connection_is_retried_until_sshd_answers():
@@ -92,6 +96,7 @@ def test_an_answer_is_returned_on_the_first_attempt(outcome):
     run, calls = scripted(ft, [outcome, (0, GOOD, "")])
     result, attempts, _ = wait(ft, run)
     assert attempts == 1 and calls["n"] == 1 and ft.sleeps == []
+    assert result is not None
     assert (result.returncode, result.stdout, result.stderr) == outcome
 
 
