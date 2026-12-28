@@ -1491,15 +1491,20 @@ def _extract_gseq(bid: dict[str, Any]) -> int | None:
         return None
 
 
+def _raw_bid_price(bid: dict[str, Any]) -> Any:
+    """Read the selected price before applying display defaults or rounding."""
+    if not isinstance(bid, dict):
+        return None
+    nested = bid.get("bid", {})
+    nested_price = nested.get("price", {}) if isinstance(nested, dict) else {}
+    return bid.get("price", nested_price)
+
+
 def _extract_bid_price(bid: dict[str, Any]) -> tuple:
     # Display-only fallback denom for malformed bids that omit `denom`. The
     # real denom comes from the bid response when present. Default to BME-era
     # `uact`; legacy `uakt` is no longer canonical.
-    if not isinstance(bid, dict):
-        return (float("inf"), "uact")
-    nested = bid.get("bid", {})
-    nested_price = nested.get("price", {}) if isinstance(nested, dict) else {}
-    price = bid.get("price", nested_price)
+    price = _raw_bid_price(bid)
     if isinstance(price, dict):
         raw_amount = price.get("amount", float("inf"))
         try:

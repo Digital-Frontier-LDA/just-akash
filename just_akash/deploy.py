@@ -24,6 +24,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, NoReturn, TypedDict, cast
 
@@ -62,6 +63,7 @@ from .api import (
     _extract_gseq,
     _extract_owner,
     _extract_provider,
+    _raw_bid_price,
 )
 from .charter import Charter
 from .deployment_receipt import (
@@ -740,6 +742,21 @@ def _read_back_timed_out_create(
 def _fmt_price(bid) -> str:
     amount, denom = _extract_bid_price(bid)
     return f"{amount} {display(denom, 'denom')}"
+
+
+def _bid_within_ceiling(bid: dict[str, Any], ceiling: int) -> bool:
+    price = _raw_bid_price(bid)
+    if not isinstance(price, dict) or price.get("denom") != "uact":
+        return False
+    raw = price.get("amount")
+    # JSON integers are exact. A decoded float may already have lost precision.
+    if not isinstance(raw, (str, int)) or isinstance(raw, bool):
+        return False
+    try:
+        amount = Decimal(raw)
+    except InvalidOperation:
+        return False
+    return amount.is_finite() and 0 <= amount <= ceiling
 
 
 def _bid_state(b) -> str:
@@ -3212,7 +3229,7 @@ def deploy(
     def _redeploy_and_reselect(
         reason: str = "all bids stale",
         deprioritize: frozenset[str] = frozenset(),
-    ) -> tuple[str, str, str, float, str, int]:
+    ) -> tuple[str, str, str, dict[str, Any], int]:
         """Close the stale/gone order and create a fresh one (issue #19), then select
         a fresh open bid on it.
 
@@ -3223,7 +3240,7 @@ def deploy(
         ``deprioritize`` names providers that already failed to lease this
         workload, so the fresh order prefers a different one (issue #84).
 
-        Returns ``(dseq, manifest, provider, price_amount, price_denom)`` for the
+        Returns ``(dseq, manifest, provider, raw_bid, group)`` for the
         re-created order. Raises RuntimeError with an accurate cause if the round
         fails; any newly-created order is cleaned up before raising.
         """
@@ -3332,8 +3349,7 @@ def deploy(
             str(new_dseq),
             new_manifest,
             fresh_provider,
-            amount,
-            denom,
+            fresh,
             _extract_gseq(fresh) or 1,
         )
 
@@ -3357,9 +3373,7 @@ def deploy(
     while True:
         attempt += 1
         # A retry can select a different bid. Check every attempt before leasing.
-        if max_bid_uact is not None and (
-            price_denom != "uact" or not 0 <= price_amount <= max_bid_uact
-        ):
+        if max_bid_uact is not None and not _bid_within_ceiling(selected_bid, max_bid_uact):
             _close_refused_deployment(client, str(dseq))
             raise RuntimeError(BID_PRICE_REFUSAL)
         if charter is not None and price_denom != "uact":
@@ -3441,6 +3455,7 @@ def deploy(
                     fresh_bids = []
                 next_bid = _next_open_bid(fresh_bids, failed_providers)
                 if next_bid is not None:
+                    selected_bid = next_bid
                     provider = _extract_provider(next_bid) or ""
                     # The group travels with the provider on EVERY reselection. This
                     # retry picks a different bid on the SAME order; the replacement may
@@ -3479,14 +3494,13 @@ def deploy(
                 )
                 failed_providers.clear()
                 try:
-                    dseq, manifest, provider, price_amount, price_denom, lease_gseq = (
-                        _redeploy_and_reselect(
-                            reason="order un-leaseable (404 'no lease for deployment')"
-                            if no_order
-                            else "all bids stale",
-                            deprioritize=deprioritize,
-                        )
+                    dseq, manifest, provider, selected_bid, lease_gseq = _redeploy_and_reselect(
+                        reason="order un-leaseable (404 'no lease for deployment')"
+                        if no_order
+                        else "all bids stale",
+                        deprioritize=deprioritize,
                     )
+                    price_amount, price_denom = _extract_bid_price(selected_bid)
                 except RuntimeError as redeploy_err:
                     emit(
                         Code.REDEPLOY_FAILED,

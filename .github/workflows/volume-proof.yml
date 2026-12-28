@@ -9,12 +9,6 @@ on:
         required: true
         options: [p1, p2, p3, p4, p5]
 
-# Share the wallet lock with smoke and canary. Concurrent transactions race
-# on the account sequence, and cancellation can strand a live deployment.
-concurrency:
-  group: akash-wallet
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
@@ -149,11 +143,12 @@ jobs:
 
           fields(env, {
               "name": str, "protection_rules": list, "deployment_branch_policy": dict,
+              "can_admins_bypass": bool,
           }, identity | {
               "url": str, "html_url": str, "created_at": str, "updated_at": str,
-              "can_admins_bypass": bool,
           })
           require(env["name"] == "volume-proof")
+          require(env["can_admins_bypass"] is False)
           policy = env["deployment_branch_policy"]
           fields(policy, {"custom_branch_policies": bool, "protected_branches": bool})
           require(policy["custom_branch_policies"] and not policy["protected_branches"])
@@ -171,15 +166,29 @@ jobs:
           require(default and branch["type"] == "branch" and branch["name"] == default)
           '
 
-  proof:
+  # Wait for approval without blocking scheduled wallet operations.
+  gate:
     needs: preflight
     environment: volume-proof
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
+    timeout-minutes: 5
+    steps:
+      - *check-protection
+
+  proof:
+    needs: gate
+    concurrency:
+      group: akash-wallet
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     # Allow 35 minutes for setup, 125 for the proof, 20 each for receipt
-    # recovery and the sweep, and 1 for the summary. Leave 9 minutes spare.
+    # recovery and the sweep, 4 for upload and 1 for the summary. Leave 5 spare.
     timeout-minutes: 210
     steps:
       # A writer can dispatch a branch or tag whose checkout would run its own
@@ -322,6 +331,16 @@ jobs:
               fi ;;
           esac
           exit "$failed"
+
+      - name: Preserve unresolved volume proof deployment receipts
+        if: always()
+        timeout-minutes: 4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: volume-proof-deployment-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/just-akash-deployment-receipts/provider-smoke-*.json
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Report result
         if: always()
