@@ -324,6 +324,8 @@ class TestCliDeployPassesArgs:
                     "30",
                     "--bid-wait-retry",
                     "60",
+                    "--max-bid-uact",
+                    "1000",
                 ],
             )
         assert exc_info.value.code == 0
@@ -333,6 +335,7 @@ class TestCliDeployPassesArgs:
             image="ubuntu:22.04",
             bid_wait=30,
             bid_wait_retry=60,
+            max_bid_uact=1000,
             env_vars=[],
             preferred_providers=None,
             backup_providers=None,

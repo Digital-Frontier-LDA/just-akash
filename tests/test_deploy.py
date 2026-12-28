@@ -295,6 +295,36 @@ class TestDeployOnlyForeignBids:
             deploy(sdl_path=str(sdl_file), bid_wait=10, bid_wait_retry=10)
 
 
+@pytest.mark.parametrize(
+    ("amount", "ceiling", "allowed"), [(1001, 1000, False), (1000, 1000, True), (1001, None, True)]
+)
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_bid_ceiling_before_lease(
+    MockAPI, mock_time, tmp_path, monkeypatch, amount, ceiling, allowed
+):
+    monkeypatch.setenv("AKASH_API_KEY", "test-key")
+    monkeypatch.delenv("AKASH_PROVIDERS", raising=False)
+    sdl_file = tmp_path / "sdl.yaml"
+    sdl_file.write_text(SDL_YAML)
+    client = MockAPI.return_value
+    client.create_deployment.return_value = {"dseq": "12345", "manifest": "abc"}
+    client.get_bids.return_value = [_make_bid("akash1prov", amount, "uact")]
+    mock_time.time.side_effect = _time_mock()
+
+    def run():
+        deploy(str(sdl_file), bid_wait=10, bid_wait_retry=10, max_bid_uact=ceiling)
+
+    if allowed:
+        run()
+        client.create_lease.assert_called_once()
+    else:
+        with pytest.raises(RuntimeError, match="^Selected bid outside price ceiling$"):
+            run()
+        client.create_lease.assert_not_called()
+        client.close_deployment.assert_called_once_with("12345")
+
+
 class TestDeploySuccess:
     @patch("just_akash.deploy.time")
     @patch("just_akash.deploy.AkashConsoleAPI")
