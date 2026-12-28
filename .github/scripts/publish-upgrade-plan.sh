@@ -24,8 +24,8 @@ DEST="upgrade-plan-metrics.prom"
 # announced side is empty and the feed's staleness backstop has no series to age out against.
 # Leaving the last good file in place is the honest outcome for a failed run.
 if [ ! -s "$SRC_PROM" ]; then
-  echo "Refusing to publish an empty exposition ($SRC_PROM) — leaving the last good one."
-  exit 0
+  echo "Refusing to publish a missing or empty exposition ($SRC_PROM)." >&2
+  exit 1
 fi
 
 git config user.name "github-actions[bot]"
@@ -51,13 +51,16 @@ else
   git -C "$tmp" rm -rf . >/dev/null 2>&1 || true
 fi
 
+# Another run may have advanced telemetry since the fetch job read it.
+trap 'git worktree remove --force "$tmp"' EXIT
+python3 -m planwatch.planwatch --check-publish "$tmp/$DEST" "$SRC_PROM"
+
 cp "$SRC_PROM" "$tmp/$DEST"
 git -C "$tmp" add "$DEST"
 if git -C "$tmp" diff --cached --quiet; then
-  echo "No announced-plan change to publish."
+  echo "The published feed is already byte-for-byte identical."
 else
   git -C "$tmp" commit -m "data(upgrade-plan): announced-plan feed from run ${RUN_ID:-manual}"
   git -C "$tmp" push origin "$BRANCH"
   echo "Published the announced-plan feed to '$BRANCH' ($DEST)."
 fi
-git worktree remove --force "$tmp"
