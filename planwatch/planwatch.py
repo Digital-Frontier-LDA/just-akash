@@ -159,11 +159,22 @@ def render_exposition(
 
 
 def read_previous(path: pathlib.Path) -> str | None:
-    """Only an absent file is a first publication. Reject an unreadable or broken feed."""
+    """An absent file or a previous no-plan exposition sets no version floor."""
     try:
-        return feed_plan(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
+
+    # Older runs could publish just the two liveness samples. A truncated feed
+    # or a conflicting announcement must not silently clear the version floor.
+    samples = [line for line in text.splitlines() if line and not line.startswith("#")]
+    if "akashnet_upgrade_plan_watch_up 0" in samples:
+        if len(samples) != 2 or not re.fullmatch(
+            r"akashnet_upgrade_plan_watch_published_at_seconds [0-9]+", samples[1]
+        ):
+            raise ValueError("Invalid no-plan feed")
+        return None
+    return feed_plan(text)
 
 
 def main(argv: list[str] | None = None) -> int:
