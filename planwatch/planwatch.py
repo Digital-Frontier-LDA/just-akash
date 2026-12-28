@@ -79,6 +79,29 @@ def newest_plan(plans: dict[str, float]) -> str | None:
     return best
 
 
+def feed_plan(text: str) -> str:
+    """Read the single announced series emitted by render_exposition."""
+    names = re.findall(r'^akashnet_upgrade_plan_announced\{plan="([^"\n]+)"\} 1$', text, re.M)
+    if len(names) != 1 or version_key(names[0]) is None:
+        raise ValueError("Expected one versioned announced plan in the feed")
+    return names[0]
+
+
+def should_publish(previous: str | None, candidate: str) -> bool:
+    """Refuse a regression and skip a repeat of the same plan."""
+    new = version_key(candidate)
+    if new is None:
+        raise ValueError(f"Invalid candidate plan: {candidate}")
+    if previous is None:
+        return True
+    old = version_key(previous)
+    if old is None:
+        raise ValueError(f"Invalid published plan: {previous}")
+    if new < old:
+        raise ValueError(f"Refusing to replace published plan {previous} with older {candidate}")
+    return candidate != previous
+
+
 def esc(value: object) -> str:
     """Escape a Prometheus label value (backslash, quote, newline)."""
     return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
@@ -100,7 +123,7 @@ def render_exposition(
 
     Plus the section's own liveness, which the df-grafana staleness backstop reads:
       * akashnet_upgrade_plan_watch_published_at_seconds — when THIS feed last ran
-        (advances every run, unlike the stable _at above).
+        (the publisher skips unchanged plans).
       * akashnet_upgrade_plan_watch_up — 1 when we determined a plan, 0 when the
         newest dir did not parse as a version (the death state). On 0 there is NO
         announced series, so the rule's announced side is empty AND watch_up==0 pages:
@@ -137,20 +160,48 @@ def render_exposition(
     return "\n".join(out) + "\n"
 
 
+def read_previous(path: pathlib.Path) -> str | None:
+    """Only an absent file is a first publication. Reject an unreadable or broken feed."""
+    try:
+        return feed_plan(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument(
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
         "--plans",
-        required=True,
         help="JSON mapping of upgrade dir name -> announced_at seconds, e.g. "
         '{"v2.3.0": 1764501840}. The workflow builds this from the net repo listing.',
     )
-    ap.add_argument("--out", required=True, help="Exposition .prom file to write")
+    mode.add_argument(
+        "--check-publish",
+        nargs=2,
+        type=pathlib.Path,
+        metavar=("CURRENT", "CANDIDATE"),
+        help="Compare feeds before publication. Only CURRENT may be absent.",
+    )
+    ap.add_argument("--out", help="Exposition .prom file to write")
     a = ap.parse_args(argv)
 
+    if a.check_publish:
+        current, candidate = a.check_publish
+        try:
+            previous = read_previous(current)
+            proposed = feed_plan(candidate.read_text(encoding="utf-8"))
+            print("publish" if should_publish(previous, proposed) else "unchanged")
+        except (OSError, ValueError) as exc:
+            print(f"Cannot publish upgrade plan: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    if not a.out:
+        ap.error("--plans requires --out")
     plans = json.loads(pathlib.Path(a.plans).read_text(encoding="utf-8"))
     # Surface a skipped non-version dir loudly: it is the one input that would otherwise
     # make the feed report the wrong plan (or none) without complaint.
