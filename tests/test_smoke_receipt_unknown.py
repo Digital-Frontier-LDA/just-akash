@@ -7,6 +7,8 @@ nothing here can create, fund or close a deployment.
 
 from __future__ import annotations
 
+import json
+import signal
 import subprocess
 import sys
 import time
@@ -16,7 +18,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from just_akash import _confidential
+from just_akash import _confidential, _e2e
 from just_akash import smoke_providers as sp
 
 OWNER = "akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee"
@@ -192,6 +194,102 @@ deployment:
 """
 NO_BID_LINE = "NO BID FROM 1 allowlisted provider(s)"
 AUTH = "API Error (401): Invalid API key"
+
+
+@pytest.fixture
+def interrupted_proof(tmp_path, monkeypatch):
+    from just_akash import paid_create
+    from just_akash.deployment_receipt import (
+        mark_create_response_received,
+        mark_submitting,
+        prepare_receipt,
+    )
+
+    dseq = str(time.time_ns())
+    result = tmp_path / "result.json"
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setattr(_e2e, "_REGISTERED_DSEQ_REFS", [])
+    monkeypatch.setattr(_e2e, "_SIGNAL_HANDLERS_INSTALLED", True)
+    monkeypatch.setattr(sp, "_vp_close_on_chain", lambda _: "closed")
+    monkeypatch.setattr(sp, "_wait_ready", lambda *a, **kw: False)
+    destroy = Mock(return_value=True)
+    monkeypatch.setattr(paid_create, "robust_destroy", destroy)
+    monkeypatch.setattr(_e2e, "robust_destroy", destroy)
+
+    def create(command, **kwargs):
+        args = dict(zip(command, command[1:], strict=False))
+        prepared = prepare_receipt(
+            args["--receipt-path"],
+            operation_id=args["--receipt-operation-id"],
+            owner=OWNER,
+            sdl_content=STAMPED_SDL,
+        )
+        submitting = mark_submitting(*prepared)
+        mark_create_response_received(*submitting, dseq=dseq, deployment_response={})
+        return _completed(returncode=0)
+
+    child = Mock(side_effect=create)
+    monkeypatch.setattr(sp, "_run", child)
+
+    def run():
+        child.reset_mock()
+        destroy.reset_mock()
+        with pytest.raises(SystemExit) as stopped:
+            sp.volume_proof("target", {"baseline": "sdl"}, "", str(result))
+        assert stopped.value.code == 130
+        child.assert_called_once()
+        destroy.assert_called_once()
+        assert destroy.call_args.args == (dseq,)
+        assert destroy.call_args.kwargs["owner"] == OWNER
+        assert destroy.call_args.kwargs["groups"]
+        assert json.loads(result.read_text())["verdict"] == "FAILED"
+
+    return run, child
+
+
+def test_interrupt_during_receipt_read_closes_created_deployment(interrupted_proof, monkeypatch):
+    from just_akash import paid_create
+
+    run, _ = interrupted_proof
+    decode = paid_create.decode_receipt
+
+    def interrupt_once(payload):
+        monkeypatch.setattr(paid_create, "decode_receipt", decode)
+        _e2e._signal_handler(signal.SIGTERM, None)
+
+    monkeypatch.setattr(paid_create, "decode_receipt", interrupt_once)
+    run()
+
+
+def test_interrupt_at_each_step_before_registration_closes_created_deployment(interrupted_proof):
+    # Record the executed steps without pinning line numbers. Replay each interruption
+    # separately, including the last line before cleanup can see the DSEQ.
+    run, child = interrupted_proof
+    steps = []
+    target = None
+
+    def trace(frame, event, arg):
+        if frame.f_code is not sp._deploy.__code__:
+            return None
+        if event == "line" and child.called and not frame.f_locals["dseq_ref"]["dseq"]:
+            steps.append(frame.f_lineno)
+            if len(steps) == target:
+                _e2e._signal_handler(signal.SIGINT, None)
+        return trace
+
+    previous = sys.gettrace()
+    try:
+        sys.settrace(trace)
+        ref = {"dseq": None}
+        assert sp._deploy("sdl", "target", ref)[1] == "ok"
+        assert sp.verified_cleanup(ref)
+        assert steps
+        for target in range(1, len(steps) + 1):
+            steps.clear()
+            sys.settrace(trace)
+            run()
+    finally:
+        sys.settrace(previous)
 
 
 def _refused(operation_id: str, error: str) -> str:
