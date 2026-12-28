@@ -43,7 +43,6 @@ def test_manual_only_with_owner_gate_and_wallet_lock():
     assert "if" not in gate and not gate.get("continue-on-error")
     assert all("concurrency" not in scope for scope in (DOC, PREFLIGHT, gate))
     assert PROOF["needs"] == "gate"
-    assert "if" not in PROOF
     assert "environment" not in PROOF
     assert PROOF["concurrency"] == {"group": "akash-wallet", "cancel-in-progress": False}
     assert DOC["permissions"] == {"contents": "read"}
@@ -75,8 +74,8 @@ def test_preflight_has_only_read_token():
 
 def test_paid_job_rechecks_protection_before_checkout_or_secrets():
     assert STEPS[1] == PREFLIGHT["steps"][1]
-    assert "secrets" not in str(STEPS[:2])
-    assert "if" not in STEPS[2] and "if" not in STEPS[7]
+    assert "secrets" not in str(STEPS[:3])
+    assert all("if" not in step for step in STEPS[: PROOF_INDEX + 1])
 
 
 def _shell(script, **env):
@@ -87,6 +86,53 @@ def _shell(script, **env):
         capture_output=True,
         text=True,
     )
+
+
+def test_paid_job_requires_named_gate_success():
+    assert PROOF["needs"] == "gate"
+    assert PROOF.get("if") == "needs.gate.result == 'success'"
+
+
+def _dispatch_guard(attempt="1", workflow_sha="a" * 40, sha="a" * 40):
+    guard = STEPS[2]
+    return _shell(guard["run"], ATTEMPT=attempt, WORKFLOW_SHA=workflow_sha, DISPATCH_SHA=sha)
+
+
+def test_paid_job_accepts_only_first_attempt():
+    assert STEPS[2].get("env", {}).get("ATTEMPT") == "${{ github.run_attempt }}"
+    assert _dispatch_guard().returncode == 0
+    for attempt in ("2", "3", "0", "01", "", "invalid"):
+        assert _dispatch_guard(attempt=attempt).returncode != 0
+
+
+def test_paid_job_checks_its_own_default_branch_ref():
+    guard = STEPS[0]
+    assert "if" not in guard
+    assert _shell(guard["run"], REF="refs/heads/main", DEFAULT="main").returncode == 0
+    for ref in ("refs/heads/other", "refs/tags/main", ""):
+        assert _shell(guard["run"], REF=ref, DEFAULT="main").returncode != 0
+
+
+def test_paid_job_requires_workflow_commit_to_match_dispatch():
+    env = STEPS[2].get("env", {})
+    assert env.get("WORKFLOW_SHA") == "${{ github.workflow_sha }}"
+    assert env.get("DISPATCH_SHA") == "${{ github.sha }}"
+    assert _dispatch_guard().returncode == 0
+    assert _dispatch_guard(workflow_sha="b" * 40).returncode != 0
+    assert _dispatch_guard(workflow_sha="", sha="").returncode != 0
+
+
+def test_refused_second_attempt_still_runs_cleanup():
+    assert PROOF.get("if") == "needs.gate.result == 'success'"
+    assert _dispatch_guard(attempt="2").returncode != 0
+    close, sweep, prepare, upload = STEPS[PROOF_INDEX + 1 : -1]
+    assert "verified_cleanup(" in close["run"]
+    assert "--sweep-only" in sweep["run"]
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    for step in (close, sweep, prepare, upload):
+        assert step["if"] == "always()"
+        assert "attempt" not in step.get("run", "").lower()
+        assert "steps." not in str(step.get("env", {}))
 
 
 def _protection_responses():
@@ -317,23 +363,71 @@ def test_preflight_refuses_unverified_environment(job, case):
 def test_smoke_action_pins_and_sops_before_proof():
     smoke = yaml.safe_load((WORKFLOWS / "provider-smoke.yml").read_text(encoding="utf-8"))
     setup = smoke["jobs"]["smoke"]["steps"][1:7]
-    assert [s.get("uses") for s in STEPS[2:8]] == [s.get("uses") for s in setup]
-    assert STEPS[7]["uses"] == "./.github/actions/sops-env"
-    assert STEPS[7]["with"] == setup[-1]["with"]
+    assert [s.get("uses") for s in STEPS[3:PROOF_INDEX]] == [s.get("uses") for s in setup]
+    assert STEPS[PROOF_INDEX - 1]["uses"] == "./.github/actions/sops-env"
+    assert STEPS[PROOF_INDEX - 1]["with"] == setup[-1]["with"]
     smoke_upload = next(
         s
         for s in smoke["jobs"]["smoke"]["steps"]
         if s.get("with", {}).get("name", "").startswith("provider-smoke-deployment-receipts-")
     )
-    assert [s for s in STEPS[8:] if "uses" in s] == [STEPS[-2]]
+    assert [s for s in STEPS[PROOF_INDEX:] if "uses" in s] == [STEPS[-2]]
     upload = STEPS[-2]
-    assert STEPS[-3]["id"] == "sweep"
+    assert STEPS[-4]["id"] == "sweep"
     assert upload["if"] == "always()"
     assert upload["uses"] == smoke_upload["uses"]
     assert upload["with"] == {
         **smoke_upload["with"],
         "name": "volume-proof-deployment-receipts-${{ github.run_id }}-${{ github.run_attempt }}",
+        "path": "${{ runner.temp }}/volume-proof-dseq.json",
+        "retention-days": 1,
     }
+
+
+def test_public_receipt_expires_after_one_day():
+    assert STEPS[-2]["with"]["retention-days"] == 1
+
+
+def _submitting_receipt(tmp_path, monkeypatch):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    path, operation, _ = receipt_environment("provider-smoke", unique=True)
+    return mark_submitting(
+        *prepare_receipt(
+            str(path),
+            operation_id=operation,
+            owner="akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee",
+            sdl_content="profiles: {placement: {probe: {}}}\ndeployment: {app: {probe: {}}}",
+        )
+    )
+
+
+def test_public_receipt_contains_only_dseq(tmp_path, monkeypatch):
+    submitting = _submitting_receipt(tmp_path, monkeypatch)
+    path = submitting[0]
+    upload = STEPS[-2]["with"]
+    assert upload["path"] == "${{ runner.temp }}/volume-proof-dseq.json"
+    public = tmp_path / "volume-proof-dseq.json"
+
+    def prepare():
+        stub = 'uv() { shift 2; "$PYTHON" "$@"; }\n'
+        result = _shell(stub + STEPS[-3]["run"], RUNNER_TEMP=str(tmp_path), PYTHON=sys.executable)
+        assert not (result.stdout or result.stderr)
+        return result.returncode
+
+    assert prepare() == 0
+    assert not public.exists()
+    mark_create_response_received(*submitting, dseq="42", deployment_response={})
+    private = path.read_bytes()
+    assert prepare() == 0
+    assert json.loads(public.read_text()) == {"dseq": "42"}
+    assert path.read_bytes() == private
+    public.unlink()
+    path.write_text(json.dumps({**json.loads(private), "dseq": "private"}))
+    assert prepare() != 0
+    assert not public.exists()
+    path.unlink()
+    assert prepare() == 0
+    assert not public.exists()
 
 
 def test_provider_env_only_emits_fixed_aliases():
@@ -384,11 +478,11 @@ def test_fixed_owned_choices_and_single_proof(tmp_path):
 
 
 def test_step_budgets_and_unconditional_verified_sweep():
-    proof, receipt, sweep, upload, summary = STEPS[PROOF_INDEX:]
+    proof, receipt, sweep, prepare, upload, summary = STEPS[PROOF_INDEX:]
     assert "if" not in proof
     assert VP_RUNTIME_LIMIT_S == 7200 and proof["timeout-minutes"] == 125
     assert PROOF["timeout-minutes"] >= sum(s["timeout-minutes"] for s in STEPS) + 5
-    assert receipt["if"] == sweep["if"] == upload["if"] == summary["if"] == "always()"
+    assert all(s["if"] == "always()" for s in (receipt, sweep, prepare, upload, summary))
     assert receipt["timeout-minutes"] == sweep["timeout-minutes"] == 20
     for step in (proof, receipt, sweep):
         assert f"+ {step['timeout-minutes']} * 60 - 240" in step["run"]
@@ -396,16 +490,8 @@ def test_step_budgets_and_unconditional_verified_sweep():
 
 @pytest.mark.parametrize("case", ["stopped", "failed-audit", "submitting"])
 def test_receipt_close_and_audit_before_slow_sweep(tmp_path, monkeypatch, case):
-    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
-    path, operation, _ = receipt_environment("provider-smoke", unique=True)
-    submitting = mark_submitting(
-        *prepare_receipt(
-            str(path),
-            operation_id=operation,
-            owner="akash1n4uut3vxmkdp8wsrya3q0qyddgqey0rh9as4ee",
-            sdl_content="profiles: {placement: {probe: {}}}\ndeployment: {app: {probe: {}}}",
-        )
-    )
+    submitting = _submitting_receipt(tmp_path, monkeypatch)
+    path = submitting[0]
     if case != "submitting":
         mark_create_response_received(*submitting, dseq="42", deployment_response={})
 
