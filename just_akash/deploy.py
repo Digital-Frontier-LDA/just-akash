@@ -94,7 +94,7 @@ from .provenance import (
 from .provider_capacity import capacity_by_provider
 from .request_profile import attach_profile, derive_resource_profiles, observed_gseq
 from .sdl_validate import SDLValidationError, validate_sdl
-from .smoke_providers import _probe_age_seconds
+from .smoke_providers import BID_PRICE_REFUSAL, _probe_age_seconds
 
 logger = logging.getLogger("akash.deploy")
 
@@ -1799,8 +1799,8 @@ def _post_charter(charter: Charter) -> tuple[charter_mod.FlynnCharterClient, str
     return flynn, charter_id
 
 
-def _close_charter_deployment(client, dseq: str) -> bool:
-    """Best-effort close after a charter refusal. True only when the close call returned:
+def _close_refused_deployment(client, dseq: str) -> bool:
+    """Best-effort close after a refusal. True only when the close call returned:
     a caller must never report "closed" for a deployment that may still be live."""
     try:
         client.close_deployment(dseq)
@@ -1850,7 +1850,7 @@ def _fund_charter_lease(
             logging.ERROR,
             f"CHARTER funding failed for {display(dseq, 'dseq')}: {error_text(e)} — closing",
         )
-        closed = _close_charter_deployment(client, dseq)
+        closed = _close_refused_deployment(client, dseq)
         outcome = "lease closed" if closed else "lease close FAILED; close it manually"
         emit(
             Code.CHARTER_DEPOSIT_FAILED,
@@ -1911,6 +1911,7 @@ def deploy(
     charter: Charter | None = None,
     recover_stale_on_conflict: bool = False,
     allow_third_party_providers: bool = False,
+    max_bid_uact: int | None = None,
 ) -> dict:
     if allow_third_party_providers:
         # GA D-20261222-244: the D-233 stop rule. Four reads each found an SDL that PyYAML and
@@ -3355,6 +3356,12 @@ def deploy(
     attempt = 0
     while True:
         attempt += 1
+        # A retry can select a different bid. Check every attempt before leasing.
+        if max_bid_uact is not None and (
+            price_denom != "uact" or not 0 <= price_amount <= max_bid_uact
+        ):
+            _close_refused_deployment(client, str(dseq))
+            raise RuntimeError(BID_PRICE_REFUSAL)
         if charter is not None and price_denom != "uact":
             # Refused BEFORE the lease: the deposit formula is uact/block, and a guessed
             # conversion is how a budget silently ends up a factor of 10^6 wrong. Checked on
@@ -3364,7 +3371,7 @@ def deploy(
                 f"Bid priced in {display(price_denom, 'denom')}, not uact — "
                 "cannot size the charter",
             )
-            closed = _close_charter_deployment(client, str(dseq))
+            closed = _close_refused_deployment(client, str(dseq))
             outcome = (
                 "deployment closed before lease"
                 if closed

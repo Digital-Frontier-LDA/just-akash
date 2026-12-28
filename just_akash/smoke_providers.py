@@ -254,7 +254,7 @@ profiles:
   placement:
     just-akash-smoke:
       pricing:
-        probe: { denom: uact, amount: 10000 }
+        probe: { denom: uact, amount: __MAX_BID_UACT__ }
 deployment:
   probe:
     just-akash-smoke:
@@ -278,6 +278,8 @@ def _beacon_url() -> str:
 # ephemeral storage, plus a ticker (one epoch-seconds line per second, from
 # boot, on the volume) so the gap between the old and the new container is
 # measurable from the file after each update.
+_VP_MAX_BID_UACT = 1000
+BID_PRICE_REFUSAL = "Selected bid outside price ceiling"
 _VP_STORAGE_EPHEMERAL = "        storage: [{ size: 5Gi }]"
 _VP_STORAGE_VOLUME = (
     "        storage:\n"
@@ -311,12 +313,13 @@ def _probe_sdl(marker: str, *, volume_proof: bool = False) -> str:
     """The probe SDL serving ``marker``.
 
     The daily smoke is ``_probe_sdl(INGRESS_BASELINE)`` -- byte for byte the
-    historical PROBE_SDL. With ``volume_proof`` the same probe also carries the
-    small persistent volume (class beta3, 1Gi) at /data and its ticker, started
-    at the top of the boot script; nothing else differs, so an update between
-    the variants changes only the marker.
+    historical PROBE_SDL. With ``volume_proof`` the probe has a lower bid
+    ceiling, a small persistent volume at /data and a ticker started at boot.
+    The baseline and updated volume probes differ only in their marker.
     """
-    sdl = _PROBE_SDL_TEMPLATE.replace("__SMOKE_MARKER__", marker)
+    ceiling = _VP_MAX_BID_UACT if volume_proof else 10000
+    sdl = _PROBE_SDL_TEMPLATE.replace("__MAX_BID_UACT__", str(ceiling))
+    sdl = sdl.replace("__SMOKE_MARKER__", marker)
     if volume_proof:
         sdl = (
             sdl.replace(_VP_STORAGE_EPHEMERAL, _VP_STORAGE_VOLUME, 1)
@@ -1195,7 +1198,9 @@ def _report_receipt_failure(
     )
 
 
-def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, str]:
+def _deploy(
+    sdl_path: str, provider: str, dseq_ref: dict, *, max_bid_uact: int | None = None
+) -> tuple[str | None, str]:
     """Deploy the probe pinned to ``provider``. Returns (dseq, note).
 
     dseq is None when the provider did not bid (note == "no-bid") or the deploy
@@ -1243,6 +1248,8 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         "--receipt-operation-id",
         operation_id,
     ]
+    if max_bid_uact is not None:
+        command.extend(["--max-bid-uact", str(max_bid_uact)])
     started_at = time.time()
     # Enter both handlers before create so there is no new try boundary between
     # the child's return and registration of the DSEQ for cleanup.
@@ -1334,6 +1341,9 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     # reachable at all: without it the DSEQ match short-circuits every one of them.
     if receipt_dseq and r.returncode == 0 and not timed_out:
         return receipt_dseq, "ok"
+    if max_bid_uact is not None and BID_PRICE_REFUSAL in out:
+        # The captured bid table must not reach the failure excerpt.
+        return None, BID_PRICE_REFUSAL
     # #376 review and Sentinel cbht79: once the create was SUBMITTED, a credit or credential
     # skip is read only from deploy's own refusal line for THIS operation (an AkashAPIError
     # from the Console, not an upstream timeout), never from error text: the Console's
@@ -3259,7 +3269,14 @@ def volume_proof(
     crashed = False  # a hard error: the verdict is FAILED whatever the phases scored
     try:
         t0 = time.monotonic()
-        deployed = _vp_call_until(deadline, _deploy, sdl_paths["baseline"], provider, dseq_ref)
+        deployed = _vp_call_until(
+            deadline,
+            _deploy,
+            sdl_paths["baseline"],
+            provider,
+            dseq_ref,
+            max_bid_uact=_VP_MAX_BID_UACT,
+        )
         finished = time.monotonic()
         timings["deploy"] = finished - t0
         if deployed is None or finished > deadline:
