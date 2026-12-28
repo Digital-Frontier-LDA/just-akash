@@ -295,6 +295,83 @@ class TestDeployOnlyForeignBids:
             deploy(sdl_path=str(sdl_file), bid_wait=10, bid_wait_retry=10)
 
 
+@pytest.mark.parametrize(
+    ("price", "ceiling", "allowed"),
+    [
+        ({"amount": 1001, "denom": "uact"}, 1000, False),
+        ({"amount": 1000, "denom": "uact"}, 1000, True),
+        ({"amount": "1000", "denom": "uact"}, 1000, True),
+        ({"amount": "1000.00000000000001", "denom": "uact"}, 1000, False),
+        ({"amount": "1000", "denom": "uakt"}, 1000, False),
+        ({"amount": "1000"}, 1000, False),
+        ("1000", 1000, False),
+        ({"amount": 1001, "denom": "uact"}, None, True),
+        ({"amount": "1000"}, None, True),
+        ("1000", None, True),
+    ],
+)
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_bid_ceiling_before_lease(
+    MockAPI, mock_time, tmp_path, monkeypatch, price, ceiling, allowed
+):
+    monkeypatch.setenv("AKASH_API_KEY", "test-key")
+    monkeypatch.delenv("AKASH_PROVIDERS", raising=False)
+    sdl_file = tmp_path / "sdl.yaml"
+    sdl_file.write_text(SDL_YAML)
+    client = MockAPI.return_value
+    client.create_deployment.return_value = {"dseq": "12345", "manifest": "abc"}
+    client.get_bids.return_value = [
+        {"id": {"provider": "akash1prov"}, "price": price, "state": "open"}
+    ]
+    mock_time.time.side_effect = _time_mock()
+
+    def run():
+        deploy(str(sdl_file), bid_wait=10, bid_wait_retry=10, max_bid_uact=ceiling)
+
+    if allowed:
+        run()
+        client.create_lease.assert_called_once()
+    else:
+        with pytest.raises(RuntimeError, match="^Selected bid outside price ceiling$"):
+            run()
+        client.create_lease.assert_not_called()
+        client.close_deployment.assert_called_once_with("12345")
+
+
+@pytest.mark.parametrize(
+    ("failure", "price", "closed"),
+    [
+        ("no longer open", {"amount": "1000"}, "12345"),
+        ("no lease for deployment", {"amount": "1000.00000000000001", "denom": "uact"}, "12346"),
+    ],
+)
+@patch("just_akash.deploy.time")
+@patch("just_akash.deploy.AkashConsoleAPI")
+def test_bid_ceiling_rechecks_replacement_bid(
+    MockAPI, mock_time, tmp_path, monkeypatch, failure, price, closed
+):
+    monkeypatch.setenv("AKASH_API_KEY", "test-key")
+    monkeypatch.delenv("AKASH_PROVIDERS", raising=False)
+    sdl_file = tmp_path / "sdl.yaml"
+    sdl_file.write_text(SDL_YAML)
+    mock_time.time.side_effect = _time_mock()
+    client = MockAPI.return_value
+    client.create_deployment.side_effect = [
+        {"dseq": "12345", "manifest": "abc"},
+        {"dseq": "12346", "manifest": "def"},
+    ]
+    initial = _make_bid("akash1prov", "1000", "uact")
+    fresh = {"bid": {"id": {"provider": "akash1other"}, "price": price, "state": "open"}}
+    client.get_bids.side_effect = lambda _: [fresh] if client.create_lease.called else [initial]
+    client.create_lease.side_effect = [RuntimeError(failure), {}]
+
+    with pytest.raises(RuntimeError, match="^Selected bid outside price ceiling$"):
+        deploy(str(sdl_file), bid_wait=10, bid_wait_retry=10, max_bid_uact=1000)
+    client.create_lease.assert_called_once()
+    client.close_deployment.assert_called_with(closed)
+
+
 class TestDeploySuccess:
     @patch("just_akash.deploy.time")
     @patch("just_akash.deploy.AkashConsoleAPI")

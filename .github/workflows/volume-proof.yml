@@ -1,0 +1,410 @@
+name: Volume proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Owned provider alias (in registry order)"
+        type: choice
+        required: true
+        options: [p1, p2, p3, p4, p5]
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 5
+    steps:
+      # Dispatch can target any branch or tag. Compare the full ref so a tag
+      # named after the default branch cannot pass. Reject before requesting
+      # approval, and repeat before checkout in the job with wallet access.
+      - name: Refuse to run from a non-default ref
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/$DEFAULT" ]; then
+            echo "::error::Only the default branch can run this workflow."
+            exit 1
+          fi
+
+      # Referencing a missing environment can create it without protection.
+      # Verify it from a job that never enters it or checks out the repository.
+      - &check-protection
+        name: Require reviewers and a single default branch policy
+        timeout-minutes: 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/environments/volume-proof"
+          # A literal NUL cannot occur in either JSON document.
+          {
+            gh api "$endpoint" &&
+            printf '\0' &&
+            gh api "$endpoint/deployment-branch-policies"
+          } | python3 -I -c '
+          import json
+          import os
+          import sys
+
+          def require(condition):
+              if not condition:
+                  raise SystemExit("Invalid environment protection")
+
+          def unique_object(pairs):
+              obj = dict(pairs)
+              require(len(obj) == len(pairs))
+              return obj
+
+          try:
+              raw_env, raw_policies = sys.stdin.buffer.read().decode("utf-8").split("\0")
+              env = json.loads(raw_env, object_pairs_hook=unique_object)
+              policies = json.loads(raw_policies, object_pairs_hook=unique_object)
+          except (ValueError, RecursionError):
+              raise SystemExit("Invalid protection response") from None
+
+          seen = {"id": set(), "node_id": set()}
+
+          def fields(obj, required, optional=None):
+              require(isinstance(obj, dict) and required.keys() <= obj.keys())
+              allowed = required | (optional or {})
+              for key, value in obj.items():
+                  require(key in allowed and isinstance(value, allowed[key]))
+                  if allowed[key] is int:
+                      require(type(value) is int)
+                  if key in seen:
+                      require(value > 0 if key == "id" else value.strip())
+                      require(value not in seen[key])
+                      seen[key].add(value)
+
+          identity = {"id": int, "node_id": str}
+          nullable_text = (str, type(None))
+          # Optional REST metadata for simple users and teams.
+          common = {"node_id": str, "type": str, "url": str, "html_url": str}
+          user = common | {
+              "login": str, "name": nullable_text, "email": nullable_text,
+              "avatar_url": str, "gravatar_id": nullable_text, "site_admin": bool,
+              "followers_url": str, "following_url": str, "gists_url": str,
+              "starred_url": str, "subscriptions_url": str, "organizations_url": str,
+              "repos_url": str, "events_url": str, "received_events_url": str,
+              "starred_at": str, "user_view_type": str,
+          }
+          team = common | {
+              "name": str, "slug": str, "description": nullable_text, "privacy": str,
+              "notification_setting": str, "permission": str, "members_url": str,
+              "repositories_url": str,
+          }
+
+          def check_reviewer(entry):
+              fields(entry, {"type": str, "reviewer": dict})
+              kind, reviewer = entry["type"], entry["reviewer"]
+              require(kind in ("User", "Team") and reviewer.get("type", kind) == kind)
+              if kind == "User":
+                  fields(reviewer, {"id": int}, user)
+              else:
+                  fields(reviewer, {"id": int}, team | {
+                      "parent": (dict, type(None)), "permissions": dict,
+                  })
+                  if reviewer.get("parent") is not None:
+                      parent = reviewer["parent"]
+                      fields(parent, {"id": int}, team | {"ldap_dn": nullable_text})
+                      require(parent.get("type", "Team") == "Team")
+                  if "permissions" in reviewer:
+                      fields(reviewer["permissions"], {
+                          "pull": bool, "triage": bool, "push": bool,
+                          "maintain": bool, "admin": bool,
+                      })
+
+          def check_rule(rule):
+              require(isinstance(rule, dict))
+              kind = rule.get("type")
+              if kind == "required_reviewers":
+                  fields(rule, {"type": str, "reviewers": list},
+                         identity | {"prevent_self_review": bool})
+                  require(1 <= len(rule["reviewers"]) <= 6)
+                  for reviewer in rule["reviewers"]:
+                      check_reviewer(reviewer)
+                  seen = {(r["type"], r["reviewer"]["id"]) for r in rule["reviewers"]}
+                  require(len(seen) == len(rule["reviewers"]))
+              elif kind == "wait_timer":
+                  fields(rule, {"type": str, "wait_timer": int}, identity)
+                  require(1 <= rule["wait_timer"] <= 43200)
+              else:
+                  require(kind == "branch_policy")
+                  fields(rule, {"type": str, **identity})
+
+          fields(env, {
+              "name": str, "protection_rules": list, "deployment_branch_policy": dict,
+              "can_admins_bypass": bool,
+          }, identity | {
+              "url": str, "html_url": str, "created_at": str, "updated_at": str,
+          })
+          require(env["name"] == "volume-proof")
+          require(env["can_admins_bypass"] is False)
+          policy = env["deployment_branch_policy"]
+          fields(policy, {"custom_branch_policies": bool, "protected_branches": bool})
+          require(policy["custom_branch_policies"] and not policy["protected_branches"])
+          rules = env["protection_rules"]
+          for rule in rules:
+              check_rule(rule)
+          kinds = {rule["type"] for rule in rules}
+          require(len(kinds) == len(rules) and "required_reviewers" in kinds)
+
+          fields(policies, {"total_count": int, "branch_policies": list})
+          require(policies["total_count"] == len(policies["branch_policies"]) == 1)
+          branch = policies["branch_policies"][0]
+          fields(branch, {"type": str, "name": str}, identity)
+          default = os.environ["DEFAULT"]
+          require(default and branch["type"] == "branch" and branch["name"] == default)
+          '
+
+  # Wait for approval without blocking scheduled wallet operations.
+  gate:
+    needs: preflight
+    environment: volume-proof
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - *check-protection
+
+  proof:
+    needs: gate
+    if: needs.gate.result == 'success'
+    concurrency:
+      group: akash-wallet
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    # Allow 36 minutes for setup, 125 for the proof, 20 each for receipt
+    # recovery and the sweep, 3 for the artifact and 1 for the summary. Leave 5 spare.
+    timeout-minutes: 210
+    steps:
+      # A writer can dispatch a branch or tag whose checkout would run its own
+      # local action and CLI with wallet access. Check the full ref before
+      # checkout so even a tag named after the default branch is refused.
+      - name: Refuse to run from a non-default ref
+        timeout-minutes: 1
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/$DEFAULT" ]; then
+            echo "::error::Only the default branch can run this workflow."
+            exit 1
+          fi
+
+      # Protection may have changed while waiting for approval or a rerun.
+      - *check-protection
+
+      # A failed-job rerun can reuse a previous gate result. Refuse it here
+      # so the unconditional cleanup steps still run.
+      - name: Require the original dispatch and workflow commit
+        timeout-minutes: 1
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$ATTEMPT" != "1" ]; then
+            echo "::error::Start a new dispatch for a new approval."
+            exit 1
+          fi
+          if [ -z "$WORKFLOW_SHA" ] || [ "$WORKFLOW_SHA" != "$DISPATCH_SHA" ]; then
+            echo "::error::The workflow must match the dispatched commit."
+            exit 1
+          fi
+
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        timeout-minutes: 5
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        timeout-minutes: 5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        timeout-minutes: 5
+        run: uv sync --dev
+
+      - name: Install just
+        timeout-minutes: 5
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: just
+
+      - name: Load SOPS secrets
+        timeout-minutes: 5
+        uses: ./.github/actions/sops-env
+        with:
+          age-key: ${{ secrets.SOPS_AGE_KEY }}
+
+      # Assign aliases before filtering so a change in the primary list can
+      # only disable a choice. The CLI enforces its two-hour budget internally.
+      - name: Run one volume proof
+        id: proof_run
+        timeout-minutes: 125
+        env:
+          # Only fixed aliases can appear in the runner's environment header.
+          CHOICE: >-
+            ${{ inputs.provider == 'p1' && 'p1' ||
+            inputs.provider == 'p2' && 'p2' ||
+            inputs.provider == 'p3' && 'p3' ||
+            inputs.provider == 'p4' && 'p4' ||
+            inputs.provider == 'p5' && 'p5' || '' }}
+        run: |
+          set -euo pipefail
+          export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 125 * 60 - 240 ))
+          address=$(python3 - <<'PY'
+          import os
+          from just_akash.owned_providers import OWNED_PROVIDERS
+
+          choices = dict(zip(("p1", "p2", "p3", "p4", "p5"), OWNED_PROVIDERS, strict=True))
+          selected = choices.get(os.environ["CHOICE"])
+          primary = {item.strip() for item in os.environ.get("AKASH_PROVIDERS", "").split(",")}
+          if not selected or selected not in primary:
+              raise SystemExit(1)
+          print(selected)
+          PY
+          )
+          touch "$RUNNER_TEMP/proof-started"
+          uv run python -m just_akash.smoke_providers --volume-proof --provider "$address" \
+            --vp-result-file "$RUNNER_TEMP/result.json" >/dev/null 2>&1
+
+      # A stopped service may be invisible to the sweep. Give this run's
+      # receipt its own window for verified_cleanup to destroy and audit on chain.
+      - name: Close and verify the proof deployment
+        id: close
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/proof-started" ] || exit 0
+          export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 20 * 60 - 240 ))
+          failed=0
+          shopt -s nullglob
+          for receipt in "$RUNNER_TEMP"/just-akash-deployment-receipts/provider-smoke-*.json; do
+            uv run python - "$receipt" >/dev/null 2>&1 <<'PY' || failed=1
+          import sys
+          from pathlib import Path
+          from just_akash.deployment_receipt import decode_receipt
+          from just_akash.paid_create import verified_cleanup
+
+          path = Path(sys.argv[1])
+          receipt = decode_receipt(path.read_bytes())
+          if receipt["state"] != "create_response_received":
+              raise SystemExit(1)
+          if not verified_cleanup({
+              "receipt_path": path,
+              "dseq": receipt["dseq"],
+              "owner": receipt["expected_owner"],
+              "groups": receipt["group_population"],
+              "credential": receipt.get("credential_binding"),
+          }):
+              raise SystemExit(1)
+          PY
+          done
+          exit "$failed"
+
+      # Sweep even if the receipt was unresolved or the close timed out.
+      # The sweep can report failure with a zero exit.
+      - name: Reap any leaked probe
+        id: sweep
+        if: always()
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/proof-started" ] || exit 0
+          export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 20 * 60 - 240 ))
+          failed=0
+          report=$(uv run python -m just_akash.smoke_providers --sweep-only --min-age 0 2>&1) || failed=1
+          case "$report" in
+            *"orphan sweep skipped"*|*"orphan sweep INCOMPLETE"*|*"could NOT be destroyed"*) failed=1 ;;
+            *"orphan sweep: no leaked probes found"*) ;;
+            *)
+              if [[ "$report" =~ orphan\ sweep:\ reaped\ ([0-9]+)/([0-9]+) ]]; then
+                [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] || failed=1
+              else
+                failed=1
+              fi ;;
+          esac
+          exit "$failed"
+
+      # The artifact is public. Keep the full receipt private to the runner.
+      - name: Prepare the unresolved deployment identifier
+        if: always()
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for receipt in "$RUNNER_TEMP"/just-akash-deployment-receipts/provider-smoke-*.json; do
+            uv run python - "$receipt" "$RUNNER_TEMP/volume-proof-dseq.json" >/dev/null 2>&1 <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from just_akash.deployment_receipt import decode_receipt
+
+          receipt = decode_receipt(Path(sys.argv[1]).read_bytes())
+          if receipt["state"] == "create_response_received":
+              with Path(sys.argv[2]).open("x", encoding="utf-8") as output:
+                  json.dump({"dseq": receipt["dseq"]}, output)
+          PY
+          done
+
+      - name: Preserve unresolved volume proof deployment receipts
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: volume-proof-deployment-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/volume-proof-dseq.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Report result
+        if: always()
+        timeout-minutes: 1
+        env:
+          PROOF_OUTCOME: ${{ steps.proof_run.outcome }}
+          CLOSE_OUTCOME: ${{ steps.close.outcome }}
+          SWEEP_OUTCOME: ${{ steps.sweep.outcome }}
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/proof-started" ] || [ -f "$RUNNER_TEMP/result.json" ] || exit 0
+          if ! result=$(jq -ers '
+            if length == 1 and (.[0].run_s | type == "number" and . >= 0) then
+              .[0] | (if .verdict == "PASSED" then "PASS" else "FAIL" end) + " \(.run_s)s"
+            else error("Invalid result") end
+          ' "$RUNNER_TEMP/result.json" 2>/dev/null); then
+            echo "FAIL" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          read -r verdict duration <<< "$result"
+          if [[ "$PROOF_OUTCOME" != success || "$CLOSE_OUTCOME" != success ||
+                "$SWEEP_OUTCOME" != success ]]; then
+            echo "FAIL $duration" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "$verdict $duration" >> "$GITHUB_STEP_SUMMARY"

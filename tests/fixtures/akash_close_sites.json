@@ -74,14 +74,14 @@
     "count": 1,
     "kind": "python",
     "path": "just_akash/deploy.py",
-    "scope": "_close_charter_deployment"
+    "scope": "_close_proven_orphan"
   },
   {
     "callee": "close_deployment",
     "count": 1,
     "kind": "python",
     "path": "just_akash/deploy.py",
-    "scope": "_close_proven_orphan"
+    "scope": "_close_refused_deployment"
   },
   {
     "callee": "close_deployment",

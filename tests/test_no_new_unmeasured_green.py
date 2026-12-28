@@ -1414,6 +1414,12 @@ BASELINE: dict[tuple[str, str, str, str], tuple[int, str]] = {
         "smoke/Preserve unresolved provider-smoke deployment receipts",
         "d4f17979db7f",  # pragma: allowlist secret
     ): (1, "a verified closure deletes the receipts, so absence is the success case"),
+    (
+        "R2",
+        ".github/workflows/volume-proof.yml",
+        "proof/Preserve unresolved volume proof deployment receipts",
+        "d4f17979db7f",  # pragma: allowlist secret
+    ): (1, "verified cleanup removes the receipt before the upload"),
     # continue-on-error: true
     (
         "R2",

@@ -145,6 +145,17 @@ class TestDailySmokeUnchanged:
 
 
 class TestVolumeProofSdl:
+    def test_only_volume_proof_lowers_the_probe_price_ceiling(self):
+        def price(sdl):
+            placement = yaml.safe_load(sdl)["profiles"]["placement"]["just-akash-smoke"]
+            return placement["pricing"]["probe"]
+
+        assert price(sp.PROBE_SDL) == {"denom": "uact", "amount": 10000}
+        baseline = sp._probe_sdl(sp.VP_BASELINE, volume_proof=True)
+        updated = sp._probe_sdl(sp.VP_UPDATED, volume_proof=True)
+        for sdl in (baseline, updated, sp._vp_bad_sdl(baseline)):
+            assert price(sdl) == {"denom": "uact", "amount": 1000}
+
     def test_vp_sdl_has_the_persistent_volume_beside_the_ephemeral(self):
         doc = yaml.safe_load(sp._probe_sdl(sp.VP_BASELINE, volume_proof=True))
         storage = doc["profiles"]["compute"]["probe"]["resources"]["storage"]
@@ -1295,7 +1306,8 @@ class TestVolumeProofRunOnFakes:
             zeros_sha = hashlib.sha256(b"\0" * (sp.VP_PAYLOAD_MB * 1024 * 1024)).hexdigest()
             sha_stdout = f"{marker_sha}  {sp.VP_MARKER_PATH}\n{zeros_sha}  {sp.VP_PAYLOAD_PATH}\n"
 
-        def fake_deploy(sdl_path, provider, dseq_ref):
+        def fake_deploy(sdl_path, provider, dseq_ref, *, max_bid_uact):
+            assert max_bid_uact == 1000
             state["deploys"].append(provider)
             if case == "kill-deploy":
                 os.kill(os.getpid(), signal.SIGKILL)
@@ -2453,6 +2465,29 @@ class TestFailureRedaction:
 
     TOKEN = "QUJD" * 10  # 40 chars: key/token-shaped (matches _SECRETISH)
 
+    def test_bid_refusal_fails_volume_proof_without_printing_the_bid(self, tmp_path, capsys):
+        result = tmp_path / "result.json"
+        refusal = "Selected bid outside price ceiling"
+        failed = _completed("provider=akash1example price=1001 uact\n", f"Error: {refusal}\n", 1)
+        with (
+            patch.object(sp, "_run", return_value=failed) as run,
+            patch.object(sp, "install_signal_cleanup"),
+        ):
+            verdict = sp.volume_proof("akash1example", {"baseline": "probe"}, "", str(result))
+        assert verdict == "FAILED"
+        assert json.loads(result.read_text())["phases"][0]["outcome"] == "FAIL"
+        command = run.call_args.args[0]
+        assert command[command.index("--max-bid-uact") + 1] == "1000"
+        out = capsys.readouterr().out
+        assert refusal in out
+        assert "1001" not in out
+        assert "akash1example" not in out
+
+    def test_daily_deploy_does_not_pass_a_bid_ceiling(self):
+        with patch.object(sp, "_run", return_value=_completed(returncode=1)) as run:
+            sp._deploy("probe", "akash1example", {})
+        assert "--max-bid-uact" not in run.call_args.args[0]
+
     def test_update_failure_output_is_redacted(self, capsys):
         with (
             patch.object(sp, "_run", return_value=_completed("boom " + self.TOKEN, returncode=1)),
@@ -2479,7 +2514,7 @@ class TestFailureRedaction:
         secret = "TOKEN" + "x" * 30
         cleaned: list = []
 
-        def fake_deploy(sdl_path, provider, dseq_ref):
+        def fake_deploy(sdl_path, provider, dseq_ref, *, max_bid_uact):
             dseq_ref.update(dseq="123456", owner="o", groups=["g"])
             return "123456", "ok"
 

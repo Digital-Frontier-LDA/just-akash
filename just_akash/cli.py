@@ -318,6 +318,8 @@ def main():
     deploy_p.add_argument("--sdl", default="sdl/cpu-backtest.yaml", help="Path to SDL file")
     deploy_p.add_argument("--gpu", action="store_true", help="Use GPU variant SDL")
     deploy_p.add_argument("--image", default=None, help="Override container image")
+    # Internal to the volume proof. Its SDL and lease check share one ceiling.
+    deploy_p.add_argument("--max-bid-uact", type=int, help=argparse.SUPPRESS)
     deploy_p.add_argument(
         "--bid-wait",
         type=int,
@@ -1019,6 +1021,7 @@ def main():
                 image=args.image,
                 bid_wait=args.bid_wait,
                 bid_wait_retry=args.bid_wait_retry,
+                max_bid_uact=args.max_bid_uact,
                 env_vars=args.deploy_env_vars,
                 preferred_providers=args.preferred_providers,
                 # [] and None are NOT the same to _resolve_tier: [] means "no backups, do not
