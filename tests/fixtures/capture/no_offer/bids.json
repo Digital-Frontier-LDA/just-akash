@@ -1,0 +1,15 @@
+{
+  "requested_at": "2026-01-01T00:00:00Z",
+  "window_s": 60,
+  "bids": [],
+  "non_bidders": [
+    {
+      "provider": "provider-a",
+      "reason": "PROVIDER_OFFLINE"
+    },
+    {
+      "provider": "provider-b",
+      "reason": "PROVIDER_NO_CAPACITY"
+    }
+  ]
+}

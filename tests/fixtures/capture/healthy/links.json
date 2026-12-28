@@ -1,0 +1,9 @@
+{
+  "links": [
+    {
+      "kind": "dashboard",
+      "title": "Example dashboard",
+      "path": "/d/example?var=trial"
+    }
+  ]
+}

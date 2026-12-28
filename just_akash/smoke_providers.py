@@ -33,11 +33,15 @@ SDL. The run is bounded by a 2 h wall budget in the tool, and the close is
 verified at the end (the deployment's closed state read back; anything else
 fails).
 
+Start the volume proof only through the volume-proof workflow
+(.github/workflows/volume-proof.yml), never by hand: the workflow closes the
+lease from its receipt and sweeps even when the run itself is interrupted.
+
 Usage:
     uv run python -m just_akash.smoke_providers            # preferred tier (AKASH_PROVIDERS)
     uv run python -m just_akash.smoke_providers --all       # preferred + backup tiers
     uv run python -m just_akash.smoke_providers --provider akash1... [--provider ...]
-    uv run python -m just_akash.smoke_providers --volume-proof --provider akash1...
+    uv run python -m just_akash.smoke_providers --volume-proof --provider P --vp-result-file R
         # opt-in: the persistent-volume update check (default off, one lease per provider)
 
 Costs a small amount of AKT: one minimal lease per provider, destroyed
@@ -66,6 +70,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -84,7 +89,10 @@ from ._e2e import (
     RED,
     RESET,
     YELLOW,
+    _best_effort_print,
     _run,
+    defer_signal_release,
+    guard_repeated_signals,
     install_signal_cleanup,
     resolve_tiers,
 )
@@ -1236,50 +1244,66 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         operation_id,
     ]
     started_at = time.time()
-    try:
-        r = _run(command, env={**os.environ, **receipt_env}, timeout=PAID_CREATE_TIMEOUT_S)
-        timed_out = False
-    except BaseException:
-        if not receipt_path.exists():
-            raise  # deploy writes the receipt before it submits anything: nothing to clean
+    # Enter both handlers before create so there is no new try boundary between
+    # the child's return and registration of the DSEQ for cleanup.
+    has_receipt = False
+    with defer_signal_release():
         try:
-            receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
-            dseq_ref.update(
-                dseq=receipt_dseq,
-                owner=receipt["expected_owner"],
-                groups=receipt["group_population"],
-                credential=receipt.get("credential_binding"),
-            )
-            if receipt_dseq:
-                verified_cleanup(dseq_ref)
-            elif receipt["state"] == "submitting":
-                # Interrupted: the outcome is unavailable, so the receipt stays pending.
-                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=None)
-        except Exception as exc:
-            _report_receipt_failure("interrupted deploy", receipt_path, operation_id, exc)
-        raise
-    out = (r.stdout or "") + (r.stderr or "")
-    receipt, receipt_dseq = None, None
-    # deploy writes the receipt ("prepared", then "submitting") before it sends the
-    # create, so no receipt means nothing was submitted: classify the output below.
-    # Checked on its own: a FileNotFoundError from reconciliation or cleanup is not this.
-    if receipt_path.exists():
-        try:
-            receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
-            dseq_ref.update(
-                owner=receipt["expected_owner"],
-                groups=receipt["group_population"],
-                credential=receipt.get("credential_binding"),
-            )
-            dseq_ref["dseq"] = receipt_dseq
-            dseq_ref.pop(RECEIPT_OUTCOME_KEY, None)
-            if receipt_dseq is None:
-                reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
-        except Exception as exc:
-            # The receipt exists but could not be read, or reconciliation failed. A paid
-            # deployment may exist, so this is never a market or credential skip (#376).
-            _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
-            return None, RECEIPT_UNKNOWN
+            try:
+                r = _run(command, env={**os.environ, **receipt_env}, timeout=PAID_CREATE_TIMEOUT_S)
+                timed_out = False
+                out = (r.stdout or "") + (r.stderr or "")
+                receipt, receipt_dseq = None, None
+                # A missing receipt means no submit. A missing file during reconciliation
+                # is a receipt failure and must never turn into a skip.
+                has_receipt = receipt_path.exists()
+                if has_receipt:
+                    receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
+                    dseq_ref.update(
+                        owner=receipt["expected_owner"],
+                        groups=receipt["group_population"],
+                        credential=receipt.get("credential_binding"),
+                    )
+                    dseq_ref["dseq"] = receipt_dseq
+                    dseq_ref.pop(RECEIPT_OUTCOME_KEY, None)
+                    if receipt_dseq is None:
+                        reconcile_receipt(
+                            receipt_path, operation_id, started_at, dseq_ref, output=out
+                        )
+            except Exception as exc:
+                if not has_receipt:
+                    raise
+                _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
+                return None, RECEIPT_UNKNOWN
+        except BaseException as cause:
+            # A proof deadline must not interrupt the receipt read or cleanup.
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            with guard_repeated_signals(cause):
+                if dseq_ref.get("dseq") or not receipt_path.exists():
+                    raise
+                try:
+                    receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
+                    dseq_ref.update(
+                        dseq=receipt_dseq,
+                        owner=receipt["expected_owner"],
+                        groups=receipt["group_population"],
+                        credential=receipt.get("credential_binding"),
+                    )
+                    if receipt_dseq:
+                        verified_cleanup(dseq_ref)
+                    elif receipt["state"] == "submitting":
+                        # The outcome is unavailable, so the receipt stays pending.
+                        reconcile_receipt(
+                            receipt_path, operation_id, started_at, dseq_ref, output=None
+                        )
+                except Exception as exc:
+                    _report_receipt_failure("interrupted deploy", receipt_path, operation_id, exc)
+            raise
+    if (
+        receipt is not None
+        and receipt_dseq is None
+        and dseq_ref.get(RECEIPT_OUTCOME_KEY) not in SETTLED
+    ):
         # just-akash-xoo and its review: no exception, but unless settle_receipt
         # positively settled the receipt (never sent, nothing active since the run
         # started, or the one match verified closed), a deployment may exist. Nothing in
@@ -1288,9 +1312,8 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         # conflict), and not a no-bid line. create_unresolved, the conflict marker, a
         # missing completion line, an unreadable census, several matches or a failed
         # close all land here.
-        if receipt_dseq is None and dseq_ref.get(RECEIPT_OUTCOME_KEY) not in SETTLED:
-            _report_receipt_unresolved(receipt["state"], receipt_path, operation_id)
-            return None, RECEIPT_UNKNOWN
+        _report_receipt_unresolved(receipt["state"], receipt_path, operation_id)
+        return None, RECEIPT_UNKNOWN
     # findall + [-1], never search: on the stale-bid path (issue #19) deploy closes
     # the original order and re-creates a fresh one, printing BOTH dseqs. The LAST
     # is the live lease; the first is already closed. Taking the first would test a
@@ -1478,7 +1501,7 @@ def _wait_ready(
     start = time.monotonic()
     end = start + cap_s
     if deadline is not None:
-        end = min(end, deadline)
+        return _vp_ready_until(dseq, min(end, deadline), deadline, cap_s, diag)
     time.sleep(6)
     last_exec_probe = 0.0
     while time.monotonic() < end:
@@ -1513,11 +1536,6 @@ def _wait_ready(
                 )
                 return True
         time.sleep(6)
-    if deadline is not None and time.monotonic() >= deadline:
-        # The deadline ends the wait: the post-cap classification (90 s of
-        # polling + a 25 s exec probe) would run past the budget.
-        print(f"  {RED}not serving before the run deadline — no post-cap classification{RESET}")
-        return False
     print(f"  {RED}not serving within {int(cap_s)}s{RESET}")
     # Cap exceeded → FAIL. Classify slow-vs-stuck WITHOUT changing that verdict.
     _record_ready_timeout(dseq, diag, cap_s)
@@ -1538,8 +1556,15 @@ def _wait_exec_ready(
     """
     marker = "exec-ready-probe"
     for _ in range(attempts):
-        if deadline is not None and time.monotonic() >= deadline:
-            return False
+        if deadline is not None:
+            timeout = _vp_timeout(30, deadline)
+            if not timeout:
+                return False
+            r = _vp_exec(dseq, f"echo {marker}", timeout=timeout)
+            if r is not None and r.returncode == 0 and marker in (r.stdout or ""):
+                return time.monotonic() < deadline
+            _vp_sleep(interval, deadline)
+            continue
         r = _run(
             [
                 "uv",
@@ -2271,6 +2296,11 @@ _VP_MISSING = "MISSING"
 # The hard end: a 2 h wall budget in the tool, and the close verified at the
 # end (only a read-confirmed closed deployment passes).
 VP_RUNTIME_LIMIT_S = 2 * 3600
+# Leave room for owner lookup, destroy retries, settlement and the final read.
+VP_CLOSE_RESERVE_S = 15 * 60
+# One state lookup after a destroy that exceeded the run budget.
+VP_LATE_CLOSE_READ_S = 120
+VP_LATE_REPORT_S = 60
 
 VP_PHASES = [
     "deploy",
@@ -2321,7 +2351,107 @@ def _vp_bad_sdl(good_sdl: str) -> str:
 def _vp_within_budget(run_start: float, now: float | None = None) -> bool:
     """The run must fit the 2 h wall budget (the hard end)."""
     now = time.monotonic() if now is None else now
-    return now - run_start < VP_RUNTIME_LIMIT_S
+    return now - run_start <= VP_RUNTIME_LIMIT_S
+
+
+def _vp_timeout(limit: int, deadline: float | None) -> int:
+    """Whole seconds left for one call. Zero means do not start it."""
+    if deadline is None:
+        return limit
+    return max(0, min(limit, int(deadline - time.monotonic())))
+
+
+def _vp_sleep(delay: float, deadline: float | None) -> None:
+    if deadline is not None:
+        delay = min(delay, deadline - time.monotonic())
+    if delay > 0:
+        time.sleep(delay)
+
+
+class _VPReadExpired(BaseException):
+    """Escape even the API helpers that catch all ordinary read errors."""
+
+
+def _vp_call_until(end: float, read, *args, mandatory=False, **kwargs):
+    """Bound a blocking call. Only destruction must still run after expiry."""
+
+    def expired(signum, frame):
+        raise _VPReadExpired
+
+    remaining = end - time.monotonic()
+    if remaining <= 0:
+        return read(*args, **kwargs) if mandatory else None
+    previous = signal.signal(signal.SIGALRM, expired)
+    armed = True
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        value = read(*args, **kwargs)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        armed = False
+        return value
+    except _VPReadExpired:
+        if not mandatory:
+            return None
+    finally:
+        if armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous if previous is not None else signal.SIG_DFL)
+    # The alarm interrupted cleanup. Recover outside the proof budget.
+    return read(*args, **kwargs)
+
+
+def _vp_read_until(end: float, read, *args, **kwargs):
+    value = _vp_call_until(end, read, *args, **kwargs)
+    return value if time.monotonic() < end else None
+
+
+def _vp_fetch(uri: str, timeout: int, end: float) -> str:
+    limit = min(end, time.monotonic() + timeout)
+    try:
+        body = _vp_read_until(limit, _fetch, uri, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        if time.monotonic() >= limit:
+            raise TimeoutError("ingress read expired") from e
+        raise
+    if body is None:
+        raise TimeoutError("ingress read expired")
+    return body
+
+
+def _vp_ready_until(
+    dseq: str, end: float, deadline: float, cap_s: float, diag: dict | None
+) -> bool:
+    """Keep the proof's readiness checks inside both the phase and run limits."""
+    _vp_sleep(6, end)
+    last_probe = 0.0
+    while time.monotonic() < end:
+        if _vp_read_until(end, _dead_state, dseq) is not None:
+            return False
+        avail = _vp_read_until(end, _service_availability, dseq)
+        if avail is not None and avail[0] >= 1:
+            return True
+        now = time.monotonic()
+        timeout = _vp_timeout(25, end)
+        if timeout and now - last_probe >= 30:
+            last_probe = now
+            r = _vp_exec(dseq, "echo ready", timeout=timeout)
+            if r is not None and r.returncode == 0 and "ready" in (r.stdout or ""):
+                return time.monotonic() < end
+        _vp_sleep(6, end)
+    if deadline - time.monotonic() >= POST_CAP_OBSERVE_S + 25:
+        _vp_read_until(deadline, _record_ready_timeout, dseq, diag, cap_s)
+    return False
+
+
+def _vp_attempts(limit: int, deadline: float | None):
+    """Recompute the available timeout after each retry delay."""
+    for attempt in range(VP_READ_ATTEMPTS):
+        if attempt:
+            _vp_sleep(VP_READ_BACKOFF_S, deadline)
+        timeout = _vp_timeout(limit, deadline)
+        if not timeout:
+            return
+        yield timeout
 
 
 def _vp_exec(dseq: str, command: str, timeout: int = 60) -> subprocess.CompletedProcess | None:
@@ -2353,22 +2483,22 @@ def _vp_exec(dseq: str, command: str, timeout: int = 60) -> subprocess.Completed
         return None
 
 
-def _vp_write(dseq: str, command: str, timeout: int = 120) -> str:
+def _vp_write(dseq: str, command: str, timeout: int = 120, deadline: float | None = None) -> str:
     """Run a lease-shell write command, retrying a failed round-trip. Returns
     'ok' (rc=0), 'failed' (a definitive nonzero rc on the last attempt) or
     'unknown' (no usable answer). The write itself produces no output: the
     readback (the sha256s) is the verification."""
     last = "unknown"
-    for attempt in range(VP_READ_ATTEMPTS):
-        r = _vp_exec(dseq, command, timeout=timeout)
+    for remaining in _vp_attempts(timeout, deadline):
+        r = _vp_exec(dseq, command, timeout=remaining)
+        if deadline is not None and time.monotonic() >= deadline:
+            return "unknown"
         if r is None:
             last = "unknown"
         elif r.returncode == 0:
             return "ok"
         else:
             last = "failed"
-        if attempt + 1 < VP_READ_ATTEMPTS:
-            time.sleep(VP_READ_BACKOFF_S)
     return last
 
 
@@ -2393,7 +2523,7 @@ def _vp_parse_shas(out: str) -> dict | None:
     return found if len(found) == 2 else None
 
 
-def _vp_read_shas(dseq: str) -> dict | None:
+def _vp_read_shas(dseq: str, deadline: float | None = None) -> dict | None:
     """The readback of both volume files (a sha256 per present file, MISSING
     per absent one), or None when the answer is unusable (unknown, never a
     pass): re-read up to VP_READ_ATTEMPTS times. A definitive answer (both
@@ -2408,22 +2538,24 @@ def _vp_read_shas(dseq: str) -> dict | None:
         'if [ -f "$f" ]; then sha256sum "$f"; else echo "MISSING $f"; fi; done'
     )
     command = "sh -c " + shlex.quote(script)
-    for attempt in range(VP_READ_ATTEMPTS):
-        r = _vp_exec(dseq, command, timeout=120)
+    for timeout in _vp_attempts(120, deadline):
+        r = _vp_exec(dseq, command, timeout=timeout)
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         if r is not None and r.returncode == 0:
             shas = _vp_parse_shas(r.stdout or "")
             if shas:
                 return shas
-        if attempt + 1 < VP_READ_ATTEMPTS:
-            time.sleep(VP_READ_BACKOFF_S)
     return None
 
 
-def _vp_read_ticks(dseq: str) -> list[tuple[int, str]] | None:
+def _vp_read_ticks(dseq: str, deadline: float | None = None) -> list[tuple[int, str]] | None:
     """The probe's ticks file (one line per second: the epoch seconds and the
     boot's random id), or None when it cannot be read (unknown, never a pass)."""
-    for attempt in range(VP_READ_ATTEMPTS):
-        r = _vp_exec(dseq, f"cat {VP_TICKS_PATH}", timeout=60)
+    for timeout in _vp_attempts(60, deadline):
+        r = _vp_exec(dseq, f"cat {VP_TICKS_PATH}", timeout=timeout)
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         if r is not None and r.returncode == 0:
             ticks = []
             for line in (r.stdout or "").splitlines():
@@ -2432,19 +2564,19 @@ def _vp_read_ticks(dseq: str) -> list[tuple[int, str]] | None:
                     ticks.append((int(parts[0]), parts[1]))
             if ticks:
                 return ticks
-        if attempt + 1 < VP_READ_ATTEMPTS:
-            time.sleep(VP_READ_BACKOFF_S)
     return None
 
 
-def _vp_current_boot(dseq: str) -> str | None:
-    """The boot id writing the current ticks (the container serving now), or
-    None when the ticks file is unreadable or empty (the gap is then not
-    measurable: unknown, never a pass)."""
-    ticks = _vp_read_ticks(dseq)
+def _vp_current_boot(
+    dseq: str, deadline: float | None = None, seen_boots: set[str] | None = None
+) -> str | None:
+    """Read the baseline boot, or None if the log is missing or ambiguous."""
+    ticks = _vp_read_ticks(dseq, deadline=deadline)
     if not ticks:
         return None
-    return ticks[-1][1]
+    if seen_boots is not None:
+        seen_boots.update(bid for _, bid in ticks)
+    return _vp_serving_boot(ticks)
 
 
 def _vp_tick_gap(ticks: list[int] | None) -> int | None:
@@ -2456,6 +2588,28 @@ def _vp_tick_gap(ticks: list[int] | None) -> int | None:
     return max(ticks[i + 1] - ticks[i] for i in range(len(ticks) - 1))
 
 
+def _vp_next_boot(ticks: list[tuple[int, str]], old_boot: str) -> str | None:
+    """Order boots by first appearance in the log, including overlapping boots."""
+    boots = iter(dict.fromkeys(bid for _, bid in ticks))
+    for bid in boots:
+        if bid == old_boot:
+            return next(boots, None)
+    return None
+
+
+def _vp_serving_boot(ticks: list[tuple[int, str]], old_boot: str | None = None) -> str | None:
+    """Ignore overlap with the old boot. Interleaved successors are ambiguous."""
+    seen: set[str] = set()
+    serving = None
+    for _, bid in ticks:
+        if (old_boot is None or old_boot in seen) and bid != old_boot and bid != serving:
+            if bid in seen:
+                return None
+            serving = bid
+        seen.add(bid)
+    return serving
+
+
 def _vp_tick_gap_across(ticks: list[tuple[int, str]] | None, old_boot: str | None) -> int | None:
     """The silent seconds across a cutover: the OLD boot's last tick to the
     first tick of the boot that started after it (the new container). Not from
@@ -2464,21 +2618,23 @@ def _vp_tick_gap_across(ticks: list[tuple[int, str]] | None, old_boot: str | Non
     boot ever did (not measurable: never a pass)."""
     if not ticks or old_boot is None:
         return None
-    old = [epoch for epoch, bid in ticks if bid == old_boot]
-    if not old:
+    new_boot = _vp_next_boot(ticks, old_boot)
+    if new_boot is None:
         return None
-    old_last = max(old)
-    new = [epoch for epoch, bid in ticks if bid != old_boot and epoch > old_last]
-    if not new:
-        return None
-    return min(new) - old_last
+    old_last = max(epoch for epoch, bid in ticks if bid == old_boot)
+    new_first = next(epoch for epoch, bid in ticks if bid == new_boot)
+    return new_first - old_last
 
 
 def _vp_wait_new_boot(
-    dseq: str, old_boot: str, cap_s: float, deadline: float | None = None
+    dseq: str,
+    old_boot: str,
+    cap_s: float,
+    deadline: float | None = None,
+    seen_boots: set[str] | None = None,
 ) -> list[tuple[int, str]] | None:
     """Poll the ticks file until the new boot's first tick appears: a tick
-    from a boot that started AFTER ``old_boot`` (later than its last tick).
+    from a boot that started AFTER ``old_boot``, even if their ticks overlap.
     An EARLIER boot's ticks do not end the wait -- on a rollback the
     append-only file still holds the first boot's ticks. Returns the most
     recent ticks read -- a later-boot tick is present only when the new
@@ -2491,15 +2647,18 @@ def _vp_wait_new_boot(
     if deadline is not None:
         end = min(end, deadline)
     last = None
-    while True:
-        ticks = _vp_read_ticks(dseq)
+    while time.monotonic() < end:
+        ticks = _vp_read_ticks(dseq, deadline=end)
+        if time.monotonic() >= end:
+            break
         if ticks is not None:
+            if seen_boots:
+                ticks = [(t, b) for t, b in ticks if b == old_boot or b not in seen_boots]
             last = ticks
             if _vp_tick_gap_across(ticks, old_boot) is not None:
                 return ticks
-        if time.monotonic() >= end:
-            return last
-        time.sleep(5)
+        _vp_sleep(5, end)
+    return last
 
 
 def _vp_wait_serving(
@@ -2510,21 +2669,27 @@ def _vp_wait_serving(
     end = t0 + cap_s
     if deadline is not None:
         end = min(end, deadline)
-    while time.monotonic() < end:
+    while timeout := _vp_timeout(10, end):
         try:
-            if marker in _fetch(uri):
-                return time.monotonic() - t0
+            if marker in _vp_fetch(uri, timeout, end):
+                now = time.monotonic()
+                return now - t0 if now < end else None
         except (urllib.error.URLError, OSError, ValueError):
             pass
-        time.sleep(5)
+        _vp_sleep(5, end)
     return None
 
 
-def _vp_status(dseq: str) -> str:
+def _vp_status(dseq: str, deadline: float | None = None) -> str:
     """The lease status word (Console read), or 'unknown' (unknown is never a
     pass)."""
+    timeout = _vp_timeout(30, deadline)
+    if not timeout:
+        return "unknown"
     try:
-        st = _status_json(dseq)
+        cmd = ["uv", "run", "just-akash", "status", "--dseq", dseq, "--json"]
+        r = _run(cmd, timeout=timeout)
+        st = json.loads(r.stdout or "{}")
     except (subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError) as e:
         # A read error is unknown, not a verdict: log what broke; the caller
         # treats the sentinel as "not yet", never as a pass.
@@ -2537,9 +2702,34 @@ def _vp_status(dseq: str) -> str:
     return state if isinstance(state, str) and state else "unknown"
 
 
-def _vp_events(dseq: str, duration: int = 15) -> list[str]:
+_VP_EVENT_REASONS = frozenset(
+    {
+        "Scheduled",
+        "Pulling",
+        "Pulled",
+        "Created",
+        "Started",
+        "Killing",
+        "BackOff",
+        "Failed",
+        "FailedMount",
+        "FailedScheduling",
+        "Unhealthy",
+        "OOMKilled",
+        "Evicted",
+        "Preempting",
+        "ErrImagePull",
+        "ImagePullBackOff",
+    }
+)
+
+
+def _vp_events(dseq: str, duration: int = 15, deadline: float | None = None) -> list[str]:
     """A bounded tail of kube events (what names the failure). Best-effort:
     [] on any failure — an empty events record is evidence in itself."""
+    timeout = _vp_timeout(duration + 25, deadline)
+    if not timeout:
+        return []
     try:
         r = _run(
             [
@@ -2550,9 +2740,9 @@ def _vp_events(dseq: str, duration: int = 15) -> list[str]:
                 "--dseq",
                 dseq,
                 "--duration",
-                str(duration),
+                str(min(duration, timeout)),
             ],
-            timeout=duration + 25,
+            timeout=timeout,
         )
     except (subprocess.TimeoutExpired, OSError, ValueError) as e:
         # A capture failure is an empty transcript, not a verdict: log it.
@@ -2563,8 +2753,9 @@ def _vp_events(dseq: str, duration: int = 15) -> list[str]:
         return []
     if r.returncode != 0:
         return []
-    lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
-    return lines[-10:]
+    # Event text can name a node host: keep only known reason words, never the text.
+    words = set(re.findall(r"[A-Za-z]+", r.stdout or ""))
+    return sorted(words & _VP_EVENT_REASONS)
 
 
 def _expected_marker_sha() -> str:
@@ -2581,13 +2772,15 @@ def _expected_payload_sha() -> str:
     return h.hexdigest()
 
 
-def _vp_write_files(dseq: str) -> tuple[str, dict]:
+def _vp_write_files(dseq: str, deadline: float | None = None) -> tuple[str, dict]:
     """Write the marker + the 200 MB payload to /data over lease-shell exec
     (the shell syntax rides in sh -c: the argv path has no shell), then read
     both back. The readback is checked against the known sums of the exact
     bytes written (an empty or rewritten file is not a pass). Returns
     (outcome, extra)."""
-    marker_w = _vp_write(dseq, f"sh -c 'printf %s {VP_MARKER_CONTENT} > {VP_MARKER_PATH}'")
+    marker_w = _vp_write(
+        dseq, f"sh -c 'printf %s {VP_MARKER_CONTENT} > {VP_MARKER_PATH}'", deadline=deadline
+    )
     if marker_w == "failed":
         return "FAIL", {}
     if marker_w == "unknown":
@@ -2596,13 +2789,14 @@ def _vp_write_files(dseq: str) -> tuple[str, dict]:
         dseq,
         f"sh -c 'dd if=/dev/zero bs=1M count={VP_PAYLOAD_MB} of={VP_PAYLOAD_PATH}'",
         timeout=180,
+        deadline=deadline,
     )
     if payload_w == "failed":
         return "FAIL", {}
     if payload_w == "unknown":
         return "UNKNOWN", {}
-    _vp_write(dseq, "sync")  # flush before the readback; the readback decides
-    shas = _vp_read_shas(dseq)
+    _vp_write(dseq, "sync", deadline=deadline)
+    shas = _vp_read_shas(dseq, deadline=deadline)
     if shas is None:
         return "UNKNOWN", {}
     lost = [k for k in ("marker", "payload") if shas[k] == _VP_MISSING]
@@ -2626,6 +2820,18 @@ def _vp_write_files(dseq: str) -> tuple[str, dict]:
     )
 
 
+def _vp_send_update(
+    dseq: str, sdl: str, deadline: float | None
+) -> subprocess.CompletedProcess | None:
+    timeout = _vp_timeout(120, deadline)
+    if not timeout:
+        return None
+    return _run(
+        ["uv", "run", "just-akash", "update", "--dseq", dseq, "--sdl", sdl],
+        timeout=timeout,
+    )
+
+
 def _vp_good_update(
     dseq: str,
     updated_sdl: str,
@@ -2633,21 +2839,21 @@ def _vp_good_update(
     shas: dict,
     cap_s: float = VP_CUTOVER_CAP_S,
     deadline: float | None = None,
+    seen_boots: set[str] | None = None,
 ) -> tuple[str, dict]:
     """The in-place update with the changed marker: the new marker serves
     (timed from the command), the volume files are still there with the same
     sha256 (a lost file is a FAIL), and the tick gap across THIS update is
     measured (the new container never ticking is a fail; an unreadable ticks
     file is an unknown; never a pass). Returns (outcome, extra)."""
-    t0 = time.monotonic()
     # The boot serving now (its ticks' id): the gap is measured from ITS last
     # tick to the new boot's first, not from the update's send time (the old
     # container keeps ticking after the send).
-    old_boot = _vp_current_boot(dseq)
-    r = _run(
-        ["uv", "run", "just-akash", "update", "--dseq", dseq, "--sdl", updated_sdl],
-        timeout=120,
-    )
+    old_boot = _vp_current_boot(dseq, deadline=deadline, seen_boots=seen_boots)
+    t0 = time.monotonic()
+    r = _vp_send_update(dseq, updated_sdl, deadline)
+    if r is None:
+        return "UNKNOWN", {"cutover_s": None}
     if r.returncode != 0:
         err = " ".join((r.stderr or r.stdout or "").split())
         err = _SECRETISH.sub("<redacted>", err)
@@ -2658,7 +2864,7 @@ def _vp_good_update(
     if cutover is None:
         print(f"  {RED}good-update: new marker not served within {int(cap_s)}s{RESET}")
         return "FAIL", {"cutover_s": None}
-    new_shas = _vp_read_shas(dseq)
+    new_shas = _vp_read_shas(dseq, deadline=deadline)
     if new_shas is None:
         print(f"  {RED}good-update: volume files unreadable after the update (unknown){RESET}")
         return "UNKNOWN", {"cutover_s": round(cutover, 1)}
@@ -2693,11 +2899,12 @@ def _vp_good_update(
     if gap is None:
         print(f"  {RED}good-update: the new container never ticked — fail{RESET}")
         return "FAIL", extra
-    # The boot serving NOW (the latest tick's boot): the rollback takes its
-    # boot id from here -- read after this update and before the bad one is
-    # sent, because the bad update may stop this container and then no exec
-    # runs on it.
-    extra["serving_boot"] = ticks[-1][1]
+    if seen_boots is not None:
+        seen_boots.update(bid for _, bid in ticks)
+    extra["serving_boot"] = _vp_serving_boot(ticks, old_boot)
+    if extra["serving_boot"] is None:
+        extra["tick_gap_s"] = None
+        return "UNKNOWN", extra
     print(f"  good-update: new marker served after {int(cutover)}s, files intact, tick gap {gap}s")
     return "PASS", extra
 
@@ -2708,6 +2915,7 @@ def _vp_bad_update(
     uri: str,
     watch_s: float = VP_BAD_WATCH_S,
     deadline: float | None = None,
+    seen_boots: set[str] | None = None,
 ) -> tuple[str, dict]:
     """The update to a container that cannot start. An OBSERVATION (RECORDED,
     or UNKNOWN): status, events, and how long the LIVE marker kept serving.
@@ -2718,10 +2926,12 @@ def _vp_bad_update(
     only a run of those leaves the marker unread. A watch that never read the
     ingress at all is unknown, never a recorded 0 s (an unread value is never
     a pass)."""
-    t0 = time.monotonic()
     # The marker the serving container is answering with right now: read it.
+    timeout = _vp_timeout(10, deadline)
+    if not timeout:
+        return "UNKNOWN", {"status": "unknown", "old_marker_serving_s": None}
     try:
-        body = _fetch(uri)
+        body = _vp_fetch(uri, timeout, deadline) if deadline is not None else _fetch(uri)
     except (urllib.error.URLError, OSError, ValueError):
         print(f"  {YELLOW}bad-update: the live marker could not be read — unknown{RESET}")
         return "UNKNOWN", {"status": "unknown", "old_marker_serving_s": None}
@@ -2732,10 +2942,10 @@ def _vp_bad_update(
     else:
         print(f"  {YELLOW}bad-update: the serving marker is not a known one — unknown{RESET}")
         return "UNKNOWN", {"status": "unknown", "old_marker_serving_s": None}
-    r = _run(
-        ["uv", "run", "just-akash", "update", "--dseq", dseq, "--sdl", bad_sdl],
-        timeout=120,
-    )
+    t0 = time.monotonic()
+    r = _vp_send_update(dseq, bad_sdl, deadline)
+    if r is None:
+        return "UNKNOWN", {"status": "unknown", "old_marker_serving_s": None}
     if r.returncode != 0:
         print(f"  {YELLOW}bad-update: update command failed (rc={r.returncode}) — unknown{RESET}")
         return "UNKNOWN", {"status": "unknown", "old_marker_serving_s": None}
@@ -2750,9 +2960,9 @@ def _vp_bad_update(
     end = t0 + watch_s
     if deadline is not None:
         end = min(end, deadline)
-    while time.monotonic() < end:
+    while timeout := _vp_timeout(10, end):
         try:
-            body = _fetch(uri)
+            body = _vp_fetch(uri, timeout, end) if deadline is not None else _fetch(uri)
         except urllib.error.HTTPError as e:
             if 500 <= e.code <= 599:
                 # A 5xx is an ANSWER from the ingress: the marker is not
@@ -2763,13 +2973,8 @@ def _vp_bad_update(
                 failed = 0
                 if http_failed >= VP_BAD_FETCH_FAILURES:
                     read_after = True
-                    # A real read, if any, already anchored the last time the
-                    # marker was seen serving: keep it, never advance it to a
-                    # failed fetch's time.
-                    if old_serving_s == 0.0:
-                        old_serving_s = time.monotonic() - t0
                     break
-                time.sleep(5)
+                _vp_sleep(5, end)
                 continue
             # A non-5xx (a 401/404) is not an answer that the marker stopped
             # serving: it proves nothing, so count it like a transport error
@@ -2778,7 +2983,7 @@ def _vp_bad_update(
             failed += 1
             if failed >= VP_BAD_FETCH_FAILURES:
                 break
-            time.sleep(5)
+            _vp_sleep(5, end)
             continue
         except (urllib.error.URLError, OSError, ValueError):
             # A timeout / refused connection is NOT an answer: only a run of
@@ -2787,7 +2992,7 @@ def _vp_bad_update(
             failed += 1
             if failed >= VP_BAD_FETCH_FAILURES:
                 break
-            time.sleep(5)
+            _vp_sleep(5, end)
             continue
         # A successful read: a definitive answer (the marker is there or gone).
         failed = 0
@@ -2795,11 +3000,14 @@ def _vp_bad_update(
         read_after = True
         if old_marker in body:
             old_serving_s = time.monotonic() - t0
-            time.sleep(5)
+            _vp_sleep(5, end)
             continue
         break  # the marker stopped serving: a definitive answer
-    status = _vp_status(dseq)
-    ticks = _vp_read_ticks(dseq)
+    watched_s = time.monotonic() - t0
+    status = _vp_status(dseq, deadline=deadline) if _vp_timeout(30, deadline) else "unknown"
+    ticks = _vp_read_ticks(dseq, deadline=deadline) if _vp_timeout(60, deadline) else None
+    if seen_boots is not None and ticks:
+        seen_boots.update(bid for _, bid in ticks)
     # No ticks read is unknown (the container may be stopped): never a crash.
     last_tick = max((epoch for epoch, _ in ticks), default=None) if ticks else None
     last_tick_age_s = max(0.0, time.time() - last_tick) if last_tick is not None else None
@@ -2807,8 +3015,8 @@ def _vp_bad_update(
         "status": status,
         "old_marker": old_marker,
         "old_marker_serving_s": round(old_serving_s, 1) if read_after else None,
-        "watched_s": round(time.monotonic() - t0, 1),
-        "events": _vp_events(dseq),
+        "watched_s": round(watched_s, 1),
+        "events": _vp_events(dseq, deadline=deadline) if _vp_timeout(40, deadline) else [],
         "last_tick_age_s": round(last_tick_age_s, 1) if last_tick_age_s is not None else None,
     }
     if not read_after:
@@ -2832,6 +3040,7 @@ def _vp_rollback(
     old_boot: str | None,
     cap_s: float = VP_ROLLBACK_CAP_S,
     deadline: float | None = None,
+    seen_boots: set[str] | None = None,
 ) -> tuple[str, dict]:
     """Back to the good SDL: time to serving again, files still there (a lost
     file is a FAIL), and the tick gap across THIS cutover (the new container
@@ -2841,10 +3050,9 @@ def _vp_rollback(
     stopped that container, so no later exec can read its boot id). Returns
     (outcome, extra)."""
     t0 = time.monotonic()
-    r = _run(
-        ["uv", "run", "just-akash", "update", "--dseq", dseq, "--sdl", baseline_sdl],
-        timeout=120,
-    )
+    r = _vp_send_update(dseq, baseline_sdl, deadline)
+    if r is None:
+        return "UNKNOWN", {"rollback_s": None}
     if r.returncode != 0:
         err = " ".join((r.stderr or r.stdout or "").split())
         err = _SECRETISH.sub("<redacted>", err)
@@ -2855,7 +3063,7 @@ def _vp_rollback(
     if roll is None:
         print(f"  {RED}rollback: baseline not served within {int(cap_s)}s{RESET}")
         return "FAIL", {"rollback_s": None}
-    new_shas = _vp_read_shas(dseq)
+    new_shas = _vp_read_shas(dseq, deadline=deadline)
     if new_shas is None:
         print(f"  {RED}rollback: volume files unreadable after the rollback (unknown){RESET}")
         return "UNKNOWN", {"rollback_s": round(roll, 1)}
@@ -2877,7 +3085,9 @@ def _vp_rollback(
         extra["tick_gap_s"] = None
         print(f"  {YELLOW}rollback: the serving boot could not be read — unknown{RESET}")
         return "UNKNOWN", extra
-    ticks = _vp_wait_new_boot(dseq, old_boot, VP_TICK_WAIT_S, deadline=deadline)
+    ticks = _vp_wait_new_boot(
+        dseq, old_boot, VP_TICK_WAIT_S, deadline=deadline, seen_boots=seen_boots
+    )
     if ticks is None:
         extra["tick_gap_s"] = None
         print(f"  {YELLOW}rollback: the ticks file was never readable — unknown{RESET}")
@@ -2887,6 +3097,9 @@ def _vp_rollback(
     if gap is None:
         print(f"  {RED}rollback: the new container never ticked — fail{RESET}")
         return "FAIL", extra
+    if _vp_serving_boot(ticks, old_boot) is None:
+        extra["tick_gap_s"] = None
+        return "UNKNOWN", extra
     print(f"  rollback: baseline served after {int(roll)}s, files intact, tick gap {gap}s")
     return "PASS", extra
 
@@ -2928,13 +3141,84 @@ _VP_PASS_RESULTS = {
 }
 
 
-def _vp_verdict(results: dict) -> str:
-    """PASSED: exactly the expected outcome on every phase. FAILED: any phase
-    (or the close) is FAIL. INCONCLUSIVE: everything else (skip / unknown /
-    never reached)."""
-    if any(v == "FAIL" for v in results.values()):
+def _vp_verdict(
+    results: dict,
+    *,
+    run_s: float,
+    cleanup_verified: bool | None,
+    crashed: bool,
+    write_verified: bool,
+) -> str:
+    """Decide once, using elapsed time through the unfinished result's readback."""
+    if crashed or "FAIL" in results.values():
         return "FAILED"
-    return "PASSED" if dict(results) == _VP_PASS_RESULTS else "INCONCLUSIVE"
+    if not write_verified:
+        return "FAILED"
+    if cleanup_verified is not True or results.get("close") != "PASS":
+        return "FAILED"
+    if run_s > VP_RUNTIME_LIMIT_S:
+        return "FAILED"
+    if results != _VP_PASS_RESULTS:
+        return "INCONCLUSIVE"
+    return "PASSED"
+
+
+def _vp_write_result(path: Path, result: dict, deadline: float) -> bool:
+    """Read back red files in place. Verify a pass before its final rename."""
+    passing = result["verdict"] == "PASSED"
+
+    def write_and_verify() -> Path:
+        if path.exists() and not path.is_file():
+            raise OSError("Expected a regular result file")
+        # Opened here and closed by `with temp:` below; the name outlives the handle
+        # for the rename and for the unlink on failure.
+        temp = tempfile.NamedTemporaryFile(  # noqa: SIM115
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        )
+        try:
+            with temp:
+                json.dump(result, temp, indent=2)
+                temp.write("\n")
+            staged = Path(temp.name)
+            if not passing:
+                os.replace(staged, path)
+            written = staged if passing else path
+            with written.open(encoding="utf-8") as f:
+                if json.load(f) != result:
+                    raise ValueError("Result readback mismatch")
+            return written
+        except BaseException:
+            Path(temp.name).unlink(missing_ok=True)
+            raise
+
+    try:
+        now = time.monotonic()
+        if passing and now > deadline:
+            return False
+        end = deadline
+        if result["verdict"] != "UNFINISHED" and now >= deadline:
+            end = now + VP_LATE_REPORT_S
+        staged = _vp_call_until(end, write_and_verify)
+        if staged is None:
+            return False
+        if passing:
+            # Restore the alarm before the final clock check and commit.
+            try:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Result publication expired")
+                os.replace(staged, path)
+            except BaseException:
+                staged.unlink(missing_ok=True)
+                raise
+    except (OSError, ValueError, TypeError) as e:
+        _best_effort_print(f"  {RED}volume-proof result write failed: {type(e).__name__}{RESET}")
+        return False
+    return True
+
+
+def _vp_initialize_result(path: Path, deadline: float) -> bool:
+    pending = {"mode": "volume-proof", "verdict": "UNFINISHED"}
+    return _vp_write_result(path, pending, deadline)
 
 
 def _vp_write_sdl(base_dir: str, name: str, content: str) -> str:
@@ -2945,28 +3229,43 @@ def _vp_write_sdl(base_dir: str, name: str, content: str) -> str:
 
 
 def volume_proof(
-    provider: str, sdl_paths: dict, key_path: str, result_path: str | None = None
+    provider: str,
+    sdl_paths: dict,
+    key_path: str,
+    result_path: str | None = None,
+    *,
+    result_initialized: bool = False,
 ) -> str:
     """The opt-in persistent-volume update check against one provider (one
     throwaway lease). ``sdl_paths`` maps 'baseline' / 'updated' / 'bad' to SDL
     files (the same probe: baseline serves VP_BASELINE, 'updated' serves
     VP_UPDATED, 'bad' cannot start). ``key_path`` is the ephemeral keypair the
     probe's boot needs (deploy substitutes the pubkey); the check itself never
-    uses it. Returns the verdict; the JSON result is written to ``result_path``
-    when given."""
+    uses it. A pass requires a verified JSON result at ``result_path``."""
+    if not result_path or not os.fspath(result_path).strip():
+        raise ValueError("A volume proof requires a result file")
     results: dict[str, str] = dict.fromkeys(VP_PHASES, "-")
     timings: dict[str, float] = {}
     extras: dict[str, dict] = {}
     dseq_ref: dict = {"dseq": None}
     install_signal_cleanup(dseq_ref)
     run_start = time.monotonic()
-    deadline = run_start + VP_RUNTIME_LIMIT_S  # the in-tool 2 h wall budget
+    run_end = run_start + VP_RUNTIME_LIMIT_S
+    deadline = run_end - VP_CLOSE_RESERVE_S
+    path = Path(result_path)
+    if not result_initialized and not _vp_initialize_result(path, deadline):
+        return "FAILED"
     _hdr("volume-proof: persistent volume across in-place updates (--volume-proof)")
     crashed = False  # a hard error: the verdict is FAILED whatever the phases scored
     try:
         t0 = time.monotonic()
-        dseq, note = _deploy(sdl_paths["baseline"], provider, dseq_ref)
-        timings["deploy"] = time.monotonic() - t0
+        deployed = _vp_call_until(deadline, _deploy, sdl_paths["baseline"], provider, dseq_ref)
+        finished = time.monotonic()
+        timings["deploy"] = finished - t0
+        if deployed is None or finished > deadline:
+            dseq, note = None, "deploy deadline exceeded"
+        else:
+            dseq, note = deployed
         if dseq:
             results["deploy"] = "PASS"
             print(f"  {GREEN}deployed{RESET} DSEQ={dseq}, waiting for lease...")
@@ -2978,20 +3277,26 @@ def volume_proof(
         shas: dict | None = None
         uri: str | None = None
         serving_boot: str | None = None  # the boot serving after the good update
+        seen_boots: set[str] = set()
 
         def _phase(name: str, fn) -> str:
             """Run one phase: record its outcome + seconds, print one line."""
-            if not _vp_within_budget(run_start):
-                print(f"  {RED}{name}: NOT STARTED — the 2 h runtime budget is exhausted{RESET}")
-                return "-"
             t = time.monotonic()
+            if t >= deadline:
+                print(f"  {RED}{name}: NOT STARTED — time reserved for cleanup{RESET}")
+                results[name] = "SKIPPED"
+                return results[name]
             try:
                 outcome, extra = fn()
             except Exception as e:  # noqa: BLE001 — a broken phase must not abort the run
                 outcome, extra = "FAIL", {}
                 shown = _SECRETISH.sub("<redacted>", error_text(e))
                 print(f"  {name}: raised {type(e).__name__}: {shown}")
-            timings[name] = time.monotonic() - t
+            finished = time.monotonic()
+            timings[name] = finished - t
+            if finished > deadline:
+                outcome = "FAIL"
+                extra["deadline_exceeded"] = True
             results[name] = outcome
             extras[name] = extra
             colour = (
@@ -3013,7 +3318,9 @@ def volume_proof(
                     print(
                         f"  {YELLOW}container slow to accept exec — checks may reflect that{RESET}"
                     )
-                uri = _ingress_uri(lease)
+                if time.monotonic() >= deadline:
+                    return "FAIL", {"ingress": "SKIPPED"}
+                uri = _vp_read_until(deadline, _ingress_uri, lease)
                 if not uri:
                     print(f"  {RED}no ingress URI assigned{RESET}")
                     return "FAIL", {}
@@ -3031,13 +3338,10 @@ def volume_proof(
 
             _phase("ready", _do_ready)
             if results["ready"] == "PASS":
-                wf = _phase("write-files", lambda: _vp_write_files(lease))
-                e = extras["write-files"]
-                shas = (
-                    {"marker": e["marker_sha256"], "payload": e["payload_sha256"]}
-                    if wf == "PASS"
-                    else None
-                )
+                wf = _phase("write-files", lambda: _vp_write_files(lease, deadline=deadline))
+                if wf == "PASS":
+                    e = extras["write-files"]
+                    shas = {"marker": e["marker_sha256"], "payload": e["payload_sha256"]}
                 # Order, riskiest last: files + good update, then the bad update,
                 # then the rollback.
                 if shas and uri:
@@ -3045,13 +3349,18 @@ def volume_proof(
                     _phase(
                         "good-update",
                         lambda: _vp_good_update(
-                            lease, sdl_paths["updated"], marker_uri, marker_shas, deadline=deadline
+                            lease,
+                            sdl_paths["updated"],
+                            marker_uri,
+                            marker_shas,
+                            deadline=deadline,
+                            seen_boots=seen_boots,
                         ),
                     )
                     # The boot serving now, read AFTER the good update and
                     # BEFORE the bad one is sent: the bad update may stop it,
                     # and an exec cannot run on a stopped container.
-                    serving_boot = extras["good-update"].get("serving_boot")
+                    serving_boot = extras.get("good-update", {}).get("serving_boot")
                 else:
                     print(f"  {YELLOW}good-update: SKIPPED — write-files not PASS{RESET}")
                 if uri:
@@ -3061,7 +3370,11 @@ def volume_proof(
                     _phase(
                         "bad-update",
                         lambda: _vp_bad_update(
-                            lease, sdl_paths["bad"], live_uri, deadline=deadline
+                            lease,
+                            sdl_paths["bad"],
+                            live_uri,
+                            deadline=deadline,
+                            seen_boots=seen_boots,
                         ),
                     )
                 else:
@@ -3077,6 +3390,7 @@ def volume_proof(
                             marker_shas,
                             serving_boot,
                             deadline=deadline,
+                            seen_boots=seen_boots,
                         ),
                     )
                 else:
@@ -3085,42 +3399,50 @@ def volume_proof(
         crashed = True
         raise
     finally:
+        cleanup_ok = None
+        cleanup_error: str | None = None
+        read_error: str | None = None
         _dseq = dseq_ref["dseq"]
         if _dseq:
-            print(f"  cleanup: destroying {_dseq}...")
-            # An unverified close is escrow we may still be paying for; it makes
-            # the close fail, whatever the phases scored.
-            cleanup_ok = verified_cleanup(dseq_ref)
-            if not cleanup_ok:
-                print(
-                    f"  {RED}cleanup: close of {_dseq} not verified{RESET} — the receipt stays "
-                    f"for the upload and the sweep"
-                )
-            # The hard end: only a deployment state read back CLOSED, with a
-            # verified destroy, passes. Any other or unread state, or an
-            # unverified destroy, fails loudly (the deployment may still hold
-            # escrow).
             t0 = time.monotonic()
-            on_chain = _vp_close_on_chain(_dseq)
+            try:
+                _best_effort_print(f"  cleanup: destroying {_dseq}...")
+            finally:
+                try:
+                    cleanup_ok = _vp_call_until(
+                        run_end, verified_cleanup, dseq_ref, mandatory=True
+                    )
+                except Exception as e:  # noqa: BLE001 — still verify state and write the result
+                    cleanup_ok = False
+                    cleanup_error = type(e).__name__
+            destroyed_at = time.monotonic()
+            read_end = run_end
+            if destroyed_at > run_end:
+                read_end = destroyed_at + VP_LATE_CLOSE_READ_S
+            try:
+                on_chain = _vp_read_until(read_end, _vp_close_on_chain, _dseq) or "unknown"
+            except Exception as e:  # noqa: BLE001 — preserve the close failure in the result
+                on_chain = "unknown"
+                read_error = type(e).__name__
             timings["close"] = time.monotonic() - t0
             results["close"] = "PASS" if (cleanup_ok and on_chain == "closed") else "FAIL"
-            extras["close"] = {"on_chain": on_chain, "cleanup_verified": cleanup_ok}
-            colour = GREEN if results["close"] == "PASS" else RED
-            print(
-                f"  {colour}close: {results['close']} ({timings['close']:.0f}s) "
-                f"deployment-state={on_chain} cleanup-verified={cleanup_ok}{RESET}"
-            )
-            if results["close"] != "PASS":
-                print(
-                    f"  {RED}close NOT verified (deployment-state={on_chain}, "
-                    f"cleanup-verified={cleanup_ok}) — the deployment may still "
-                    f"hold escrow{RESET}"
-                )
-        verdict = "FAILED" if crashed else _vp_verdict(results)
+            extras["close"] = {
+                "on_chain": on_chain,
+                "cleanup_verified": cleanup_ok,
+                "cleanup_error": cleanup_error,
+                "read_error": read_error,
+            }
+            if on_chain != "closed":
+                extras["close"]["dseq"] = _dseq
+        run_s = time.monotonic() - run_start
+        if run_s >= VP_RUNTIME_LIMIT_S - VP_CLOSE_RESERVE_S:
+            for name in VP_PHASES[1:-1]:
+                if results[name] == "-":
+                    results[name] = "SKIPPED"
         result = {
             "mode": "volume-proof",
-            "verdict": verdict,
-            "run_s": round(time.monotonic() - run_start, 1),
+            "verdict": "UNFINISHED",
+            "run_s": run_s,
             "budget_s": VP_RUNTIME_LIMIT_S,
             "phases": [
                 {
@@ -3132,22 +3454,37 @@ def volume_proof(
                 for name in VP_PHASES
             ],
         }
-        if result_path:
-            try:
-                with open(result_path, "w", encoding="utf-8") as f:
-                    json.dump(result, f, indent=2)
-                    f.write("\n")
-                print("  volume-proof result: written")
-            except OSError as e:
-                print(f"  {YELLOW}volume-proof result write failed: {e}{RESET}")
+        written = _vp_write_result(path, result, run_end)
+        run_s = time.monotonic() - run_start
+        result["run_s"] = run_s
+        verdict = _vp_verdict(
+            results,
+            run_s=run_s,
+            cleanup_verified=cleanup_ok,
+            crashed=crashed,
+            write_verified=written is True,
+        )
+        result["verdict"] = verdict
+        if not _vp_write_result(path, result, run_end):
+            verdict = "FAILED"
+        if _dseq:
+            colour = GREEN if results["close"] == "PASS" else RED
+            _best_effort_print(
+                f"  {colour}close: {results['close']} ({timings['close']:.0f}s) "
+                f"deployment-state={on_chain} cleanup-verified={cleanup_ok} DSEQ={_dseq}{RESET}"
+            )
+            if results["close"] != "PASS":
+                _best_effort_print(
+                    f"  {RED}close NOT verified — the deployment may still hold escrow{RESET}"
+                )
         if verdict == "PASSED":
-            print(
+            _best_effort_print(
                 f"{GREEN}VOLUME-PROOF PASSED{RESET}: files survived every update, close "
                 f"verified, run {result['run_s']:.0f}s / {VP_RUNTIME_LIMIT_S}s budget"
             )
         else:
             bad = [f"{k}={v}" for k, v in results.items() if v not in ("PASS", "RECORDED", "-")]
-            print(
+            _best_effort_print(
                 f"{RED}VOLUME-PROOF {verdict}{RESET}: {', '.join(bad) or 'see phases above'} "
                 f"(run {result['run_s']:.0f}s)"
             )
@@ -3166,9 +3503,25 @@ def _volume_proof_main(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    if _startup_sweep(args):
-        return 0
+    if args.sweep_only:
+        print("Error: --volume-proof cannot be combined with --sweep-only.", file=sys.stderr)
+        return 1
+    if not args.vp_result_file or not os.fspath(args.vp_result_file).strip():
+        print(
+            "Error: --volume-proof needs --vp-result-file or SMOKE_VP_RESULT_FILE.",
+            file=sys.stderr,
+        )
+        return 1
     providers = list(dict.fromkeys(args.providers))
+    result_paths = [args.vp_result_file]
+    if len(providers) > 1:
+        result_paths = [f"{args.vp_result_file}.{i + 1}" for i in range(len(providers))]
+    deadline = time.monotonic() + VP_RUNTIME_LIMIT_S - VP_CLOSE_RESERVE_S
+    for path in result_paths:
+        if not _vp_initialize_result(Path(path), deadline):
+            return 1
+    if _startup_sweep(args):
+        return 1
     print(
         f"Volume-proof: {len(providers)} provider(s), one lease each "
         f"(each run bounded by a 2 h wall budget in the tool)."
@@ -3185,18 +3538,16 @@ def _volume_proof_main(args: argparse.Namespace) -> int:
             "bad": _vp_write_sdl(base_dir, "vp-bad.yaml", _vp_bad_sdl(baseline_sdl)),
         }
         codes: list[int] = []
-        for i, provider in enumerate(providers):
-            path = args.vp_result_file
-            if path and len(providers) > 1:
-                # One file per provider: a later PASSED run must not overwrite
-                # an earlier FAILED result.
-                path = f"{path}.{i + 1}"
+        for provider, path in zip(providers, result_paths, strict=True):
             try:
-                verdict = volume_proof(provider, paths, key_path, result_path=path)
+                verdict = volume_proof(
+                    provider, paths, key_path, result_path=path, result_initialized=True
+                )
             except Exception as e:  # noqa: BLE001 — one provider's hard error must not abort the run
                 shown = _SECRETISH.sub("<redacted>", error_text(e))
                 print(f"  {RED}volume-proof aborted: {type(e).__name__}: {shown}{RESET}")
-                verdict = "FAILED"
+                codes.append(1)
+                continue
             codes.append(0 if verdict == "PASSED" else 1)
     finally:
         shutil.rmtree(base_dir, ignore_errors=True)
@@ -3569,13 +3920,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "(one lease per provider: a 1Gi beta3 volume at /data must survive an "
         "in-place update with a changed marker, an update to a container that "
         "cannot start, and a rollback; the close is verified on chain). Default "
-        "off: the daily smoke is unchanged.",
+        "off: the daily smoke is unchanged. Start it only through the volume-proof "
+        "workflow, never by hand.",
     )
     ap.add_argument(
         "--vp-result-file",
         metavar="PATH",
         default=os.environ.get("SMOKE_VP_RESULT_FILE"),
-        help="With --volume-proof: write the one JSON result (phase rows + timings) "
+        help="Required with --volume-proof: write the JSON result (phase rows + timings) "
         "here (also settable via SMOKE_VP_RESULT_FILE).",
     )
     return ap

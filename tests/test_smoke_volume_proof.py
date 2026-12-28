@@ -25,8 +25,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import multiprocessing
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -65,6 +67,9 @@ class _FakeClock:
     def __call__(self) -> float:
         self.t += self.step
         return self.t
+
+    def advance(self, seconds):
+        self.t += seconds
 
 
 class TestDailySmokeUnchanged:
@@ -243,6 +248,15 @@ class TestBootTickGap:
             + [(200 + i, "bootB") for i in range(3)]
         )
         assert sp._vp_tick_gap_across(ticks, "bootA") == 98  # 200 - 102
+
+    def test_first_tick_preserves_same_second_and_overlap(self):
+        clock = _FakeClock(1, start=100)
+        t = int(clock())
+        ticks = [(t, "A"), (t, "B"), (int(clock()), "B")]
+        assert sp._vp_tick_gap_across(ticks, "A") == 0
+        ticks.append((int(clock()), "A"))
+        assert sp._vp_tick_gap_across(ticks, "A") == -2
+        assert sp._vp_tick_gap_across(ticks, "B") is None
 
     def test_no_new_boot_ticks_is_not_measurable(self):
         # Only the old boot ticked: the new container never ticked. Not
@@ -484,6 +498,29 @@ class TestGoodUpdate:
     def _shas(self) -> dict:
         return {"marker": "a" * 64, "payload": "b" * 64}
 
+    def test_cutover_excludes_boot_read(self):
+        clock = _FakeClock(0)
+
+        def read_boot(*args, **kwargs):
+            clock.t += 40
+            return "A"
+
+        def update(*args, **kwargs):
+            clock.t += 3
+            return _completed()
+
+        with (
+            patch.object(sp.time, "monotonic", clock),
+            patch.object(sp, "_vp_current_boot", read_boot),
+            patch.object(sp, "_run", update),
+            patch.object(sp, "_fetch", return_value=sp.VP_UPDATED),
+            patch.object(sp, "_vp_read_shas", return_value=self._shas()),
+            patch.object(sp, "_vp_wait_new_boot", return_value=[(1, "A"), (2, "B")]),
+        ):
+            outcome, extra = sp._vp_good_update("x", "sdl", "uri", self._shas(), cap_s=10)
+        assert outcome == "PASS"
+        assert extra["cutover_s"] == 3
+
     def test_passes_when_the_new_marker_serves_and_the_files_survive(self):
         with (
             patch.object(sp, "_run", return_value=_completed("updated", returncode=0)),
@@ -498,6 +535,7 @@ class TestGoodUpdate:
                     (999_998, "bootA"),
                     (1_000_001, "bootB"),
                     (1_000_002, "bootB"),
+                    (1_000_003, "bootA"),
                 ],
             ),
             patch.object(sp.time, "time", lambda: 1_000_000),
@@ -506,7 +544,7 @@ class TestGoodUpdate:
         assert outcome == "PASS"
         assert extra["files_intact"] is True
         assert extra["cutover_s"] is not None and extra["cutover_s"] >= 0
-        assert extra["tick_gap_s"] == 3
+        assert extra["tick_gap_s"] == -2
         # The boot serving now is handed back: the rollback takes its boot id
         # from here (read after this update, before the bad one is sent) and
         # never from a later exec (which cannot run once the bad update has
@@ -816,7 +854,8 @@ class TestBadUpdateHttpAnswers:
         ):
             outcome, extra = sp._vp_bad_update("123456", "/sdl-bad", "uri", watch_s=100)
         assert outcome == "RECORDED"
-        assert extra["old_marker_serving_s"] is not None
+        assert extra["old_marker_serving_s"] == 0
+        assert extra["watched_s"] > 0
         assert len(fetches) == 1 + sp.VP_BAD_FETCH_FAILURES  # pre-read + the run of 5xx
 
     def test_a_single_http_error_is_not_a_stop(self):
@@ -890,8 +929,12 @@ class TestBadUpdateStopConfirmation:
         # Two 503s (one short of the confirmed run) then the deadline: the
         # stop was never confirmed, so it is unknown, not a recorded stop.
         fetches: list = []
+        clock = _FakeClock(0)
 
-        def fetch(uri):
+        def sleep(seconds):
+            clock.t += seconds
+
+        def fetch(uri, timeout=10):
             fetches.append(1)
             if len(fetches) == 1:
                 return sp.VP_UPDATED  # the pre-read, before the update is sent
@@ -903,14 +946,13 @@ class TestBadUpdateStopConfirmation:
             patch.object(sp, "_vp_status", return_value="running"),
             patch.object(sp, "_vp_events", return_value=[]),
             patch.object(sp, "_vp_read_ticks", return_value=None),
-            patch.object(sp.time, "sleep"),
-            patch.object(sp.time, "monotonic", _FakeClock(1)),
+            patch.object(sp.time, "sleep", sleep),
+            patch.object(sp.time, "monotonic", clock),
         ):
             # The deadline ends the watch after two 503s, one short of the
             # confirmed run (VP_BAD_FETCH_FAILURES == 3).
-            outcome, extra = sp._vp_bad_update(
-                "123456", "/sdl-bad", "uri", watch_s=1000, deadline=3.0
-            )
+            outcome, extra = sp._vp_bad_update("x", "sdl", "uri", watch_s=1000, deadline=10.0)
+        assert len(fetches) == 3
         assert outcome == "UNKNOWN"
         assert extra["old_marker_serving_s"] is None
 
@@ -1154,6 +1196,16 @@ class TestCloseOnChain:
 
 
 class TestBudgetAndVerdict:
+    @staticmethod
+    def _verdict(results, *, cleanup_verified: bool | None = True, written=True, run_s=1.0):
+        return sp._vp_verdict(
+            results,
+            run_s=run_s,
+            cleanup_verified=cleanup_verified,
+            crashed=False,
+            write_verified=written,
+        )
+
     def test_the_runtime_limit_is_two_hours(self):
         assert sp.VP_RUNTIME_LIMIT_S == 2 * 3600
 
@@ -1161,41 +1213,40 @@ class TestBudgetAndVerdict:
         assert sp._vp_within_budget(run_start=0.0, now=7199.0) is True
         assert sp._vp_within_budget(run_start=0.0, now=7201.0) is False
 
-    def test_verdict_passed_requires_the_close_verified(self):
-        ok = {p: "PASS" for p in sp.VP_PHASES}
-        ok["bad-update"] = "RECORDED"  # the bad update is an observation, not a pass/fail
-        assert sp._vp_verdict(ok) == "PASSED"
-        ok["close"] = "FAIL"
-        assert sp._vp_verdict(ok) == "FAILED"
-        ok["close"] = "PASS"
-        ok["rollback"] = "UNKNOWN"
-        assert sp._vp_verdict(ok) == "INCONCLUSIVE"
-
-    def test_verdict_inconclusive_on_a_skip(self):
-        res = dict.fromkeys(sp.VP_PHASES, "-")
-        res["deploy"] = "NO-BID"
-        assert sp._vp_verdict(res) == "INCONCLUSIVE"
-
     def test_verdict_failed_on_a_phase_failure(self):
-        res = dict.fromkeys(sp.VP_PHASES, "-")
-        res["deploy"] = res["ready"] = "PASS"
-        res["write-files"] = "FAIL"
-        assert sp._vp_verdict(res) == "FAILED"
+        res = {**sp._VP_PASS_RESULTS, "write-files": "FAIL", "rollback": "-"}
+        assert self._verdict(res) == "FAILED"
 
-    def test_verdict_inconclusive_when_a_phase_was_never_reached(self):
-        # A phase that was skipped (budget / a skipped precondition) is not a
-        # pass: the verdict cannot be PASSED on a partially-run proof.
-        ok = {p: "PASS" for p in sp.VP_PHASES}
-        ok["bad-update"] = "RECORDED"
-        ok["write-files"] = "-"
-        assert sp._vp_verdict(ok) == "INCONCLUSIVE"
+    def test_verdict_failed_on_unverified_result(self):
+        assert self._verdict(sp._VP_PASS_RESULTS, written=False) == "FAILED"
+
+    @pytest.mark.parametrize("close", ["UNKNOWN", "-", "SKIPPED"])
+    def test_verdict_failed_without_verified_close(self, close):
+        res = {**sp._VP_PASS_RESULTS, "close": close, "rollback": "-"}
+        assert self._verdict(res) == "FAILED"
+        assert self._verdict(sp._VP_PASS_RESULTS, cleanup_verified=False) == "FAILED"
+        assert self._verdict(sp._VP_PASS_RESULTS, cleanup_verified=None) == "FAILED"
+
+    def test_verdict_failed_over_budget_even_with_skip(self):
+        res = {**sp._VP_PASS_RESULTS, "rollback": "SKIPPED"}
+        assert self._verdict(res, run_s=7200.01) == "FAILED"
+
+    @pytest.mark.parametrize("outcome", ["SKIPPED", "-", "UNKNOWN"])
+    def test_verdict_inconclusive_on_incomplete_proof(self, outcome):
+        res = {**sp._VP_PASS_RESULTS, "rollback": outcome}
+        assert self._verdict(res) == "INCONCLUSIVE"
+
+    def test_verdict_passed_at_budget_with_all_evidence(self):
+        res = dict.fromkeys(sp.VP_PHASES, "PASS")
+        res["bad-update"] = "RECORDED"
+        assert self._verdict(res, run_s=7200) == "PASSED"
 
     def test_verdict_requires_the_exact_expected_outcomes(self):
         # PASSED is a whitelist, not a blacklist: an all-PASS mix whose
         # bad-update is not RECORDED is not the expected proof.
         ok = {p: "PASS" for p in sp.VP_PHASES}
         ok["bad-update"] = "PASS"
-        assert sp._vp_verdict(ok) == "INCONCLUSIVE"
+        assert self._verdict(ok) == "INCONCLUSIVE"
 
 
 class TestVolumeProofRunOnFakes:
@@ -1215,6 +1266,9 @@ class TestVolumeProofRunOnFakes:
         bad_stops: bool = True,
         force_chain_state: str | None = None,
         deploy_error: str | None = None,
+        cleanup=None,
+        case="success",
+        clock=None,
     ):
         state: dict = {
             "serving": sp.VP_BASELINE,
@@ -1222,6 +1276,9 @@ class TestVolumeProofRunOnFakes:
             "sdls": [],
             "closed": False,
             "cleanups": [],
+            "timeouts": [],
+            "sweep": MagicMock(),
+            "deploys": [],
             # The boots that have started, each [id, first tick epoch, last
             # tick epoch or None while it is the one serving]. The ticks file
             # is append-only: an earlier boot's ticks stay in it (a rollback
@@ -1239,7 +1296,13 @@ class TestVolumeProofRunOnFakes:
             sha_stdout = f"{marker_sha}  {sp.VP_MARKER_PATH}\n{zeros_sha}  {sp.VP_PAYLOAD_PATH}\n"
 
         def fake_deploy(sdl_path, provider, dseq_ref):
+            state["deploys"].append(provider)
+            if case == "kill-deploy":
+                os.kill(os.getpid(), signal.SIGKILL)
             dseq_ref.update(dseq=self.DSEQ, owner="owner", groups=["g"])
+            if case == "deadline":
+                assert clock is not None
+                clock.advance(sp.VP_RUNTIME_LIMIT_S + 1)
             if deploy_error:
                 raise RuntimeError(deploy_error)
             # The first boot starts ticking at deploy (one epoch-seconds line
@@ -1249,12 +1312,23 @@ class TestVolumeProofRunOnFakes:
 
         def fake_verified_cleanup(ref):
             state["cleanups"].append(ref["dseq"])
+            if case == "late-close":
+                assert clock is not None
+                clock.advance(7)
+            if cleanup:
+                cleanup()
             state["closed"] = closed_after_destroy
             return closed_after_destroy
+
+        def record_timeout(word, timeout):
+            if clock:
+                state["timeouts"].append((word, timeout, sp.VP_RUNTIME_LIMIT_S - clock.t))
+                clock.advance(0.25)
 
         def fake_run(cmd, **kw):
             state["cmds"].append(cmd)
             word = cmd[3]
+            record_timeout(word, kw["timeout"])
             if word == "exec":
                 if state["stopped"]:
                     # A stopped container cannot be exec'd into: every read is
@@ -1269,6 +1343,18 @@ class TestVolumeProofRunOnFakes:
                 if "sha256sum" in script:
                     return _completed(sha_stdout)
                 if "ticks.log" in " ".join(argv):
+                    if case in ("stale", "fresh", "ambiguous", "seen-during-watch"):
+                        boots = "A"
+                        if state["sdls"]:
+                            boots = "AB" if case == "seen-during-watch" else "ABC"
+                            if case == "ambiguous":
+                                boots += "B"
+                        if len(state["sdls"]) >= 2 and case == "seen-during-watch":
+                            boots += "C"
+                        if len(state["sdls"]) == 3 and case in ("fresh", "ambiguous"):
+                            boots += "D"
+                        lines = [f"{1_700_000_000 + i} {b}" for i, b in enumerate(boots)]
+                        return _completed("\n".join(lines))
                     # Every boot that has started ticks into the same file. A
                     # boot that is still serving ticks to the previous second;
                     # a replaced/stopped one stopped where it was closed. An
@@ -1279,6 +1365,9 @@ class TestVolumeProofRunOnFakes:
                         end = now - 1 if last is None else min(last, now - 1)
                         for e in range(first, end + 1):
                             lines.append(f"{e} {bid}")
+                    if case == "over-budget" and len(state["boots"]) == 3:
+                        assert clock is not None
+                        clock.t = sp.VP_RUNTIME_LIMIT_S + 1
                     return _completed("\n".join(lines) + "\n")
                 if argv[:1] == ["echo"]:
                     return _completed("exec-ready-probe\n")
@@ -1318,7 +1407,8 @@ class TestVolumeProofRunOnFakes:
                 )
             return _completed("")
 
-        def fake_fetch(uri):
+        def fake_fetch(uri, timeout=10):
+            record_timeout("fetch", timeout)
             if state["stopped"]:
                 # The ingress still answers, but with no backend: a 503 (an
                 # ANSWER that the marker is not served), not a transport error.
@@ -1330,6 +1420,9 @@ class TestVolumeProofRunOnFakes:
         api = MagicMock()
 
         def fake_get_deployment(dseq):
+            if state["closed"] and case == "late-close":
+                assert clock is not None
+                clock.advance(2)
             if state["closed"] or force_chain_state:
                 return {"deployment": {"state": force_chain_state or "closed"}, "leases": []}
             return {
@@ -1347,35 +1440,555 @@ class TestVolumeProofRunOnFakes:
         api.get_deployment.side_effect = fake_get_deployment
 
         monkeypatch.setenv("AKASH_API_KEY", "test-key")
+        monkeypatch.setattr(sp, "sweep_orphan_probes", state["sweep"])
         monkeypatch.setattr(sp, "_deploy", fake_deploy)
         monkeypatch.setattr(sp, "verified_cleanup", fake_verified_cleanup)
         monkeypatch.setattr(sp, "_run", fake_run)
         monkeypatch.setattr(sp, "_fetch", fake_fetch)
         monkeypatch.setattr(sp, "_api", lambda: api)
         monkeypatch.setattr(sp, "_generate_keypair", lambda: "/fake/key")
-        monkeypatch.setattr(sp.time, "sleep", lambda s: None)
+        if case == "late-close":
+
+            def finish_rollback(*args, **kwargs):
+                assert clock is not None
+                clock.t = sp.VP_RUNTIME_LIMIT_S - 1
+                return "PASS", {}
+
+            monkeypatch.setattr(sp, "_vp_rollback", finish_rollback)
+        monkeypatch.setattr(sp.time, "sleep", clock.advance if clock else lambda s: None)
         # A deterministic epoch clock (real-epoch scale, so the ticks are
         # epoch-seconds tokens): the update boundaries and the fake ticks come
         # from the same source, so a tick newer than the boundary always
         # appears (the real clock could lag by a second).
         monkeypatch.setattr(sp.time, "time", _FakeClock(1, start=1_700_000_000))
-        if not bad_stops:
+        if clock:
+            monkeypatch.setattr(sp.time, "monotonic", clock)
+        elif not bad_stops:
             # The old container keeps serving through the whole watch window,
             # so the watch runs to its cap: a stepped monotonic clock keeps the
             # run deterministic and fast.
             monkeypatch.setattr(sp.time, "monotonic", _FakeClock(1))
 
-        args = argparse.Namespace(
-            volume_proof=True,
-            vp_result_file=str(result_file),
-            providers=["prov1"],
-            no_sweep=True,
-            sweep_only=False,
-            dry_run=False,
-            min_age=3600,
-        )
-        rc = sp._volume_proof_main(args)
+        argv = ["smoke_providers", "--volume-proof", "--provider", "prov1"]
+        monkeypatch.delenv("SMOKE_VP_RESULT_FILE", raising=False)
+        if case == "env":
+            monkeypatch.setenv("SMOKE_VP_RESULT_FILE", str(result_file))
+        elif case != "no-path":
+            argv.extend(["--vp-result-file", str(result_file)])
+        if case == "sweep-only":
+            argv.append("--sweep-only")
+        elif case != "no-path":
+            argv.append("--no-sweep")
+        monkeypatch.setattr(sys, "argv", argv)
+        rc = sp.main()
         return rc, result_file, state
+
+    def test_all_timeouts_fit_the_remaining_budget(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sp, "VP_RUNTIME_LIMIT_S", sp.VP_CLOSE_RESERVE_S + 30)
+        rc, _, state = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0))
+        assert rc == 0
+        assert {word for word, _, _ in state["timeouts"]} == {
+            "exec",
+            "fetch",
+            "update",
+            "status",
+            "events",
+        }
+        assert all(0 < t <= left - sp.VP_CLOSE_RESERVE_S for _, t, left in state["timeouts"])
+
+    @pytest.mark.parametrize("phase", ["write-files", "good-update"])
+    def test_deadline_skip_is_recorded(self, monkeypatch, tmp_path, phase):
+        clock = _FakeClock(0)
+        monkeypatch.setattr(sp.time, "monotonic", clock)
+
+        def finish_previous(*args, **kwargs):
+            clock.t = sp.VP_RUNTIME_LIMIT_S - sp.VP_CLOSE_RESERVE_S + 1
+            if phase == "write-files":
+                return 1.0
+            return "PASS", {"marker_sha256": "a", "payload_sha256": "b"}
+
+        previous = "_vp_wait_serving" if phase == "write-files" else "_vp_write_files"
+        monkeypatch.setattr(sp, previous, finish_previous)
+        rc, path, _ = self._run_mode(monkeypatch, tmp_path)
+        result = json.loads(path.read_text())
+        by = {p["feature"]: p for p in result["phases"]}
+        assert rc == 1
+        assert result["verdict"] == "FAILED"
+        assert by[phase]["outcome"] == "SKIPPED"
+        assert by[phase]["latency_s"] is None
+        assert by["close"]["outcome"] == "PASS"
+
+    def test_expired_exec_skips_ingress_and_later_phases(self, monkeypatch, tmp_path):
+        clock = _FakeClock(0)
+        ingress = MagicMock(return_value="example.org")
+        monkeypatch.setattr(sp, "_ingress_uri", ingress)
+        monkeypatch.setattr(sp, "VP_RUNTIME_LIMIT_S", sp.VP_CLOSE_RESERVE_S + 7)
+        monkeypatch.setattr(sp, "_wait_exec_ready", lambda *a, **kw: clock.advance(1))
+        rc, path, state = self._run_mode(monkeypatch, tmp_path, clock=clock)
+        ingress.assert_not_called()
+        assert rc == 1
+        assert state["cleanups"] == [self.DSEQ]
+        phases = json.loads(path.read_text())["phases"]
+        assert all(p["outcome"] == "SKIPPED" for p in phases[2:-1])
+        assert all(p["latency_s"] is None for p in phases[2:-1])
+
+    def test_ingress_lookup_has_only_the_remaining_time(self, monkeypatch, tmp_path):
+        clock = _FakeClock(0)
+        limits = []
+
+        def ingress(dseq):
+            limits.append(timer.call_args.args[1] if timer.called else None)
+            clock.advance(1.75)
+            return "example.org"
+
+        monkeypatch.setattr(sp, "_ingress_uri", ingress)
+        monkeypatch.setattr(sp, "VP_RUNTIME_LIMIT_S", sp.VP_CLOSE_RESERVE_S + 8)
+        with patch.object(signal, "setitimer") as timer:
+            rc, _, state = self._run_mode(monkeypatch, tmp_path, clock=clock)
+        assert limits == [1.75]
+        assert rc == 1
+        assert [word for word, _, _ in state["timeouts"]] == ["exec"]
+        assert state["cleanups"] == [self.DSEQ]
+
+    def test_over_budget_after_last_phase_fails_before_cleanup(self, monkeypatch, tmp_path):
+        clock = _FakeClock(0)
+
+        def finish_late(*args, **kwargs):
+            clock.t = sp.VP_RUNTIME_LIMIT_S + 0.01
+            return "PASS", {}
+
+        monkeypatch.setattr(sp, "_vp_rollback", finish_late)
+        rc, path, state = self._run_mode(monkeypatch, tmp_path, clock=clock)
+        assert rc == 1
+        assert json.loads(path.read_text())["verdict"] == "FAILED"
+        assert state["cleanups"] == [self.DSEQ]
+
+    def test_cleanup_exception_still_records_close(self, monkeypatch, tmp_path):
+        cleanup = MagicMock(side_effect=RuntimeError("cleanup failed"))
+        read_close = MagicMock(return_value="closed")
+        monkeypatch.setattr(sp, "_vp_close_on_chain", read_close)
+        rc, path, _ = self._run_mode(monkeypatch, tmp_path, cleanup=cleanup)
+        read_close.assert_called_once_with(self.DSEQ)
+        result = json.loads(path.read_text())
+        close = result["phases"][-1]
+        assert rc == 1
+        assert result["verdict"] == "FAILED"
+        assert close["outcome"] == "FAIL"
+        assert close["on_chain"] == "closed"
+        assert close["cleanup_verified"] is False
+
+    def test_close_latency_includes_destroy_and_verification(self, monkeypatch, tmp_path):
+        clock = _FakeClock(0)
+        monkeypatch.setattr(sp.time, "monotonic", clock)
+
+        def destroy():
+            clock.t += 7
+
+        def verify(dseq):
+            clock.t += 2
+            return "closed"
+
+        monkeypatch.setattr(sp, "_vp_close_on_chain", verify)
+        rc, path, _ = self._run_mode(monkeypatch, tmp_path, cleanup=destroy)
+        assert rc == 0
+        assert json.loads(path.read_text())["phases"][-1]["latency_s"] == 9
+
+    def test_unexpected_close_error_writes_failed_result(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sp, "_vp_close_on_chain", MagicMock(side_effect=LookupError))
+        rc, path, _ = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0))
+        result = json.loads(path.read_text())
+        assert rc == 1
+        assert result["verdict"] == "FAILED"
+        assert result["phases"][-1]["on_chain"] == "unknown"
+        assert result["phases"][-1]["outcome"] == "FAIL"
+
+    def test_interrupted_destroy_still_recovers(self, monkeypatch, tmp_path):
+        clock = _FakeClock(0)
+
+        def destroy():
+            if clock.t < sp.VP_RUNTIME_LIMIT_S:
+                clock.t = sp.VP_RUNTIME_LIMIT_S
+                raise sp._VPReadExpired
+            clock.advance(1)
+
+        with patch.object(signal, "setitimer"):
+            rc, path, state = self._run_mode(monkeypatch, tmp_path, clock=clock, cleanup=destroy)
+        assert rc == 1
+        assert state["cleanups"] == [self.DSEQ, self.DSEQ]
+        assert json.loads(path.read_text())["phases"][-1]["outcome"] == "PASS"
+
+    def test_broken_cleanup_announcement_cannot_skip_destroy(self, monkeypatch, tmp_path, capsys):
+        def announce(message, **kwargs):
+            if "cleanup: destroying" in message:
+                raise BrokenPipeError
+
+        monkeypatch.setattr("builtins.print", announce)
+        rc, path, state = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0))
+        assert state["cleanups"] == [self.DSEQ]
+        assert json.loads(path.read_text())["phases"][-1]["on_chain"] == "closed"
+        assert rc == 0
+
+    @pytest.mark.parametrize(
+        ("remaining", "answer", "limits"),
+        [
+            (1, "alarm", [1]),
+            (0, "none", []),
+            (-1, "alarm", [120]),
+            (-1, "not-closed", [120]),
+            (-1, "closed", [120]),
+        ],
+    )
+    def test_close_read_has_one_bounded_attempt(
+        self, monkeypatch, tmp_path, remaining, answer, limits
+    ):
+        clock = _FakeClock(0)
+        attempts = []
+
+        def destroy():
+            clock.t = sp.VP_RUNTIME_LIMIT_S - remaining
+
+        def verify(dseq):
+            attempts.append(timer.call_args.args[1])
+            if answer == "alarm" and len(attempts) == 1:
+                clock.advance(attempts[0])
+                raise sp._VPReadExpired
+            return answer
+
+        monkeypatch.setattr(sp, "_vp_close_on_chain", verify)
+        with patch.object(signal, "setitimer") as timer:
+            rc, path, state = self._run_mode(monkeypatch, tmp_path, clock=clock, cleanup=destroy)
+        result = json.loads(path.read_text())
+        assert state["cleanups"] == [self.DSEQ]
+        assert attempts == limits
+        assert rc == 1
+        assert result["verdict"] == "FAILED"
+        close = result["phases"][-1]
+        assert close["on_chain"] == ("unknown" if answer in ("alarm", "none") else answer)
+        if answer != "closed":
+            assert close["dseq"] == self.DSEQ
+
+    def test_successful_close_past_budget_fails(self, monkeypatch, tmp_path):
+        rc, path, state = self._run_mode(
+            monkeypatch, tmp_path, clock=_FakeClock(0), case="late-close"
+        )
+        result = json.loads(path.read_text())
+        assert state["cleanups"] == [self.DSEQ]
+        assert result["phases"][-1]["outcome"] == "PASS"
+        assert result["phases"][-1]["latency_s"] == 9
+        assert result["run_s"] == result["budget_s"] + 8
+        assert result["verdict"] == "FAILED"
+        assert rc == 1
+
+    def test_stalled_late_report_exits_red(self, monkeypatch, tmp_path):
+        dump = json.dump
+        limits = []
+
+        def stall(result, stream, **kwargs):
+            if result["verdict"] == "FAILED":
+                limits.append(timer.call_args.args[1])
+                raise sp._VPReadExpired
+            dump(result, stream, **kwargs)
+
+        monkeypatch.setattr(sp.json, "dump", stall)
+        with patch.object(signal, "setitimer") as timer:
+            rc, path, _ = self._run_mode(
+                monkeypatch, tmp_path, clock=_FakeClock(0), case="late-close"
+            )
+        assert limits == [60]
+        assert rc == 1
+        assert json.loads(path.read_text())["verdict"] == "UNFINISHED"
+
+    @pytest.mark.parametrize("offset", [-0.01, 0.01])
+    def test_unrounded_close_time_decides_verdict(self, monkeypatch, tmp_path, offset):
+        clock = _FakeClock(0)
+        limits = []
+
+        def finish_rollback(*args, deadline, **kwargs):
+            clock.t = deadline - 1
+            return "PASS", {}
+
+        def destroy():
+            limits.append(timer.call_args.args[1])
+            clock.t = sp.VP_RUNTIME_LIMIT_S - 1
+
+        def verify(dseq):
+            limits.append(timer.call_args.args[1])
+            clock.advance(1 + offset)
+            return "closed"
+
+        monkeypatch.setattr(sp, "_vp_rollback", finish_rollback)
+        monkeypatch.setattr(sp, "_vp_close_on_chain", verify)
+        with patch.object(signal, "setitimer") as timer:
+            rc, path, _ = self._run_mode(monkeypatch, tmp_path, clock=clock, cleanup=destroy)
+        result = json.loads(path.read_text())
+        assert limits == [sp.VP_CLOSE_RESERVE_S + 1, 1]
+        assert result["run_s"] == sp.VP_RUNTIME_LIMIT_S + offset
+        assert result["phases"][-1]["on_chain"] == ("closed" if offset < 0 else "unknown")
+        assert result["verdict"] == ("PASSED" if offset < 0 else "FAILED")
+        assert rc == (0 if offset < 0 else 1)
+
+    @pytest.mark.parametrize(
+        ("case", "outcome"),
+        [("stale", "FAIL"), ("fresh", "PASS"), ("ambiguous", "UNKNOWN")],
+    )
+    def test_rollback_requires_a_fresh_boot(self, monkeypatch, tmp_path, case, outcome):
+        rc, path, _ = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0), case=case)
+        by = {p["feature"]: p for p in json.loads(path.read_text())["phases"]}
+        assert by["good-update"]["serving_boot"] == (None if case == "ambiguous" else "C")
+        assert by["rollback"]["outcome"] == outcome
+        assert by["rollback"]["tick_gap_s"] == (1 if case == "fresh" else None)
+        assert rc == (0 if case == "fresh" else 1)
+
+    def test_boot_seen_during_watch_cannot_prove_rollback(self, monkeypatch, tmp_path):
+        rc, path, _ = self._run_mode(
+            monkeypatch, tmp_path, clock=_FakeClock(0), case="seen-during-watch", bad_stops=False
+        )
+        rollback = json.loads(path.read_text())["phases"][-2]
+        assert rollback["outcome"] != "PASS"
+        assert rollback["tick_gap_s"] is None
+        assert rc == 1
+
+    @pytest.mark.parametrize("case", ["success", "env"])
+    def test_only_final_verdict_can_pass(self, monkeypatch, tmp_path, case):
+        clock = _FakeClock(0)
+        decide = sp._vp_verdict
+        load = json.load
+        events = []
+
+        def readback(stream):
+            result = load(stream)
+            events.append(result["verdict"])
+            return result
+
+        monkeypatch.setattr(sp.json, "load", readback)
+
+        def final_verdict(results, **facts):
+            assert results == sp._VP_PASS_RESULTS
+            assert facts["cleanup_verified"] is True
+            assert facts["run_s"] == clock.t
+            events.append("decision")
+            return decide(results, **facts)
+
+        monkeypatch.setattr(sp, "_vp_verdict", final_verdict)
+        rc, path, _ = self._run_mode(monkeypatch, tmp_path, clock=clock, case=case)
+        assert rc == 0
+        assert events == ["UNFINISHED", "UNFINISHED", "decision", "PASSED"]
+        assert json.loads(path.read_text())["verdict"] == "PASSED"
+        monkeypatch.setattr(sp, "_vp_verdict", MagicMock(return_value="FAILED"))
+        rc, _, _ = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0), case=case)
+        assert rc == 1
+
+    @pytest.mark.parametrize("case", ["success", "kill-deploy"])
+    def test_kill_before_decision_leaves_unfinished_result(self, monkeypatch, tmp_path, case):
+        def kill_before_decision(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        monkeypatch.setattr(sp, "_vp_verdict", kill_before_decision)
+        monkeypatch.setattr(sp.tempfile, "tempdir", str(tmp_path))
+        child = multiprocessing.get_context("fork").Process(
+            target=self._run_mode,
+            args=(monkeypatch, tmp_path),
+            kwargs={"clock": _FakeClock(0), "case": case},
+        )
+        child.start()
+        child.join()
+        assert child.exitcode == -signal.SIGKILL
+        result = json.loads((tmp_path / "vp-result.json").read_text())
+        assert result["verdict"] == "UNFINISHED"
+
+    def test_old_pass_is_reset_and_read_before_sweep(self, monkeypatch, tmp_path):
+        path = tmp_path / "vp-result.json"
+        path.write_text('{"verdict": "PASSED"}')
+        with (
+            patch.object(sp.json, "load", wraps=json.load) as read,
+            patch.object(sp, "_startup_sweep", return_value=True) as sweep,
+        ):
+            rc, _, state = self._run_mode(monkeypatch, tmp_path)
+        sweep.assert_called_once()
+        read.assert_called_once()
+        assert json.loads(path.read_text())["verdict"] == "UNFINISHED"
+        assert rc == 1
+        assert not state["deploys"]
+
+    @pytest.mark.parametrize("case", ["missing", "directory", "unwritable"])
+    def test_unusable_result_stops_before_sweep_and_create(self, monkeypatch, tmp_path, case):
+        if case == "missing":
+            tmp_path = tmp_path / "missing"
+        elif case == "directory":
+            (tmp_path / "vp-result.json").mkdir()
+        else:
+            monkeypatch.setattr(sp.os, "replace", MagicMock(side_effect=PermissionError))
+        with patch.object(sp, "_startup_sweep", return_value=False) as sweep:
+            rc, _, state = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0))
+        assert rc == 1
+        sweep.assert_not_called()
+        assert not state["deploys"]
+
+    @pytest.mark.parametrize("offset", [-0.01, 0, 0.01])
+    def test_budget_includes_unfinished_readback(self, monkeypatch, tmp_path, offset):
+        clock = _FakeClock(0)
+        load = json.load
+        replace = os.replace
+        published = []
+        limits = []
+
+        def destroy():
+            clock.t = sp.VP_RUNTIME_LIMIT_S - 0.02
+
+        def publish(src, dst):
+            replace(src, dst)
+            published.append(json.loads(Path(dst).read_text())["verdict"])
+
+        def readback(stream):
+            result = load(stream)
+            if result["verdict"] == "UNFINISHED" and "phases" in result:
+                limits.append(timer.call_args.args[1])
+                clock.t = sp.VP_RUNTIME_LIMIT_S + offset
+            return result
+
+        monkeypatch.setattr(sp.os, "replace", publish)
+        monkeypatch.setattr(sp.json, "load", readback)
+        with patch.object(signal, "setitimer") as timer:
+            rc, path, _ = self._run_mode(monkeypatch, tmp_path, clock=clock, cleanup=destroy)
+        result = json.loads(path.read_text())
+        assert limits == pytest.approx([0.02])
+        assert result["run_s"] == sp.VP_RUNTIME_LIMIT_S + offset
+        assert published == ["UNFINISHED", "UNFINISHED", "FAILED" if offset > 0 else "PASSED"]
+        assert result["verdict"] == published[-1]
+        assert rc == int(offset > 0)
+
+    def test_result_write_failure_prevents_pass(self, monkeypatch, tmp_path, capsys):
+        (tmp_path / "vp-result.json").mkdir()
+        rc, _, _ = self._run_mode(monkeypatch, tmp_path)
+        out = capsys.readouterr().out
+        assert "result write failed" in out
+        assert "PASSED" not in out
+        assert rc == 1
+
+    def test_result_readback_must_match_before_pass(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(sp.json, "dump", lambda result, f, **kw: f.write("{}"))
+        rc, _, _ = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0))
+        assert rc == 1
+        assert "PASSED" not in capsys.readouterr().out
+
+    def test_interrupted_final_replace_leaves_unfinished_result(self, monkeypatch, tmp_path):
+        replace = os.replace
+
+        def publish(src, dst):
+            if json.loads(Path(src).read_text())["verdict"] == "PASSED":
+                raise OSError("interrupted")
+            replace(src, dst)
+
+        monkeypatch.setattr(sp.os, "replace", publish)
+        rc, path, _ = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0))
+        assert rc == 1
+        assert json.loads(path.read_text())["verdict"] == "UNFINISHED"
+
+    def test_final_replace_commits_pass_and_exit(self, monkeypatch, tmp_path, capsys):
+        replace = os.replace
+        read = MagicMock(side_effect=OSError)
+        clock = MagicMock(side_effect=OSError)
+        output = MagicMock(side_effect=BrokenPipeError)
+        limits = []
+
+        def publish(src, dst):
+            passing = json.loads(Path(src).read_text())["verdict"] == "PASSED"
+            replace(src, dst)
+            if passing:
+                limits.append(timer.call_args.args[1])
+                faults.setattr(sp.json, "load", read)
+                faults.setattr(sp.time, "monotonic", clock)
+                faults.setattr("builtins.print", output)
+
+        monkeypatch.setattr(sp.os, "replace", publish)
+        with monkeypatch.context() as faults, patch.object(signal, "setitimer") as timer:
+            rc, path, _ = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0))
+        assert rc == 0
+        assert limits == [0]
+        assert json.loads(path.read_text())["verdict"] == "PASSED"
+        read.assert_not_called()
+        clock.assert_not_called()
+
+    def test_bad_staged_pass_leaves_unfinished_result(self, monkeypatch, tmp_path):
+        dump = json.dump
+
+        def corrupt(result, stream, **kwargs):
+            dump({} if result["verdict"] == "PASSED" else result, stream, **kwargs)
+
+        monkeypatch.setattr(sp.json, "dump", corrupt)
+        rc, path, _ = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0))
+        assert rc == 1
+        assert json.loads(path.read_text())["verdict"] == "UNFINISHED"
+
+    def test_interrupted_result_write_preserves_previous_file(self, monkeypatch, tmp_path):
+        path = tmp_path / "vp-result.json"
+        path.write_text("{}\n")
+
+        def interrupted(result, stream, **kwargs):
+            stream.write("{")
+            raise OSError("write interrupted")
+
+        monkeypatch.setattr(sp.json, "dump", interrupted)
+        rc, _, _ = self._run_mode(monkeypatch, tmp_path, clock=_FakeClock(0))
+        assert rc == 1
+        assert path.read_text() == "{}\n"
+        assert list(tmp_path.iterdir()) == [path]
+
+    @pytest.mark.parametrize(
+        ("case", "verdict"),
+        [
+            ("success", "PASSED"),
+            ("env", "PASSED"),
+            ("no-path", None),
+            ("sweep-only", None),
+            ("over-budget", "FAILED"),
+            ("late-close", "FAILED"),
+            ("stale", "FAILED"),
+            ("fresh", "PASSED"),
+            ("ambiguous", "INCONCLUSIVE"),
+            ("skip", "INCONCLUSIVE"),
+            ("exception", "FAILED"),
+            ("deadline", "FAILED"),
+            ("cleanup", "FAILED"),
+            ("cleanup-exception", "FAILED"),
+            ("result-file", None),
+        ],
+    )
+    def test_every_exit_writes_a_verdict_or_fails(self, monkeypatch, tmp_path, case, verdict):
+        if case == "skip":
+            monkeypatch.setattr(sp, "_vp_write_files", MagicMock(return_value=("UNKNOWN", {})))
+        elif case == "result-file":
+            (tmp_path / "vp-result.json").mkdir()
+        rc, path, state = self._run_mode(
+            monkeypatch,
+            tmp_path,
+            case=case,
+            clock=_FakeClock(0),
+            deploy_error="interrupted" if case == "exception" else None,
+            closed_after_destroy=case != "cleanup",
+            cleanup=MagicMock(side_effect=RuntimeError) if case == "cleanup-exception" else None,
+        )
+        refused = case in ("no-path", "sweep-only", "result-file")
+        state["sweep"].assert_not_called()
+        assert state["deploys"] == ([] if refused else ["prov1"])
+        assert state["cleanups"] == ([] if refused else [self.DSEQ])
+        assert rc == (0 if verdict == "PASSED" else 1)
+        if verdict is None:
+            assert not path.is_file()
+        else:
+            result = json.loads(path.read_text())
+            assert result["verdict"] == verdict
+            by = {p["feature"]: p for p in result["phases"]}
+            if case == "deadline":
+                assert all(by[name]["outcome"] == "SKIPPED" for name in sp.VP_PHASES[1:-1])
+            if case == "skip":
+                assert by["write-files"]["outcome"] == "UNKNOWN"
+                assert by["good-update"]["outcome"] == by["rollback"]["outcome"] == "-"
+            if case == "over-budget":
+                assert result["run_s"] > result["budget_s"]
+                assert by["rollback"]["outcome"] != "PASS"
+                assert by["rollback"].get("tick_gap_s") is None
+                assert by["close"]["outcome"] == "PASS"
 
     def test_the_run_passes_in_order_and_prints_no_key_or_token_shaped_value(
         self, monkeypatch, tmp_path, capsys
@@ -1479,15 +2092,17 @@ class TestVolumeProofRunOnFakes:
         # A clock that burns the whole budget inside the first phase: past the
         # deadline the run goes straight to the close + state readback and
         # exits non-zero.
-        monkeypatch.setattr(sp, "VP_RUNTIME_LIMIT_S", 500)
-        monkeypatch.setattr(sp.time, "monotonic", _FakeClock(1000))
-        rc, result_file, _ = self._run_mode(monkeypatch, tmp_path)
+        rc, result_file, state = self._run_mode(
+            monkeypatch, tmp_path, case="deadline", clock=_FakeClock(0)
+        )
         out = capsys.readouterr().out
         assert rc == 1
-        assert "NOT STARTED" in out
+        assert "VOLUME-PROOF FAILED" in out
+        assert state["cleanups"] == [self.DSEQ]
         result = json.loads(result_file.read_text(encoding="utf-8"))
-        assert result["verdict"] == "INCONCLUSIVE"
+        assert result["verdict"] == "FAILED"
         by = {p["feature"]: p for p in result["phases"]}
+        assert by["deploy"]["outcome"] == "FAIL"
         assert by["close"]["on_chain"] == "closed"
         assert by["close"]["outcome"] == "PASS"
 
@@ -1560,7 +2175,7 @@ class TestVolumeProofRunOnFakes:
         # earlier FAILED result file.
         calls = []
 
-        def fake_volume_proof(provider, paths, key_path, result_path=None):
+        def fake_volume_proof(provider, paths, key_path, result_path=None, **kwargs):
             calls.append(result_path)
             return "PASSED"
 
@@ -1589,10 +2204,167 @@ class TestRuntimeBudget:
     steps AND inside every wait; past it the run goes straight to the close +
     state readback and exits non-zero."""
 
+    def test_exec_retries_and_backoff_share_the_deadline(self):
+        clock = _FakeClock(0)
+        timeouts = []
+
+        def execute(cmd, timeout):
+            timeouts.append(timeout)
+            clock.advance(1)
+            return _completed(returncode=1)
+
+        with (
+            patch.object(sp.time, "monotonic", clock),
+            patch.object(sp.time, "sleep", clock.advance),
+            patch.object(sp, "_run", execute),
+        ):
+            assert not sp._wait_exec_ready("1", deadline=12)
+        assert timeouts == [12, 3]
+        assert clock.t == 12
+
+    def test_ready_bounds_api_probe_and_sleeps(self):
+        clock = _FakeClock(0, start=100)
+        api = MagicMock()
+        limits = []
+
+        def read(dseq):
+            limits.append(timer.call_args.args[1] if timer.called else None)
+            clock.advance(1)
+            return {"leases": []}
+
+        api.get_deployment.side_effect = read
+        with (
+            patch.object(sp.time, "monotonic", clock),
+            patch.object(sp.time, "sleep", clock.advance),
+            patch.object(signal, "setitimer") as timer,
+            patch.object(sp, "_api", return_value=api),
+            patch.object(sp, "_run", return_value=_completed(returncode=1)) as probe,
+            patch.object(sp, "_record_ready_timeout") as diagnose,
+        ):
+            assert not sp._wait_ready("1", cap_s=10, deadline=111)
+        assert limits == [4, 3]
+        probe.assert_called_once()
+        assert probe.call_args.kwargs["timeout"] == 2
+        assert clock.t == 110
+        diagnose.assert_not_called()
+
+    def test_fetch_timer_covers_url_checks_through_body_read(self):
+        clock = _FakeClock(0)
+        limits = []
+
+        def check(value):
+            limits.append(timer.call_args.args[1] if timer.called else None)
+            clock.advance(1)
+            return value
+
+        def read():
+            check(None)
+            if limits[-1]:
+                handler = signal.getsignal(signal.SIGALRM)
+                assert callable(handler)
+                handler(signal.SIGALRM, None)
+            return b"marker"
+
+        previous = signal.getsignal(signal.SIGALRM)
+        with (
+            patch.object(sp.time, "monotonic", clock),
+            patch.object(sp.time, "sleep", clock.advance),
+            patch.object(signal, "setitimer") as timer,
+            patch.object(sp.provider_capacity, "_require_safe_url", check),
+            patch.object(sp.provider_capacity, "_require_safe_request", check),
+            patch.object(sp, "_SMOKE_OPENER") as opener,
+        ):
+            opener.open.return_value.__enter__.return_value.read.side_effect = read
+            assert sp._vp_wait_serving("example.org", "marker", 0, 60, deadline=3) is None
+        assert limits == [3, 3, 3]
+        assert timer.call_args.args[1] == 0
+        assert signal.getsignal(signal.SIGALRM) == previous
+
+    def test_late_marker_and_tick_are_discarded(self):
+        clock = _FakeClock(0)
+
+        def fetch(uri, timeout):
+            clock.advance(4)
+            return sp.VP_UPDATED
+
+        def ticks(dseq, deadline):
+            clock.advance(4)
+            return [(1, "old"), (2, "new")]
+
+        with (
+            patch.object(sp.time, "monotonic", clock),
+            patch.object(sp.time, "sleep", clock.advance),
+            patch.object(sp, "_fetch", fetch),
+            patch.object(sp, "_vp_read_ticks", ticks),
+        ):
+            assert sp._vp_wait_serving("uri", sp.VP_UPDATED, 0, 60, deadline=3) is None
+            assert sp._vp_wait_new_boot("1", "old", cap_s=3, deadline=60) is None
+
+    def test_late_write_and_shas_are_discarded(self):
+        clock = _FakeClock(0)
+
+        def execute(*args, **kwargs):
+            clock.advance(1)
+            return _completed(f"MISSING {sp.VP_MARKER_PATH}\nMISSING {sp.VP_PAYLOAD_PATH}")
+
+        with patch.object(sp.time, "monotonic", clock), patch.object(sp, "_vp_exec", execute):
+            assert sp._vp_write("1", "sync", deadline=1) == "unknown"
+            assert sp._vp_read_shas("1", deadline=2) is None
+
+    def test_alarm_during_timer_cancellation_expires_read(self):
+        previous = signal.getsignal(signal.SIGALRM)
+        with (
+            patch.object(sp.time, "monotonic", _FakeClock(0)),
+            patch.object(signal, "setitimer", side_effect=[None, sp._VPReadExpired, None]),
+        ):
+            assert sp._vp_read_until(1, lambda: "late") is None
+        assert signal.getsignal(signal.SIGALRM) == previous
+
+    @pytest.mark.parametrize("operation", ["write", "shas", "ticks"])
+    def test_retry_backoff_stops_at_deadline(self, operation):
+        clock = _FakeClock(0)
+
+        def sleep(seconds):
+            clock.t += seconds
+
+        with (
+            patch.object(sp.time, "monotonic", clock),
+            patch.object(sp.time, "sleep", sleep),
+            patch.object(sp, "_vp_exec", return_value=None) as execute,
+        ):
+            if operation == "write":
+                sp._vp_write("x", "sync", deadline=1)
+            elif operation == "shas":
+                sp._vp_read_shas("x", deadline=1)
+            else:
+                sp._vp_read_ticks("x", deadline=1)
+        assert clock.t <= 1
+        execute.assert_called_once()
+        assert execute.call_args.kwargs["timeout"] == 1
+
+    def test_no_capture_after_watch_exhausts_deadline(self):
+        clock = _FakeClock(0)
+
+        def fetch(uri, timeout=10):
+            clock.t += 1
+            return sp.VP_UPDATED
+
+        with (
+            patch.object(sp.time, "monotonic", clock),
+            patch.object(sp.time, "sleep") as sleep,
+            patch.object(sp, "_fetch", fetch),
+            patch.object(sp, "_run", return_value=_completed()) as run,
+        ):
+            outcome, _ = sp._vp_bad_update("x", "sdl", "uri", deadline=2)
+        assert outcome == "UNKNOWN"
+        run.assert_called_once()
+        assert run.call_args.args[0][3] == "update"
+        sleep.assert_not_called()
+
     def test_wait_serving_stops_at_the_deadline_before_the_cap(self):
         calls: list = []
 
-        def fetch(uri):
+        def fetch(uri, timeout=10):
             calls.append(1)
             return "not-serving"
 
@@ -1657,18 +2429,22 @@ class TestRuntimeBudget:
     def test_bad_update_watch_stops_at_the_deadline(self):
         # The old marker keeps serving; the deadline ends the watch, not the
         # 300 s watch window.
+        clock = _FakeClock(0)
         with (
             patch.object(sp, "_run", return_value=_completed("updated", returncode=0)),
             patch.object(sp, "_fetch", return_value=sp.VP_BASELINE),
-            patch.object(sp, "_vp_status", return_value="running"),
-            patch.object(sp, "_vp_events", return_value=[]),
-            patch.object(sp, "_vp_read_ticks", return_value=None),
-            patch.object(sp.time, "sleep"),
-            patch.object(sp.time, "monotonic", _FakeClock(10)),
+            patch.object(sp, "_vp_status") as status,
+            patch.object(sp, "_vp_events") as events,
+            patch.object(sp, "_vp_read_ticks") as ticks,
+            patch.object(sp.time, "sleep", clock.advance),
+            patch.object(sp.time, "monotonic", clock),
         ):
             outcome, extra = sp._vp_bad_update("1", "/sdl", "uri", watch_s=10_000, deadline=100.0)
-        assert outcome == "RECORDED"
-        assert extra["watched_s"] <= 120
+        assert outcome == "UNKNOWN"
+        assert extra["watched_s"] == 100
+        status.assert_not_called()
+        ticks.assert_not_called()
+        events.assert_not_called()
 
 
 class TestFailureRedaction:
@@ -1722,7 +2498,7 @@ class TestFailureRedaction:
         monkeypatch.setattr(sp, "_vp_wait_serving", lambda *a, **kw: 1.0)
         monkeypatch.setattr(sp, "_vp_bad_update", lambda *a, **kw: ("RECORDED", {}))
 
-        def boom(dseq):
+        def boom(dseq, deadline=None):
             raise RuntimeError(secret)
 
         monkeypatch.setattr(sp, "_vp_write_files", boom)
@@ -1758,3 +2534,21 @@ class TestNoInternalWording:
         src = Path(__file__).read_text(encoding="utf-8")
         found = [w for w in self.FORBIDDEN if w in src]
         assert not found, found
+
+
+def test_volume_proof_events_keep_reasons_never_text():
+    # Event text can name a node host; the result keeps only known reason words.
+    out = (
+        "Normal Scheduled Successfully assigned ns/probe to node.example.invalid\n"
+        "raw fallback line from node.example.invalid\n"
+        "Warning BackOff Back-off restarting failed container\n"
+    )
+    done = subprocess.CompletedProcess(args=[], returncode=0, stdout=out, stderr="")
+    with patch.object(sp, "_run", return_value=done):
+        events = sp._vp_events("1", deadline=None)
+    assert events == ["BackOff", "Scheduled"]
+    assert "example.invalid" not in json.dumps(events)
+
+
+def test_volume_proof_help_says_workflow_only():
+    assert "volume-proof workflow" in (sp.__doc__ or "")

@@ -939,6 +939,13 @@ def main():
     )
     validate_p.add_argument("sdl", help="Path to SDL file")
 
+    diagnose_p = subparsers.add_parser(
+        "diagnose",
+        help="Read a stored capture folder offline and print the diagnosis page",
+    )
+    diagnose_p.add_argument("capture", help="Path to the capture folder")
+    diagnose_p.add_argument("--json", action="store_true", help="Print the page as JSON")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -2287,6 +2294,18 @@ def main():
             print(str(e), file=sys.stderr)
             sys.exit(1)
         print(f"OK: {sdl_path}")
+
+    elif args.command == "diagnose":
+        from pathlib import Path
+
+        from .capture_diagnose import diagnose, page_json, page_markdown
+
+        page = diagnose(Path(args.capture))
+        if page.get("refused"):
+            print(page["message"], file=sys.stderr)
+            sys.exit(1)
+        print(page_json(page) if args.json else page_markdown(page), end="")
+        sys.exit(0 if page["valid"] else 1)
 
 
 if __name__ == "__main__":

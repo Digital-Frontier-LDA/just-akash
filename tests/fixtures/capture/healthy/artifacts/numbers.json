@@ -1,0 +1,10 @@
+{
+  "numbers": [
+    {
+      "name": "example_score",
+      "value": 1.5,
+      "unit": "points",
+      "phase": "trial"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "healthy": null,
+  "no_offer": "NO_BIDS_RECEIVED",
+  "image_missing": "IMAGE_PULL_FAILED",
+  "no_room": "NO_ROOM",
+  "wrong_start_script": "START_SCRIPT_FAILED",
+  "wrong_weights": "WEIGHTS_INVALID",
+  "engine_not_started": "ENGINE_START_FAILED",
+  "memory_full": "MEMORY_FULL",
+  "too_slow": "PHASE_OVER_BUDGET"
+}
