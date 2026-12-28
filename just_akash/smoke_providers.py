@@ -1242,16 +1242,19 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
         operation_id,
     ]
     started_at = time.time()
-    # Keep interruption recovery active until cleanup can see the receipt's DSEQ.
+    # Enter both handlers before create so there is no new try boundary between
+    # the child's return and registration of the DSEQ for cleanup.
+    has_receipt = False
     try:
-        r = _run(command, env={**os.environ, **receipt_env}, timeout=PAID_CREATE_TIMEOUT_S)
-        timed_out = False
-        out = (r.stdout or "") + (r.stderr or "")
-        receipt, receipt_dseq = None, None
-        # A missing receipt means no submit. A missing file during reconciliation
-        # is a receipt failure and must never turn into a skip.
-        if receipt_path.exists():
-            try:
+        try:
+            r = _run(command, env={**os.environ, **receipt_env}, timeout=PAID_CREATE_TIMEOUT_S)
+            timed_out = False
+            out = (r.stdout or "") + (r.stderr or "")
+            receipt, receipt_dseq = None, None
+            # A missing receipt means no submit. A missing file during reconciliation
+            # is a receipt failure and must never turn into a skip.
+            has_receipt = receipt_path.exists()
+            if has_receipt:
                 receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
                 dseq_ref.update(
                     owner=receipt["expected_owner"],
@@ -1262,9 +1265,11 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
                 dseq_ref.pop(RECEIPT_OUTCOME_KEY, None)
                 if receipt_dseq is None:
                     reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
-            except Exception as exc:
-                _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
-                return None, RECEIPT_UNKNOWN
+        except Exception as exc:
+            if not has_receipt:
+                raise
+            _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
+            return None, RECEIPT_UNKNOWN
     except BaseException:
         if dseq_ref.get("dseq") or not receipt_path.exists():
             raise
