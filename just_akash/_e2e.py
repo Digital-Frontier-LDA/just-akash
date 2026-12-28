@@ -43,6 +43,7 @@ _SIGNAL_HANDLERS_INSTALLED = False
 # registered ref once per re-entry level. The guard makes re-entry a no-op:
 # the first signal "wins" and is allowed to finish (or be hard-killed).
 _HANDLER_RUNNING = False
+_DEFER_SIGNAL_RELEASE = False
 
 
 def _best_effort_print(message: str) -> None:
@@ -735,6 +736,20 @@ def destroy_owned_deployment(
 
 
 @contextmanager
+def defer_signal_release() -> Iterator[None]:
+    """Let the first signal run, then hold its guard through receipt recovery."""
+    global _DEFER_SIGNAL_RELEASE, _HANDLER_RUNNING
+    previous = _DEFER_SIGNAL_RELEASE
+    running = _HANDLER_RUNNING
+    try:
+        _DEFER_SIGNAL_RELEASE = True
+        yield
+    finally:
+        _DEFER_SIGNAL_RELEASE = previous
+        _HANDLER_RUNNING = running
+
+
+@contextmanager
 def guard_repeated_signals(cause: BaseException) -> Iterator[None]:
     """Keep the first interrupt in charge while its caller finishes cleanup."""
     global _HANDLER_RUNNING
@@ -743,8 +758,8 @@ def guard_repeated_signals(cause: BaseException) -> Iterator[None]:
         yield
         return
     previous = _HANDLER_RUNNING
-    _HANDLER_RUNNING = True
     try:
+        _HANDLER_RUNNING = True
         yield
     finally:
         _HANDLER_RUNNING = previous
@@ -766,8 +781,9 @@ def _signal_handler(signum, _frame):
     if _HANDLER_RUNNING:
         # Already cleaning up. Don't re-iterate; let the first signal finish.
         return
-    _HANDLER_RUNNING = True
+    defer_release = False
     try:
+        _HANDLER_RUNNING = True
         sig_name = signal.Signals(signum).name
         _best_effort_print(f"\n  {RED}INTERRUPTED{RESET} ({sig_name}) — running cleanup...")
         cleaned_any = False
@@ -815,8 +831,12 @@ def _signal_handler(signum, _frame):
                 cleaned_any = True
         if not cleaned_any:
             _info("No DSEQ recorded yet — nothing to clean up")
+        # Only the normal interrupt exit hands off to the enclosing scope.
+        # A failure during handler cleanup must release the guard here.
+        defer_release = _DEFER_SIGNAL_RELEASE
     finally:
-        _HANDLER_RUNNING = False
+        if not defer_release:
+            _HANDLER_RUNNING = False
     sys.exit(130)
 
 
@@ -844,6 +864,7 @@ def install_signal_cleanup(dseq_ref: dict) -> None:
 def _reset_signal_cleanup_for_tests() -> None:
     """Test-only helper: clear registry + handler-installed flag between tests."""
     _REGISTERED_DSEQ_REFS.clear()
-    global _SIGNAL_HANDLERS_INSTALLED, _HANDLER_RUNNING
+    global _SIGNAL_HANDLERS_INSTALLED, _HANDLER_RUNNING, _DEFER_SIGNAL_RELEASE
     _SIGNAL_HANDLERS_INSTALLED = False
     _HANDLER_RUNNING = False
+    _DEFER_SIGNAL_RELEASE = False

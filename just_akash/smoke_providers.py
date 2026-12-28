@@ -91,6 +91,7 @@ from ._e2e import (
     YELLOW,
     _best_effort_print,
     _run,
+    defer_signal_release,
     guard_repeated_signals,
     install_signal_cleanup,
     resolve_tiers,
@@ -1246,54 +1247,58 @@ def _deploy(sdl_path: str, provider: str, dseq_ref: dict) -> tuple[str | None, s
     # Enter both handlers before create so there is no new try boundary between
     # the child's return and registration of the DSEQ for cleanup.
     has_receipt = False
-    try:
+    with defer_signal_release():
         try:
-            r = _run(command, env={**os.environ, **receipt_env}, timeout=PAID_CREATE_TIMEOUT_S)
-            timed_out = False
-            out = (r.stdout or "") + (r.stderr or "")
-            receipt, receipt_dseq = None, None
-            # A missing receipt means no submit. A missing file during reconciliation
-            # is a receipt failure and must never turn into a skip.
-            has_receipt = receipt_path.exists()
-            if has_receipt:
-                receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
-                dseq_ref.update(
-                    owner=receipt["expected_owner"],
-                    groups=receipt["group_population"],
-                    credential=receipt.get("credential_binding"),
-                )
-                dseq_ref["dseq"] = receipt_dseq
-                dseq_ref.pop(RECEIPT_OUTCOME_KEY, None)
-                if receipt_dseq is None:
-                    reconcile_receipt(receipt_path, operation_id, started_at, dseq_ref, output=out)
-        except Exception as exc:
-            if not has_receipt:
-                raise
-            _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
-            return None, RECEIPT_UNKNOWN
-    except BaseException as cause:
-        # The signal handler has already reset its guard and may have seen no DSEQ.
-        with guard_repeated_signals(cause):
-            if dseq_ref.get("dseq") or not receipt_path.exists():
-                raise
             try:
-                receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
-                dseq_ref.update(
-                    dseq=receipt_dseq,
-                    owner=receipt["expected_owner"],
-                    groups=receipt["group_population"],
-                    credential=receipt.get("credential_binding"),
-                )
-                if receipt_dseq:
-                    verified_cleanup(dseq_ref)
-                elif receipt["state"] == "submitting":
-                    # The outcome is unavailable, so the receipt stays pending.
-                    reconcile_receipt(
-                        receipt_path, operation_id, started_at, dseq_ref, output=None
+                r = _run(command, env={**os.environ, **receipt_env}, timeout=PAID_CREATE_TIMEOUT_S)
+                timed_out = False
+                out = (r.stdout or "") + (r.stderr or "")
+                receipt, receipt_dseq = None, None
+                # A missing receipt means no submit. A missing file during reconciliation
+                # is a receipt failure and must never turn into a skip.
+                has_receipt = receipt_path.exists()
+                if has_receipt:
+                    receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
+                    dseq_ref.update(
+                        owner=receipt["expected_owner"],
+                        groups=receipt["group_population"],
+                        credential=receipt.get("credential_binding"),
                     )
+                    dseq_ref["dseq"] = receipt_dseq
+                    dseq_ref.pop(RECEIPT_OUTCOME_KEY, None)
+                    if receipt_dseq is None:
+                        reconcile_receipt(
+                            receipt_path, operation_id, started_at, dseq_ref, output=out
+                        )
             except Exception as exc:
-                _report_receipt_failure("interrupted deploy", receipt_path, operation_id, exc)
-        raise
+                if not has_receipt:
+                    raise
+                _report_receipt_failure("after deploy", receipt_path, operation_id, exc)
+                return None, RECEIPT_UNKNOWN
+        except BaseException as cause:
+            # A proof deadline must not interrupt the receipt read or cleanup.
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            with guard_repeated_signals(cause):
+                if dseq_ref.get("dseq") or not receipt_path.exists():
+                    raise
+                try:
+                    receipt, receipt_dseq = receipt_identity(receipt_path, operation_id)
+                    dseq_ref.update(
+                        dseq=receipt_dseq,
+                        owner=receipt["expected_owner"],
+                        groups=receipt["group_population"],
+                        credential=receipt.get("credential_binding"),
+                    )
+                    if receipt_dseq:
+                        verified_cleanup(dseq_ref)
+                    elif receipt["state"] == "submitting":
+                        # The outcome is unavailable, so the receipt stays pending.
+                        reconcile_receipt(
+                            receipt_path, operation_id, started_at, dseq_ref, output=None
+                        )
+                except Exception as exc:
+                    _report_receipt_failure("interrupted deploy", receipt_path, operation_id, exc)
+            raise
     if (
         receipt is not None
         and receipt_dseq is None
