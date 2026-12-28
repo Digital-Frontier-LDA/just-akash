@@ -533,6 +533,20 @@ jobs:
         with:
           age-key: ${{ secrets.SOPS_AGE_KEY }}
 
+      # ⛔ THE SSH CROSS-CHECK NEEDS A PRIVATE KEY THIS JOB HOLDS (#258). Step 6 of
+      # test_shell_e2e reads the injected file back over SSH, and skips "non-fatal" when
+      # no key exists. The SOPS file carries only SSH_PUBKEY, the public half, so without
+      # this step the cross-check skipped on every run and the job went green unmeasured.
+      # Same shape as e2e-secrets: AFTER the SOPS load, so the generated SSH_PUBKEY
+      # overrides the encrypted one (later $GITHUB_ENV write wins) and deploy.py puts the
+      # throwaway key's public half in the lease. Pinned by tests/test_ci_e2e_ssh_key.py.
+      - name: Generate SSH keypair
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N "" -C "akash-e2e"
+          echo "SSH_KEY_PATH=$HOME/.ssh/id_ed25519" >> "$GITHUB_ENV"
+          echo "SSH_PUBKEY=$(cat ~/.ssh/id_ed25519.pub)" >> "$GITHUB_ENV"
+
       - name: Run E2E lease-shell test
         # A step bound, so the step's lookup deadline below can be derived from it.
         timeout-minutes: 30
