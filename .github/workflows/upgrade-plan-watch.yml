@@ -20,7 +20,8 @@ on:
   schedule:
     # Every 30 minutes, offset from the canary (:05/:35) and smoke (:17). A plan is announced
     # rarely, but the announcement can land at any hour and the node may have only days of lead,
-    # so we want to catch it promptly. Only a change of plan updates the published file.
+    # so we want to catch it promptly. Each successful run refreshes the publication
+    # timestamp for the 3h staleness alarm, even when the announced plan stays the same.
     - cron: "20,50 * * * *"
   workflow_dispatch:
 

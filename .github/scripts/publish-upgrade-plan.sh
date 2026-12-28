@@ -53,17 +53,12 @@ fi
 
 # Another run may have advanced telemetry since the fetch job read it.
 trap 'git worktree remove --force "$tmp"' EXIT
-decision=$(python3 -m planwatch.planwatch --check-publish "$tmp/$DEST" "$SRC_PROM")
-case "$decision" in
-  unchanged) echo "No announced-plan change to publish."; exit 0 ;;
-  publish) ;;
-  *) echo "Unexpected publication decision: $decision" >&2; exit 1 ;;
-esac
+python3 -m planwatch.planwatch --check-publish "$tmp/$DEST" "$SRC_PROM"
 
 cp "$SRC_PROM" "$tmp/$DEST"
 git -C "$tmp" add "$DEST"
 if git -C "$tmp" diff --cached --quiet; then
-  echo "No announced-plan change to publish."
+  echo "The published feed is already byte-for-byte identical."
 else
   git -C "$tmp" commit -m "data(upgrade-plan): announced-plan feed from run ${RUN_ID:-manual}"
   git -C "$tmp" push origin "$BRANCH"

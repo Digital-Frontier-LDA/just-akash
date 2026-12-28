@@ -88,7 +88,7 @@ def feed_plan(text: str) -> str:
 
 
 def should_publish(previous: str | None, candidate: str) -> bool:
-    """Refuse a regression and skip a repeat of the same plan."""
+    """Allow equal versions so each successful run refreshes the publication time."""
     new = version_key(candidate)
     if new is None:
         raise ValueError(f"Invalid candidate plan: {candidate}")
@@ -97,9 +97,7 @@ def should_publish(previous: str | None, candidate: str) -> bool:
     old = version_key(previous)
     if old is None:
         raise ValueError(f"Invalid published plan: {previous}")
-    if new < old:
-        raise ValueError(f"Refusing to replace published plan {previous} with older {candidate}")
-    return candidate != previous
+    return new >= old
 
 
 def esc(value: object) -> str:
@@ -123,7 +121,7 @@ def render_exposition(
 
     Plus the section's own liveness, which the df-grafana staleness backstop reads:
       * akashnet_upgrade_plan_watch_published_at_seconds — when THIS feed last ran
-        (the publisher skips unchanged plans).
+        (advances every successful run, even for the same plan).
       * akashnet_upgrade_plan_watch_up — 1 when we determined a plan, 0 when the
         newest dir did not parse as a version (the death state). On 0 there is NO
         announced series, so the rule's announced side is empty AND watch_up==0 pages:
@@ -194,7 +192,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             previous = read_previous(current)
             proposed = feed_plan(candidate.read_text(encoding="utf-8"))
-            print("publish" if should_publish(previous, proposed) else "unchanged")
+            if not should_publish(previous, proposed):
+                raise ValueError(f"Refusing to replace plan {previous} with older {proposed}")
         except (OSError, ValueError) as exc:
             print(f"Cannot publish upgrade plan: {exc}", file=sys.stderr)
             return 1
