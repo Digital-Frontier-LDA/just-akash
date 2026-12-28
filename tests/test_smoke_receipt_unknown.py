@@ -265,29 +265,32 @@ def test_interrupt_at_each_step_before_registration_closes_created_deployment(in
     # Record the executed steps without pinning line numbers. Replay each interruption
     # separately, including the last line before cleanup can see the DSEQ.
     run, child = interrupted_proof
-    steps = []
-    target = None
 
-    def trace(frame, event, arg):
-        if frame.f_code is not sp._deploy.__code__:
-            return None
-        if event == "line" and child.called and not frame.f_locals["dseq_ref"]["dseq"]:
-            steps.append(frame.f_lineno)
-            if len(steps) == target:
-                _e2e._signal_handler(signal.SIGINT, None)
+    def trace_steps(steps, target=None):
+        def trace(frame, event, arg):
+            if frame.f_code is not sp._deploy.__code__:
+                return None
+            if event == "line" and child.called and not frame.f_locals["dseq_ref"]["dseq"]:
+                steps.append(frame.f_lineno)
+                if len(steps) == target:
+                    _e2e._signal_handler(signal.SIGINT, None)
+            return trace
+
         return trace
 
     previous = sys.gettrace()
     try:
-        sys.settrace(trace)
+        steps = []
+        sys.settrace(trace_steps(steps))
         ref = {"dseq": None}
         assert sp._deploy("sdl", "target", ref)[1] == "ok"
         assert sp.verified_cleanup(ref)
         assert steps
         for target in range(1, len(steps) + 1):
-            steps.clear()
-            sys.settrace(trace)
+            replay = []
+            sys.settrace(trace_steps(replay, target))
             run()
+            assert replay == steps[:target]
     finally:
         sys.settrace(previous)
 
