@@ -180,6 +180,7 @@ jobs:
 
   proof:
     needs: gate
+    if: needs.gate.result == 'success'
     concurrency:
       group: akash-wallet
       cancel-in-progress: false
@@ -187,8 +188,8 @@ jobs:
     permissions:
       actions: read
       contents: read
-    # Allow 35 minutes for setup, 125 for the proof, 20 each for receipt
-    # recovery and the sweep, 4 for upload and 1 for the summary. Leave 5 spare.
+    # Allow 36 minutes for setup, 125 for the proof, 20 each for receipt
+    # recovery and the sweep, 3 for the artifact and 1 for the summary. Leave 5 spare.
     timeout-minutes: 210
     steps:
       # A writer can dispatch a branch or tag whose checkout would run its own
@@ -208,6 +209,25 @@ jobs:
 
       # Protection may have changed while waiting for approval or a rerun.
       - *check-protection
+
+      # A failed-job rerun can reuse a previous gate result. Refuse it here
+      # so the unconditional cleanup steps still run.
+      - name: Require the original dispatch and workflow commit
+        timeout-minutes: 1
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$ATTEMPT" != "1" ]; then
+            echo "::error::Start a new dispatch for a new approval."
+            exit 1
+          fi
+          if [ -z "$WORKFLOW_SHA" ] || [ "$WORKFLOW_SHA" != "$DISPATCH_SHA" ]; then
+            echo "::error::The workflow must match the dispatched commit."
+            exit 1
+          fi
 
       - name: Checkout
         timeout-minutes: 5
@@ -332,15 +352,36 @@ jobs:
           esac
           exit "$failed"
 
+      # The artifact is public. Keep the full receipt private to the runner.
+      - name: Prepare the unresolved deployment identifier
+        if: always()
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for receipt in "$RUNNER_TEMP"/just-akash-deployment-receipts/provider-smoke-*.json; do
+            uv run python - "$receipt" "$RUNNER_TEMP/volume-proof-dseq.json" >/dev/null 2>&1 <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from just_akash.deployment_receipt import decode_receipt
+
+          receipt = decode_receipt(Path(sys.argv[1]).read_bytes())
+          if receipt["state"] == "create_response_received":
+              with Path(sys.argv[2]).open("x", encoding="utf-8") as output:
+                  json.dump({"dseq": receipt["dseq"]}, output)
+          PY
+          done
+
       - name: Preserve unresolved volume proof deployment receipts
         if: always()
-        timeout-minutes: 4
+        timeout-minutes: 2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: volume-proof-deployment-receipts-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/just-akash-deployment-receipts/provider-smoke-*.json
+          path: ${{ runner.temp }}/volume-proof-dseq.json
           if-no-files-found: ignore
-          retention-days: 30
+          retention-days: 1
 
       - name: Report result
         if: always()
