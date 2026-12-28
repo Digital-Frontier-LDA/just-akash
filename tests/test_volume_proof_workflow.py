@@ -34,11 +34,18 @@ DEFAULT = "${{ github.event.repository.default_branch }}"
 
 def test_manual_only_with_owner_gate_and_wallet_lock():
     assert set(ON) == {"workflow_dispatch"}
-    assert list(DOC["jobs"]) == ["preflight", "proof"]
-    assert PROOF["needs"] == "preflight"
+    assert list(DOC["jobs"]) == ["preflight", "gate", "proof"]
+    gate = DOC["jobs"]["gate"]
+    assert gate["needs"] == "preflight"
+    assert gate["environment"] == "volume-proof"
+    assert gate["steps"] == [PREFLIGHT["steps"][1]]
+    assert gate["permissions"] == PREFLIGHT["permissions"]
+    assert "if" not in gate and not gate.get("continue-on-error")
+    assert all("concurrency" not in scope for scope in (DOC, PREFLIGHT, gate))
+    assert PROOF["needs"] == "gate"
     assert "if" not in PROOF
-    assert PROOF["environment"] == "volume-proof"
-    assert DOC["concurrency"] == {"group": "akash-wallet", "cancel-in-progress": False}
+    assert "environment" not in PROOF
+    assert PROOF["concurrency"] == {"group": "akash-wallet", "cancel-in-progress": False}
     assert DOC["permissions"] == {"contents": "read"}
     assert PROOF["permissions"] == PREFLIGHT["permissions"]
     assert "strategy" not in PROOF
@@ -88,6 +95,7 @@ def _protection_responses():
     policy = {"protected_branches": False, "custom_branch_policies": True}
     environment = {
         "name": "volume-proof",
+        "can_admins_bypass": False,
         "protection_rules": [rule],
         "deployment_branch_policy": policy,
     }
@@ -161,6 +169,7 @@ def test_protection_rejects_each_field_mutation(job, environment, policies):
         "valid",
         "mixed-valid",
         "metadata-valid",
+        "admin-bypass",
         "reviewer-user-team-contradiction",
         "duplicate-reviewer-id",
         "duplicate-reviewer-node-id",
@@ -232,12 +241,14 @@ def test_preflight_refuses_unverified_environment(job, case):
     if case in mixed:
         environment["protection_rules"].extend(mixed[case])
     elif case == "metadata-valid":
-        environment.update(id=10, node_id="env", can_admins_bypass=False)
+        environment.update(id=10, node_id="env")
         rule.update(id=11, node_id="rule", prevent_self_review=True)
         reviewer.update(type="User", node_id="user", login="example", site_admin=False)
         team["reviewer"].update(name="Reviewers", slug="reviewers", parent=None)
         rule["reviewers"].append(team)
         branch.update(id=12, node_id="branch")
+    elif case == "admin-bypass":
+        environment["can_admins_bypass"] = True
     elif case == "reviewer-user-team-contradiction":
         reviewer["type"] = "Team"
     elif case == "duplicate-reviewer-id":
@@ -309,7 +320,20 @@ def test_smoke_action_pins_and_sops_before_proof():
     assert [s.get("uses") for s in STEPS[2:8]] == [s.get("uses") for s in setup]
     assert STEPS[7]["uses"] == "./.github/actions/sops-env"
     assert STEPS[7]["with"] == setup[-1]["with"]
-    assert all("uses" not in step for step in STEPS[8:])
+    smoke_upload = next(
+        s
+        for s in smoke["jobs"]["smoke"]["steps"]
+        if s.get("with", {}).get("name", "").startswith("provider-smoke-deployment-receipts-")
+    )
+    assert [s for s in STEPS[8:] if "uses" in s] == [STEPS[-2]]
+    upload = STEPS[-2]
+    assert STEPS[-3]["id"] == "sweep"
+    assert upload["if"] == "always()"
+    assert upload["uses"] == smoke_upload["uses"]
+    assert upload["with"] == {
+        **smoke_upload["with"],
+        "name": "volume-proof-deployment-receipts-${{ github.run_id }}-${{ github.run_attempt }}",
+    }
 
 
 def test_provider_env_only_emits_fixed_aliases():
@@ -360,11 +384,11 @@ def test_fixed_owned_choices_and_single_proof(tmp_path):
 
 
 def test_step_budgets_and_unconditional_verified_sweep():
-    proof, receipt, sweep, summary = STEPS[PROOF_INDEX:]
+    proof, receipt, sweep, upload, summary = STEPS[PROOF_INDEX:]
     assert "if" not in proof
     assert VP_RUNTIME_LIMIT_S == 7200 and proof["timeout-minutes"] == 125
     assert PROOF["timeout-minutes"] >= sum(s["timeout-minutes"] for s in STEPS) + 5
-    assert receipt["if"] == sweep["if"] == summary["if"] == "always()"
+    assert receipt["if"] == sweep["if"] == upload["if"] == summary["if"] == "always()"
     assert receipt["timeout-minutes"] == sweep["timeout-minutes"] == 20
     for step in (proof, receipt, sweep):
         assert f"+ {step['timeout-minutes']} * 60 - 240" in step["run"]
@@ -430,7 +454,7 @@ exec(sys.stdin.read())
     """
     (tmp_path / "now").write_text("1000")
     results = []
-    for step in STEPS[PROOF_INDEX:-1]:
+    for step in STEPS[PROOF_INDEX : PROOF_INDEX + 3]:
         run = _shell(
             stub + step["run"],
             CHOICE=OPTIONS[0],
@@ -473,7 +497,7 @@ def test_sweep_cannot_hide_a_failed_audit(tmp_path, message, exit_code, ok):
     }
     """
     result = _shell(
-        stub + STEPS[-2]["run"],
+        stub + STEPS[PROOF_INDEX + 2]["run"],
         RUNNER_TEMP=str(tmp_path),
         MESSAGE=message,
         EXIT_CODE=str(exit_code),
@@ -509,7 +533,8 @@ def test_summary_cannot_pass_after_step_failure(tmp_path, failed_step):
     code, line = _report(tmp_path, failed_step)
     assert code != 0
     assert line == "FAIL 1.5s\n"
-    proof, close, sweep, report = STEPS[PROOF_INDEX:]
+    proof, close, sweep = STEPS[PROOF_INDEX : PROOF_INDEX + 3]
+    report = STEPS[-1]
     assert [proof["id"], close["id"], sweep["id"]] == ["proof_run", "close", "sweep"]
     assert report["env"] == {
         "PROOF_OUTCOME": "${{ steps.proof_run.outcome }}",

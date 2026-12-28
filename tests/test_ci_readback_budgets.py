@@ -149,8 +149,10 @@ def test_a_longer_canary_never_overlaps_or_is_cancelled_mid_create():
     That can drop a waiting run; it never cancels a running one."""
     groups = {}
     for name in WALLET_GROUP_WORKFLOWS:
-        conc = _workflow_doc(name).get("concurrency")
-        assert isinstance(conc, dict), f"{name}: no top-level concurrency block"
+        doc = _workflow_doc(name)
+        scope = doc["jobs"]["proof"] if name == "volume-proof.yml" else doc
+        conc = scope.get("concurrency")
+        assert isinstance(conc, dict), f"{name}: no wallet concurrency block"
         assert conc.get("cancel-in-progress") is False, (
             f"{name}: cancel-in-progress must be false, or a new start cancels a run "
             "holding a live lease mid-create"
