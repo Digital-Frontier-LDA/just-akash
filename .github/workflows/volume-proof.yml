@@ -7,7 +7,7 @@ on:
         description: "Owned provider alias (in registry order)"
         type: choice
         required: true
-        options: [p1, p2, p3, p4, p5]
+        options: [p1, p2, p3, p4, p5, p6]
 
 permissions:
   contents: read
@@ -273,7 +273,8 @@ jobs:
             inputs.provider == 'p2' && 'p2' ||
             inputs.provider == 'p3' && 'p3' ||
             inputs.provider == 'p4' && 'p4' ||
-            inputs.provider == 'p5' && 'p5' || '' }}
+            inputs.provider == 'p5' && 'p5' ||
+            inputs.provider == 'p6' && 'p6' || '' }}
         run: |
           set -euo pipefail
           export OWNER_LOOKUP_STEP_DEADLINE_AT=$(( $(date +%s) + 125 * 60 - 240 ))
@@ -281,7 +282,7 @@ jobs:
           import os
           from just_akash.owned_providers import OWNED_PROVIDERS
 
-          choices = dict(zip(("p1", "p2", "p3", "p4", "p5"), OWNED_PROVIDERS, strict=True))
+          choices = dict(zip(("p1", "p2", "p3", "p4", "p5", "p6"), OWNED_PROVIDERS, strict=True))
           selected = choices.get(os.environ["CHOICE"])
           primary = {item.strip() for item in os.environ.get("AKASH_PROVIDERS", "").split(",")}
           if not selected or selected not in primary:

@@ -45,8 +45,9 @@ HETZNER = next(p for p in PROVIDERS if p.cluster == "hetzner_hel")
 
 def test_only_the_gpu_clusters_are_asked_about_gpu():
     gpu = {p.cluster for p, s in eligible_pairs() if s.name == "gpu"}
-    # Not porto_h6i: it sells GPUs only 4 or 8 per pod and refuses the 1-GPU
-    # scenario on purpose (see the note on its ProviderTarget). porto has no GPUs.
+    # Not porto_h6i or oni_h6i: both sell GPUs only 4 or 8 per pod and refuse
+    # the 1-GPU scenario on purpose (see the notes on their ProviderTargets).
+    # porto has no GPUs.
     assert gpu == {"onidc"}
 
 
@@ -58,6 +59,15 @@ def test_porto_h6i_mirrors_its_in_cluster_capabilities():
     # pod) refuses the 1-GPU order from these wallets, so it would page on
     # every run. The in-cluster probe, which the gate exempts, covers it.
     pairs = {s.name for p, s in eligible_pairs() if p.cluster == "porto_h6i"}
+    assert pairs == {"cpu", "persistent-beta3", "nodeport"}
+
+
+def test_oni_h6i_mirrors_its_in_cluster_capabilities():
+    # porto_h6i's twin: CLUSTER_CAPABILITIES["oni_h6i"] is {cpu, gpu,
+    # persistent-beta3}, plus nodeport (#257), minus gpu for the same 4,8
+    # GPU-units gate. No ip-lease: `ipoperator: false`, signed
+    # capabilities/ip-lease=false.
+    pairs = {s.name for p, s in eligible_pairs() if p.cluster == "oni_h6i"}
     assert pairs == {"cpu", "persistent-beta3", "nodeport"}
 
 
@@ -222,6 +232,12 @@ def test_porto_is_probed():
     # its attributes equalled porto_h6i's pin. `hardware-disk` separates the two
     # (2026-12-29).
     assert "porto" in {p.cluster for p in PROVIDERS}
+
+
+def test_oni_h6i_is_probed():
+    # Same story at the Lisbon site: its attributes were onidc's pin, so every
+    # onidc order drew its bid. `hardware-disk` separates them (2026-12-29).
+    assert "oni_h6i" in {p.cluster for p in PROVIDERS}
 
 
 # --------------------------------------------------------------------------
