@@ -1088,3 +1088,4 @@
 {"run_id":"52354492685","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-28T18:07:23Z","attempt":"1","accrued_at":"2026-12-28T18:19:03Z","published":true}
 {"run_id":"52385398489","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-28T21:05:27Z","attempt":"1","accrued_at":"2026-12-28T21:16:47Z","published":true}
 {"run_id":"52415871271","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-29T00:19:42Z","attempt":"1","accrued_at":"2026-12-29T00:30:21Z","published":true}
+{"run_id":"52438691655","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-29T03:09:22Z","attempt":"1","accrued_at":"2026-12-29T03:20:23Z","published":true}
