@@ -5,8 +5,9 @@ provider addresses are public on chain. Each entry names its cluster and the pub
 evidence that it is ours: the provider's on-chain hostUri sits under a domain we
 control (digitalfrontier.so / digitalfrontier.network), read from the public
 Console API (GET https://console-api.akash.network/v1/providers/<address>) on
-2026-12-22. All five also carry organization=digital frontier on chain, but that
-attribute is self-declared, so the domain is the evidence that counts.
+2026-12-22 (oni_h6i on 2026-12-29). All six also carry organization=digital
+frontier on chain, but that attribute is self-declared, so the domain is the
+evidence that counts.
 
 The e2e bidder check (_e2e.assert_provider_in_tiers) refuses any provider not
 listed here, whichever env tier named it. Adding a provider here is a deliberate,
@@ -40,6 +41,13 @@ OWNED_PROVIDERS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "akash1jk3v62a5kf7m4ee0lqpagwvvjyw6e3vnl5ggr9": (  # pragma: allowlist secret
             "porto m5i (oni, Porto)",
             "on-chain hostUri https://provider.m5i.eu-sw-2.digitalfrontier.so:8443",
+        ),
+        # Added 2026-12-29 with its bid-probe entry: the bid probe's providers must
+        # all be listed here (test_e2e_owned_providers). Read from the Console API
+        # that day.
+        "akash1qv3w9w2lt6xpxvtpuaf0hxwm2kn4xg9wmzpl7x": (  # pragma: allowlist secret
+            "oni_h6i (oni, Lisbon)",
+            "on-chain hostUri https://provider.h6i.eu-sw-2.digitalfrontier.so:8443",
         ),
     }
 )

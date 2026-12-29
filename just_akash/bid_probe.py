@@ -522,6 +522,29 @@ PROVIDERS: tuple[ProviderTarget, ...] = (
             "hardware-disk": "nvme",
         },
     ),
+    # oni_h6i (h6i.eu-sw-2, added 2026-12-29): the second provider at the onidc
+    # site and porto_h6i's twin, 5 workers x 8 V100 SXM2 32GB, rook-ceph beta3
+    # since 2026-11-18, no ip-operator (`ipoperator: false`, signed
+    # capabilities/ip-lease=false). Capabilities are its CLUSTER_CAPABILITIES
+    # ({cpu, gpu, persistent-beta3}) plus nodeport, MINUS gpu for porto_h6i's
+    # reason: its autobidder sells GPUs only 4 or 8 per pod (the seed
+    # autobidder.env says 4,8; akash-providers-IaC clusters/porto_h6i/README.md),
+    # so the 1-GPU scenario would be a real refusal and a NO-BID on every run.
+    # Its in-cluster probe, which the GPU-units gate exempts, covers the GPU path.
+    #
+    # Pinned apart from onidc by `hardware-disk` (ssd here, nvme there).
+    ProviderTarget(
+        cluster="oni_h6i",
+        wallet="akash1qv3w9w2lt6xpxvtpuaf0hxwm2kn4xg9wmzpl7x",  # pragma: allowlist secret
+        capabilities=frozenset({"cpu", "persistent-beta3", "nodeport"}),
+        attributes={
+            "region": "eu-west",
+            "organization": "digital frontier",
+            "hosting-provider": "oni",
+            "city": "LIS",
+            "hardware-disk": "ssd",
+        },
+    ),
 )
 
 # ⛔ EVERY PIN ATTRIBUTE MUST BE SIGNED BY THE AUDIT AUTHORITY. Probe orders
