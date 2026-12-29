@@ -46,7 +46,7 @@ HETZNER = next(p for p in PROVIDERS if p.cluster == "hetzner_hel")
 def test_only_the_gpu_clusters_are_asked_about_gpu():
     gpu = {p.cluster for p, s in eligible_pairs() if s.name == "gpu"}
     # Not porto_h6i: it sells GPUs only 4 or 8 per pod and refuses the 1-GPU
-    # scenario on purpose (see the note on its ProviderTarget).
+    # scenario on purpose (see the note on its ProviderTarget). porto has no GPUs.
     assert gpu == {"onidc"}
 
 
@@ -59,6 +59,16 @@ def test_porto_h6i_mirrors_its_in_cluster_capabilities():
     # every run. The in-cluster probe, which the gate exempts, covers it.
     pairs = {s.name for p, s in eligible_pairs() if p.cluster == "porto_h6i"}
     assert pairs == {"cpu", "persistent-beta3", "nodeport"}
+
+
+def test_porto_is_asked_about_ip_lease():
+    # CLUSTER_CAPABILITIES["porto"] is {cpu, persistent-beta3}, written before
+    # porto's ip-operator went in (2026-12-08, `ipoperator: true` in
+    # akash-providers-IaC, signed capabilities/ip-lease=true). This list says
+    # what a cluster is EXPECTED to serve, so leaving ip-lease out would make
+    # the probe blind to porto losing it. No gpu: the site has none.
+    pairs = {s.name for p, s in eligible_pairs() if p.cluster == "porto"}
+    assert pairs == {"cpu", "persistent-beta3", "ip-lease", "nodeport"}
 
 
 def test_hetzner_is_not_asked_about_ip_lease():
@@ -101,9 +111,10 @@ def test_no_pin_is_satisfied_by_another_providers_pin():
 
 
 def test_onidc_pin_excludes_porto_by_city():
-    # porto is not probed yet (unaudited; see the note under PROVIDERS), but it
-    # is on chain with every other attribute of onidc's pin, so onidc's orders
-    # must still carry the city that tells the two apart.
+    # porto is on chain with every location attribute of onidc's pin but the
+    # city, so onidc's orders must keep carrying the city that tells the two
+    # apart. (The general on-chain check below covers this too; this one names
+    # the case that first went wrong.)
     porto_on_chain = {
         "region": "eu-west",
         "organization": "digital frontier",
@@ -114,12 +125,103 @@ def test_onidc_pin_excludes_porto_by_city():
     assert not ONIDC.attributes.items() <= porto_on_chain.items()
 
 
-def test_porto_is_not_probed():
-    # Originally because porto was unaudited and declined every Console order.
-    # It is audited since 2026-12; what keeps it out now is that its on-chain
-    # attributes equal porto_h6i's pin, which the uniqueness test above forbids
-    # among probed providers. Adding it needs a distinguishing pin first.
-    assert "porto" not in {p.cluster for p in PROVIDERS}
+# What each of OUR providers has SIGNED by the audit authority, for the keys any
+# pin uses. Read 2026-12-29 from
+# https://api.akashnet.net/akash/audit/v1/audit/attributes/<owner>/list
+# (auditor sdl_validate.AUDIT_AUTHORITY_ADDRESS). Signed values, not the
+# provider's self-declared ones: Console probe orders carry signedBy, so only a
+# signed attribute can admit a provider to an order.
+#
+# ⛔ THE PIN TESTS ABOVE COMPARE PINS ONLY WITH EACH OTHER, AND THAT MISSED A REAL
+# COLLISION. onidc's pin (eu-west, oni, LIS) was a subset of oni_h6i's attributes
+# from the day oni_h6i was audited, but oni_h6i was not in PROVIDERS, so no pin
+# test could see it, and every onidc probe order drew oni_h6i's bid. A provider
+# matches every attribute it HAS, probed by us or not, so the question is asked
+# of the chain here, for every provider we run.
+ON_CHAIN_PIN_ATTRIBUTES: dict[str, dict[str, str]] = {
+    "alphavps": {
+        "region": "eu-east",
+        "organization": "digital frontier",
+        "hosting-provider": "alphavps",
+        "city": "SOF",
+        "hardware-disk": "nvme",
+    },
+    "onidc": {
+        "region": "eu-west",
+        "organization": "digital frontier",
+        "hosting-provider": "oni",
+        "city": "LIS",
+        "hardware-disk": "nvme",
+    },
+    "hetzner_hel": {
+        "region": "eu-north",
+        "organization": "digital frontier",
+        "hosting-provider": "hetzner",
+        "city": "HEL",
+        "hardware-disk": "nvme",
+    },
+    "porto_h6i": {
+        "region": "eu-west",
+        "organization": "digital frontier",
+        "hosting-provider": "oni",
+        "city": "OPO",
+        "hardware-disk": "ssd",
+    },
+    "porto": {
+        "region": "eu-west",
+        "organization": "digital frontier",
+        "hosting-provider": "oni",
+        "city": "OPO",
+        "hardware-disk": "nvme",
+    },
+    "oni_h6i": {
+        "region": "eu-west",
+        "organization": "digital frontier",
+        "hosting-provider": "oni",
+        "city": "LIS",
+        "hardware-disk": "ssd",
+    },
+}
+
+
+def test_every_probed_provider_has_an_on_chain_record():
+    missing = {p.cluster for p in PROVIDERS} - set(ON_CHAIN_PIN_ATTRIBUTES)
+    assert not missing, (
+        f"{sorted(missing)} probed without a record of its signed attributes: "
+        "read them from the audit endpoint and add them to ON_CHAIN_PIN_ATTRIBUTES"
+    )
+
+
+def test_every_pin_uses_only_attributes_its_provider_has_signed():
+    # An unsigned key fails the order's signedBy clause, so the provider would
+    # decline every probe order and read as a NO-BID on every run.
+    for p in PROVIDERS:
+        signed = ON_CHAIN_PIN_ATTRIBUTES[p.cluster]
+        unsigned = {k: v for k, v in p.attributes.items() if signed.get(k) != v}
+        assert not unsigned, (
+            f"{p.cluster}'s pin uses {unsigned}, which its audit record does not "
+            f"sign with that value ({ {k: signed.get(k) for k in unsigned} })"
+        )
+
+
+def test_each_pin_admits_only_its_own_provider_on_chain():
+    for p in PROVIDERS:
+        admitted = sorted(
+            cluster
+            for cluster, signed in ON_CHAIN_PIN_ATTRIBUTES.items()
+            if p.attributes.items() <= signed.items()
+        )
+        assert admitted == [p.cluster], (
+            f"{p.cluster}'s pin {p.attributes} admits {admitted} on chain: each "
+            "order would draw the others' bids, at their gas and bid deposit"
+        )
+
+
+def test_porto_is_probed():
+    # porto was held out first for its audit (until 2026-12-14), then because
+    # its attributes equalled porto_h6i's pin. `hardware-disk` separates the two
+    # (2026-12-29).
+    assert "porto" in {p.cluster for p in PROVIDERS}
 
 
 # --------------------------------------------------------------------------
@@ -846,10 +948,12 @@ def test_skip_reaches_the_metric_contract():
 class TestChainCrossCheckIsPerProvider:
     """A NO-BID's chain cross-check must ask about THIS provider's bid only.
 
-    onidc and oni_h6i carry identical attributes, as do porto and porto_h6i, so
-    an order pinned for one is open to the other. The cross-check used to count
-    any bidder: with onidc silent and oni_h6i bidding, the chain "had bids", the
-    run scored INDEX_LAG (a skip) and a real onidc outage could not page.
+    onidc and oni_h6i carried identical location attributes, as did porto and
+    porto_h6i, so an order pinned for one was open to the other. The cross-check
+    used to count any bidder: with onidc silent and oni_h6i bidding, the chain
+    "had bids", the run scored INDEX_LAG (a skip) and a real onidc outage could
+    not page. The pins are unique on chain since 2026-12-29 (`hardware-disk`),
+    but this stays: a pin is a snapshot of attributes a provider can change.
     """
 
     def test_the_cross_check_names_the_target_provider(self, monkeypatch):
