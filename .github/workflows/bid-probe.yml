@@ -23,7 +23,7 @@ name: Bid probe
 # telemetry branch records every run's scheduled-vs-actual so delivery and skew
 # are computed from data, not assumed.
 #
-# 16 pairs/run x 8 runs/day = 128 orders/day, ~$64/day of escrow CHURN (each
+# 20 pairs/run x 8 runs/day = 160 orders/day, ~$80/day of escrow CHURN (each
 # deposit returns on close) against a grant that has been fully locked once
 # before. The other cost is wall-clock in the shared akash-wallet concurrency
 # group; the first fleet run measured 3m23s.
@@ -39,7 +39,7 @@ on:
         default: all
         # "all" rather than an empty string: actionlint rejects an empty option
         # value, and the workflow would not render in the UI at all.
-        options: [all, alphavps, onidc, hetzner_hel]
+        options: [all, alphavps, onidc, hetzner_hel, porto_h6i, porto]
       retry_delay:
         description: "Seconds before confirming a NO-BID (0 disables the retry)"
         type: string
@@ -75,10 +75,10 @@ jobs:
     # because job time is wall-clock for all steps, not just the probe:
     #   8m  setup + telemetry upload (no step timeout of their own; measured
     #       ~10s on 2026-10-09, the allowance covers the uv retry path)
-    #   56m the probe step's timeout
+    #   65m the probe step's timeout
     #   10m the reap step's timeout
     # tests/test_bid_probe_budget.py recomputes this from the step timeouts.
-    timeout-minutes: 74
+    timeout-minutes: 83
     steps:
       # FIRST step, before anything else: workflow_dispatch lets any repo writer
       # pick a branch or tag, so nothing from the dispatched ref runs before
@@ -162,12 +162,12 @@ jobs:
           age-key: ${{ secrets.SOPS_AGE_KEY }}
 
       # Worst case is every pair no-bidding AND being retried:
-      # 16 x (45s wait + 60s confirm delay + 45s retry wait) = 2400s = 40 min,
+      # 20 x (45s wait + 60s confirm delay + 45s retry wait) = 3000s = 50 min,
       # plus order create/close overhead. The rule wants 0.75m of headroom per
-      # pair (12m), so 52m; 56m is kept. The job backstop above is sized around
-      # it so the always()-reap step always runs. (porto_h6i took it from 13
-      # pairs / 45m on 2026-12-14, first with 4 pairs, then 3 once its gpu pair
-      # was dropped; porto would add 3 more -- see the note under PROVIDERS.)
+      # pair (15m), so 65m. The job backstop above is sized around it so the
+      # always()-reap step always runs. (porto_h6i took it from 13 pairs / 45m
+      # to 16 / 56m on 2026-12-14; porto (4 pairs, ip-lease included) took it
+      # to 20 / 65m on 2026-12-29.)
       #
       # ⛔ THIS ARITHMETIC IS DERIVED FROM THE PAIR COUNT AND WENT STALE ONCE.
       # #257 took it from 9 pairs to 12 and 35m stopped being enough. A budget
@@ -176,7 +176,7 @@ jobs:
       # tests/test_bid_probe_budget.py pins the pair count to len(eligible_pairs()) so
       # the next scenario added fails a test instead of a production run.
       - name: Run bid probe
-        timeout-minutes: 56
+        timeout-minutes: 65
         env:
           BIDPROBE_PROM: ${{ github.workspace }}/bidprobe-metrics.prom
           BIDPROBE_JSONL: ${{ github.workspace }}/bidprobe.jsonl

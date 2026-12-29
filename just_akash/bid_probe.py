@@ -394,7 +394,11 @@ class ProviderTarget:
 
     ``attributes`` must narrow the order to THIS provider alone — they are the
     pinning mechanism described in the module docstring, not decoration. They
-    mirror each cluster's live PROBE_ATTRIBUTES dotenv value.
+    started as each cluster's live PROBE_ATTRIBUTES dotenv value; the oni-site
+    pins carry `hardware-disk` on top (2026-12-29), which the in-cluster values
+    may not have yet. Uniqueness is judged against what each provider has SIGNED
+    on chain (ON_CHAIN_PIN_ATTRIBUTES in tests/test_bid_probe.py), not against
+    the other pins alone.
 
     ``capabilities`` mirrors CLUSTER_CAPABILITIES in the autobidder repo. A
     cluster missing from that map made its in-cluster probe die silently for 18
@@ -437,13 +441,20 @@ PROVIDERS: tuple[ProviderTarget, ...] = (
         # `city` is load-bearing since porto (2026-10-06): porto is ALSO
         # region=eu-west + hosting-provider=oni, so without it porto is eligible
         # for every onidc probe order. Both cities are on chain (LIS / OPO).
-        # (Holds even while porto is unprobed — see below: once audited it would
-        # satisfy the signedBy clause too.)
+        #
+        # `hardware-disk` is load-bearing since oni_h6i (on chain 2026-11-11):
+        # it shares the whole site, LIS included, so city alone admitted it to
+        # every onidc order. The site's two clusters differ in their disks,
+        # nvme here and ssd on oni_h6i, both SIGNED by the audit authority
+        # (read 2026-12-29 from /akash/audit/v1/audit/attributes/<owner>/list),
+        # which the Console's signedBy clause requires. See ON_CHAIN_PIN_ATTRIBUTES
+        # in tests/test_bid_probe.py.
         attributes={
             "region": "eu-west",
             "organization": "digital frontier",
             "hosting-provider": "oni",
             "city": "LIS",
+            "hardware-disk": "nvme",
         },
     ),
     ProviderTarget(
@@ -466,15 +477,14 @@ PROVIDERS: tuple[ProviderTarget, ...] = (
     # covering this cluster's GPU path. These wallets are not exempt on purpose:
     # they hold real long-lived leases.
     #
-    # ⚠ ITS PIN IS NOT UNIQUE ON CHAIN. porto (unprobed) carries exactly these
-    # attributes, and no attribute tells the two apart for a CPU order (checked
-    # 2026-12-14 via the Console: identical region/organization/hosting-provider/
-    # city/country/location-region/tier). That is acceptable here, for two reasons:
-    #   * the 20-bid cap race the pin exists for needs 20 bidders; this pin
-    #     admits two;
-    #   * attribution is by address: probe_order_sdl keeps only this wallet's bid,
-    #     and the chain cross-check filters by provider, so porto's bid can
-    #     neither count as porto_h6i's nor turn its NO-BID into an index-lag skip.
+    # Its pin is unique on chain since 2026-12-29: `hardware-disk` separates it
+    # from porto, which shares every location attribute (region/organization/
+    # hosting-provider/city/country/location-region/tier, checked 2026-12-14).
+    # porto signs `nvme`, this cluster `ssd`. Before that the pin admitted both,
+    # which was tolerable only because attribution is by address (probe_order_sdl
+    # keeps only this wallet's bid, and the chain cross-check filters by
+    # provider). It is no longer tolerable with porto probed too: each cluster's
+    # order would draw the other's bid, and the other's gas and bid deposit.
     ProviderTarget(
         cluster="porto_h6i",
         wallet="akash1cm6f79lw736kceh7t7mw4rf8nxr553jfnz2s3t",  # pragma: allowlist secret
@@ -484,30 +494,46 @@ PROVIDERS: tuple[ProviderTarget, ...] = (
             "organization": "digital frontier",
             "hosting-provider": "oni",
             "city": "OPO",
+            "hardware-disk": "ssd",
+        },
+    ),
+    # porto (m5i.eu-sw-2, added 2026-12-29): the second provider at the Porto
+    # site, CPU only, on chain since 2026-10-06 and audited since 2026-12-14.
+    # Capabilities are its CLUSTER_CAPABILITIES in the autobidder repo ({cpu,
+    # persistent-beta3}) plus nodeport (#257) PLUS ip-lease: akash-providers-IaC
+    # runs it with `ipoperator: true` since 2026-12-08 and its signed attributes
+    # say capabilities/ip-lease=true. That list says what porto is EXPECTED to
+    # serve (see ProviderTarget), and the autobidder's map predates the
+    # operator, so it is the stale side, not this.
+    #
+    # Pinned apart from porto_h6i by `hardware-disk` (nvme here, ssd there),
+    # both signed by the audit authority. It was first added and then pulled on
+    # 2026-10-09 because it was not audited yet and declined every Console
+    # order ("attribute signature requirements not met", run 37919590986).
+    ProviderTarget(
+        cluster="porto",
+        wallet="akash1jk3v62a5kf7m4ee0lqpagwvvjyw6e3vnl5ggr9",  # pragma: allowlist secret
+        capabilities=frozenset({"cpu", "persistent-beta3", "ip-lease", "nodeport"}),
+        attributes={
+            "region": "eu-west",
+            "organization": "digital frontier",
+            "hosting-provider": "oni",
+            "city": "OPO",
+            "hardware-disk": "nvme",
         },
     ),
 )
 
-# ⛔ porto (akash1jk3v62a5kf7m4ee0lqpagwvvjyw6e3vnl5ggr9, the second DC, on chain
-# since 2026-10-06) is ABSENT. The audit blocker below is GONE (the Console
-# reports it audited on 2026-12-14), but adding it now needs a pin that tells it
-# apart from porto_h6i, which has the same attributes (see porto_h6i above), or a
-# deliberate relaxation of test_pinning_attributes_are_unique_per_provider. It
-# was originally absent until its attributes were audited:
-# Probe orders placed through the Console carry `signedBy` the audit authority
-# (sdl_validate.AUDIT_AUTHORITY_ADDRESS), and porto has no signed attributes, so
-# it declines every one: "attribute signature requirements not met" (porto's
-# Loki, all three pairs of run 37919590986, 2026-10-09). The probe can only ever
-# record "untestable" there, so listing it spends 3 orders and ~7.5 min of
-# retries per run to learn nothing, and the autobidder's bidprobe-untestable
-# rule would page. Porto's in-cluster synthetic probe covers its bid health.
-#
-# Once porto is audited, add it back as:
-#   ProviderTarget(cluster="porto", wallet=<above>,
-#       capabilities=frozenset({"cpu", "persistent-beta3", "nodeport"}),
-#       attributes={"region": "eu-west", "organization": "digital frontier",
-#                   "hosting-provider": "oni", "city": "OPO"})
-# with the step/job budget below re-derived (tests/test_bid_probe_budget.py).
+# ⛔ EVERY PIN ATTRIBUTE MUST BE SIGNED BY THE AUDIT AUTHORITY. Probe orders
+# placed through the Console carry `signedBy` the audit authority
+# (sdl_validate.AUDIT_AUTHORITY_ADDRESS), and a provider declines an order whose
+# attributes its auditor has not signed: "attribute signature requirements not
+# met" (porto's Loki, all three pairs of run 37919590986, 2026-10-09, before its
+# audit). A pin built from an unsigned attribute would read as a NO-BID on every
+# run. Check a new key on /akash/audit/v1/audit/attributes/<owner>/list first,
+# and record the provider's signed values in ON_CHAIN_PIN_ATTRIBUTES
+# (tests/test_bid_probe.py), which checks that each pin admits only its own
+# provider.
 
 
 def eligible_pairs(
