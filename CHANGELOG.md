@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed (e2e cleanup)
+
+- **A one-read miss no longer holds an e2e lease open.** The cleanup's two-source group check (`robust_destroy`) ran once, and the chain module folds every miss (an HTTP 5xx, a reset connection, a node that has not yet seen a deployment created a minute ago) into the same "not proven". On 2026-12-29 one such miss left a passed E2E lease-shell lease running (DSEQ 1798588405663, CI run 52640632277); the same check passed when replayed minutes later. The check is now retried after 5, 10 and 20 s, inside the cleanup's ceiling and never into its last minute. Every attempt is the full check, so a retry is another chance at the same proof, not a weaker one.
+- **A hold names each source and what it said.** After the last miss the hold line adds one read per registered source (`chain.describe_deployment_group_sources`): its error, or the groups it reports. That reading is diagnostic only and never decides a close.
+
 ### Added (bid probe)
 
 - **The bid probe covers porto.** It gets cpu, persistent-beta3, ip-lease (its ip-operator runs since 2026-12-08) and nodeport. 20 pairs a run, up from 16: the probe step's timeout goes from 56 to 65 minutes and the job backstop from 74 to 83, per `tests/test_bid_probe_budget.py`. The manual run's cluster choice adds porto_h6i and porto.
