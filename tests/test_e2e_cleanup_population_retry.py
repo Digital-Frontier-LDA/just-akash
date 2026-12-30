@@ -150,7 +150,7 @@ def _record(owner: str, dseq: str, name: str) -> dict:
 def test_describe_names_each_source_and_what_it_said(monkeypatch) -> None:
     def lcd_get(path, timeout=15, base=None, **kw):
         assert f"id.owner={OWNER}" in path and f"id.dseq={DSEQ}" in path
-        if "publicnode" in base:
+        if "publicnode" in (base or ""):
             raise chain.ChainResponseError(f"chain query returned HTTP 503 ({base}{path})")
         return _record(OWNER, DSEQ, "just-akash-e2e.abc123def456")
 
