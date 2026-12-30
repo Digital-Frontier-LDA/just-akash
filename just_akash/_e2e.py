@@ -530,6 +530,70 @@ def _start_cleanup_ceiling(dseq: str) -> float | None:
     return ceiling_at
 
 
+# ⛔ THE CLEANUP'S TWO-SOURCE GROUP CHECK IS RETRIED, ON A SHORT SCHEDULE, INSIDE THE
+# CLEANUP'S CEILING. One read per registered source decides each attempt, and the chain
+# module folds every miss (an HTTP 5xx, a reset connection, a node that has not yet seen a
+# deployment created a minute ago) into the same "not proven". On 2026-12-29 one such miss
+# held a just-passed e2e lease open after every test step had passed (DSEQ 1798588405663,
+# CI run 52640632277); the same check passed when replayed minutes later. A retry is
+# another chance to prove the SAME fact, never a weaker proof: every attempt is the full
+# check, and needs both sources to agree on the whole population.
+CLEANUP_POPULATION_BACKOFFS: tuple[float, ...] = (5.0, 10.0, 20.0)
+# Never wait into the last minute of the ceiling: the owner lookup and the close that
+# follow the check run on the same ceiling.
+CLEANUP_POPULATION_RESERVE_SECONDS = 60.0
+
+
+def _prove_cleanup_population(
+    dseq: str, owner: str, groups: list[dict[str, object]], ceiling_at: float
+) -> bool:
+    """True once two sources agree on exactly ``groups``; otherwise log the hold, False.
+
+    Never raises an ``Exception`` (robust_destroy's contract): a check that raises is a
+    miss like any other. After the last miss it logs what each source says now, from
+    :func:`chain.describe_deployment_group_sources`, which is diagnostic only.
+    """
+    from . import chain
+
+    started = time.monotonic()
+    attempts = 0
+    stopped_early = False
+    last_miss = "not proven"
+    for wait in (*CLEANUP_POPULATION_BACKOFFS, None):
+        attempts += 1
+        try:
+            proven = chain.corroborated_deployment_group_population(owner, dseq, groups) == groups
+            last_miss = "not proven"
+        except Exception as exc:  # noqa: BLE001 - a check that raises is a miss, not a crash
+            proven = False
+            last_miss = f"the check raised {type(exc).__name__}"
+        if proven:
+            if attempts > 1:
+                _info(f"Cleanup for {dseq}: group population proven on attempt {attempts}")
+            return True
+        if wait is None:
+            break
+        if time.time() + wait + CLEANUP_POPULATION_RESERVE_SECONDS >= ceiling_at:
+            stopped_early = True
+            break
+        _info(
+            f"Cleanup for {dseq}: group population {last_miss} on attempt {attempts}; "
+            f"retrying in {wait:.0f}s"
+        )
+        time.sleep(wait)
+    try:
+        sources = "; ".join(chain.describe_deployment_group_sources(owner, dseq))
+    except Exception as exc:  # noqa: BLE001 - the diagnostic must never turn a hold into a crash
+        sources = f"unreadable ({type(exc).__name__})"
+    limit = " (stopped at this cleanup's ceiling)" if stopped_early else ""
+    _fail(
+        f"Cleanup held for {dseq}: two sources did not prove the exact group population "
+        f"after {attempts} attempt(s) in {time.monotonic() - started:.0f}s{limit}, last: "
+        f"{last_miss}; nothing closed. Sources now, diagnostic only: {sources or 'no reading'}"
+    )
+    return False
+
+
 def robust_destroy(
     dseq: str,
     *,
@@ -574,7 +638,6 @@ def robust_destroy(
         if owner is None:
             _fail(f"Cleanup held for {dseq}: complete group population has no owner")
             return False
-        from . import chain
         from .wallet_pool import configured_api_keys
 
         expected = [
@@ -588,8 +651,7 @@ def robust_destroy(
         ):
             _fail(f"Cleanup held for {dseq}: invalid complete group population")
             return False
-        if chain.corroborated_deployment_group_population(owner, str(dseq), groups) != groups:
-            _fail(f"Cleanup held for {dseq}: two sources did not prove the exact group population")
+        if not _prove_cleanup_population(str(dseq), owner, groups, ceiling_at):
             return False
         try:
             keys = configured_api_keys()

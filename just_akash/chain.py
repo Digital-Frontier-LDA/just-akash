@@ -808,6 +808,40 @@ def corroborated_deployment_group_population(
     return expected_population
 
 
+def describe_deployment_group_sources(owner: str, dseq: str) -> list[str]:
+    """What each registered corroboration source says about one deployment, as log text.
+
+    ⛔ DIAGNOSTIC ONLY, NEVER AUTHORITY. :func:`corroborated_deployment_group_population`
+    folds every miss (an HTTP 5xx, a reset connection, a node that has not yet seen a
+    deployment created a minute ago, two sources that disagree) into the same ``[]``, so a
+    hold could only say "two sources did not prove" and never which source, or why. A
+    caller that has ALREADY held calls this to say so in its log line. Nothing it returns
+    may decide a close: one read per source, no retries, no agreement rule, and every
+    failure folded into that source's line rather than raised.
+    """
+    if not owner or not re.fullmatch(r"[1-9][0-9]{0,19}", dseq):
+        return []
+    path = (
+        f"{_DEPLOYMENT_API}/deployments/info"
+        f"?id.owner={urllib.parse.quote(owner)}&id.dseq={urllib.parse.quote(dseq)}"
+    )
+    lines: list[str] = []
+    for source in OWNER_CORROBORATION_SOURCES_V2:
+        source_id = source.get("source_id", "?")
+        try:
+            data = _lcd_get(path, timeout=10, base=source["url"])
+        except Exception as exc:  # noqa: BLE001 - diagnostic: a failure is that source's line
+            lines.append(f"{source_id}: {type(exc).__name__}: {str(exc)[:160]}")
+            continue
+        snapshot = _deployment_group_snapshot(data, owner, dseq)
+        if snapshot is None:
+            lines.append(f"{source_id}: answered, but not a complete record of this deployment")
+        else:
+            groups = ", ".join(f"gseq {gseq} {name}" for gseq, name in snapshot)
+            lines.append(f"{source_id}: {groups}")
+    return lines
+
+
 def _rfc3339(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
