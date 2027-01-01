@@ -1111,3 +1111,4 @@
 {"run_id":"52987301333","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-31T15:05:52Z","attempt":"1","accrued_at":"2026-12-31T15:19:56Z","published":true}
 {"run_id":"53014011982","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-31T18:07:11Z","attempt":"1","accrued_at":"2026-12-31T18:19:28Z","published":true}
 {"run_id":"53038186129","event":"schedule","schedule":"0 */3 * * *","started_at":"2026-12-31T21:05:24Z","attempt":"1","accrued_at":"2026-12-31T21:20:34Z","published":true}
+{"run_id":"53061059437","event":"schedule","schedule":"0 */3 * * *","started_at":"2027-01-01T00:18:01Z","attempt":"1","accrued_at":"2027-01-01T00:32:14Z","published":true}
