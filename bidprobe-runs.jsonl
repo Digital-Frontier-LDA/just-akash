@@ -1123,3 +1123,4 @@
 {"run_id":"53239861445","event":"schedule","schedule":"0 */3 * * *","started_at":"2027-01-02T03:07:03Z","attempt":"1","accrued_at":"2027-01-02T03:20:53Z","published":true}
 {"run_id":"53258254252","event":"schedule","schedule":"0 */3 * * *","started_at":"2027-01-02T06:09:16Z","attempt":"1","accrued_at":"2027-01-02T06:23:31Z","published":true}
 {"run_id":"53276078754","event":"schedule","schedule":"0 */3 * * *","started_at":"2027-01-02T09:05:44Z","attempt":"1","accrued_at":"2027-01-02T09:18:42Z","published":true}
+{"run_id":"53295107262","event":"schedule","schedule":"0 */3 * * *","started_at":"2027-01-02T12:07:37Z","attempt":"1","accrued_at":"2027-01-02T12:22:07Z","published":true}
